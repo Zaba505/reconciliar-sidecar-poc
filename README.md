@@ -1,6 +1,6 @@
 # recon-sidecar POC
 
-This is a proof of concept of the reconciliation sidecar described in [PROPOSAL.md](PROPOSAL.md). It is written in Go on [humus](https://github.com/z5labs/humus), and [PLAN.md](PLAN.md) is the plan it was built from.
+This is a proof of concept of the reconciliation sidecar described in [PROPOSAL.md](docs/PROPOSAL.md). It is written in Go on [humus](https://github.com/z5labs/humus), and [PLAN.md](docs/PLAN.md) is the plan it was built from.
 
 The sidecar accepts two sides of records over the `recon.v1` gRPC API (defined in [`proto/recon/v1/reconciler.proto`](proto/recon/v1/reconciler.proto)) and runs a full outer join on them. It returns each key as `left_only`, `right_only` or `both`, and checks the results against control totals. It holds to a fixed memory budget: when the data is larger than the budget it spills sorted runs to disk, and the join merges them as they stream by. A key is limited only by its `Match`: a `Match` larger than `RECON_MAX_MATCH_BYTES` fails with `HOT_KEY`, and a key on one side streams at any size.
 
@@ -9,7 +9,7 @@ The POC set out to answer two questions:
 1. **Does the design hold?** Yes. It passes the full end-to-end suite of PLAN.md §8.4, run against the container image. Its output is identical under tiny and huge memory budgets, at every bucket count and parallelism tested.
 2. **Can Go keep to a memory budget?** Yes, but only with `GOMEMLIMIT` set. See [Performance](#performance).
 
-The storage and join layer follows the sorted-runs architecture recommended by [BUCKET_ARCHITECTURE_EVALUATION.md](BUCKET_ARCHITECTURE_EVALUATION.md), with its six conditions for adoption built in (see [Sorted runs](#sorted-runs-and-the-conditions-for-adoption)). The hash-bucket design it replaced is described in that report.
+The storage and join layer follows the sorted-runs architecture recommended by [BUCKET_ARCHITECTURE_EVALUATION.md](docs/BUCKET_ARCHITECTURE_EVALUATION.md), with its six conditions for adoption built in (see [Sorted runs](#sorted-runs-and-the-conditions-for-adoption)). The hash-bucket design it replaced is described in that report.
 
 ## High-level design
 
@@ -188,7 +188,7 @@ flowchart LR
 - A run file is written once, front to back, through the one aligned write buffer every spill shares. Every write but the last is the whole buffer. With `O_DIRECT` the last is padded to a 4 KiB page and the file cut back. Where the filesystem refuses `O_DIRECT`, the file is written through the page cache.
 - As records go by, the writer notes the offset at which each fence starts. That table of 257 offsets, the last of them the file's size, stays in memory with the run, and is the file's only index.
 - The emptied blocks go to the pool's idle list, still reserved, to take the next records.
-- With `RECON_SPILL_CODEC` set to `s2` or `zstd`, the writer puts the records in blocks of up to 32 KiB, each compressed on its own, and a fence starts a block. A record larger than a block is stored as it is, in a block of its own. The fence table then holds block offsets, so a Join still finds its segments, and a large value is still read with one `pread`. A cursor decodes a block at a time into its read buffer. See [SPILL_COMPRESSION.md](SPILL_COMPRESSION.md) for the format and what it costs.
+- With `RECON_SPILL_CODEC` set to `s2` or `zstd`, the writer puts the records in blocks of up to 32 KiB, each compressed on its own, and a fence starts a block. A record larger than a block is stored as it is, in a block of its own. The fence table then holds block offsets, so a Join still finds its segments, and a large value is still read with one `pread`. A cursor decodes a block at a time into its read buffer. See [SPILL_COMPRESSION.md](docs/SPILL_COMPRESSION.md) for the format and what it costs.
 
 A Join's task is a range of fences, which it reads from every file. The fence tables give the range's bytes in each file, at its own offset in each:
 
@@ -414,7 +414,7 @@ That is about 110 MiB for 10 GiB with 4 workers. Below it, read buffers shrink f
 
 - **Raise three things together:** the container's memory limit, the budget (by default 70% of that limit) and `GOMEMLIMIT` (about 90% of it). Raising the budget without `GOMEMLIMIT` gets the container OOM-killed. Raising the container limit alone does nothing unless the budget follows it, which it does by default.
 - **Several runs share the pool.** Eight runs in a 128 MiB pool leave each about 16 MiB, which is the regime where the join slows.
-- **Files are few and large,** so network volumes see sequential writes of the 1 MiB buffer and one file per spill, about 92 for 10 GiB at a 128 MiB budget. See [SPILL_STORAGE_RESEARCH.md](SPILL_STORAGE_RESEARCH.md) for the storage classes they suit.
+- **Files are few and large,** so network volumes see sequential writes of the 1 MiB buffer and one file per spill, about 92 for 10 GiB at a 128 MiB budget. See [SPILL_STORAGE_RESEARCH.md](docs/SPILL_STORAGE_RESEARCH.md) for the storage classes they suit.
 - **Below about 128 KiB** the fence tables of many small spills, and the read buffers of a Join, leave too little of the budget, and runs fail with `MEMORY_EXHAUSTED`.
 
 ### Sorted runs and the conditions for adoption
@@ -433,8 +433,10 @@ The evaluation made adoption depend on six conditions. Each is built and tested 
 ## Repository layout
 
 ```
-PROPOSAL.md        design proposal (§ references point here)
-PLAN.md            implementation plan for this POC
+docs/              documentation
+  PROPOSAL.md        design proposal (§ references point here)
+  PLAN.md            implementation plan for this POC
+  POC-RESULTS.md     full measurement report
 proto/             recon.v1 API (shared with the proposal)
 poc/               Go module "poc"
   cmd/recon-sidecar/   main
@@ -450,7 +452,6 @@ poc/               Go module "poc"
   internal/oracle/     naive full outer join used by tests
   gen/recon/v1/        generated gRPC code (committed)
   e2e/                 container tests, harness and data generator
-  POC-RESULTS.md       full measurement report
 ```
 
 ## Requirements
@@ -509,7 +510,7 @@ The sidecar is configured through environment variables. A bad value stops it at
 | `RECON_MAX_RECV_MESSAGE_BYTES` | `16MiB` | Largest Ingest message |
 | `RECON_OUTPUT_BATCH_BYTES` | `1MiB` | Join output batch size |
 | `RECON_MAX_MATCH_BYTES` | `3MiB` | Largest single `Match` before `HOT_KEY`. A one-sided key has no limit |
-| `RECON_SPILL_CODEC` | `none` | Compression of run files: `none`, `s2` or `zstd`. A prototype; `zstd` needs a budget of at least 8 MiB. See [SPILL_COMPRESSION.md](SPILL_COMPRESSION.md) |
+| `RECON_SPILL_CODEC` | `none` | Compression of run files: `none`, `s2` or `zstd`. A prototype; `zstd` needs a budget of at least 8 MiB. See [SPILL_COMPRESSION.md](docs/SPILL_COMPRESSION.md) |
 | `RECON_LOG_KEYS` | `false` | Include keys in logs and `HOT_KEY` errors |
 | `RECON_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. Logs go to stdout as JSON. |
 | `RECON_METRICS_EXPORTER` | `none` | `none`, `console` or `otlp` (OpenTelemetry) |
@@ -540,7 +541,7 @@ RECON_E2E_IMAGE=recon-sidecar:dev RECON_E2E_DATA_ROOT=/var/tmp/recon-e2e-nocomp 
 
 ## Performance
 
-Measured on an AMD Ryzen 9 5950X (32 CPUs, 31 GB RAM, NVMe, Fedora 44) under rootless podman, on 2026-11-18, in two passes that agreed to within a few percent in memory and 25% in time. The container had `--memory=512m` with no swap. The data was marshaled records, the way a client sends them. Unless a row says otherwise, the left side was Payment records and the right side BankLine records, both as protobuf, with 18-byte keys. Their values averaged 226 bytes and compress about 1.8 times with zstd. About 93% of keys had one record on each side. A scenario's size is the key and value bytes of both sides together; the Left and Right columns show how it splits. Both sides have the same number of records, so a Payment/BankLine run puts more of its bytes on the left, where the records are larger. The data directory was on btrfs with compression turned off. Every result was checked by a streaming verifier. The full method and tables, the other profiles, and the comparison with the hash-bucket design this replaced are in [poc/POC-RESULTS.md](poc/POC-RESULTS.md).
+Measured on an AMD Ryzen 9 5950X (32 CPUs, 31 GB RAM, NVMe, Fedora 44) under rootless podman, on 2026-11-18, in two passes that agreed to within a few percent in memory and 25% in time. The container had `--memory=512m` with no swap. The data was marshaled records, the way a client sends them. Unless a row says otherwise, the left side was Payment records and the right side BankLine records, both as protobuf, with 18-byte keys. Their values averaged 226 bytes and compress about 1.8 times with zstd. About 93% of keys had one record on each side. A scenario's size is the key and value bytes of both sides together; the Left and Right columns show how it splits. Both sides have the same number of records, so a Payment/BankLine run puts more of its bytes on the left, where the records are larger. The data directory was on btrfs with compression turned off. Every result was checked by a streaming verifier. The full method and tables, the other profiles, and the comparison with the hash-bucket design this replaced are in [docs/POC-RESULTS.md](docs/POC-RESULTS.md).
 
 ### Throughput
 
@@ -589,7 +590,7 @@ In a real pipeline, reading the source can overlap with Ingest, and processing r
 
 ## Known limitations
 
-- **Spill compression is a prototype, off by default.** `RECON_SPILL_CODEC=s2` makes files about two thirds the size of their records, and Joins on a 125 MiB/s volume about 1.5 times faster, but it compresses on the spill's goroutine, while the run's streams wait. See [SPILL_COMPRESSION.md](SPILL_COMPRESSION.md).
+- **Spill compression is a prototype, off by default.** `RECON_SPILL_CODEC=s2` makes files about two thirds the size of their records, and Joins on a 125 MiB/s volume about 1.5 times faster, but it compresses on the spill's goroutine, while the run's streams wait. See [SPILL_COMPRESSION.md](docs/SPILL_COMPRESSION.md).
 - **The join slows when data far outgrows the budget.** Read buffers shrink, then workers are given up, then Seal merges files. Read-ahead on the cursor that runs dry first is the known remedy, and isn't built.
 - **A spill stalls every stream of its run.** A spill is one write of about the budget: about 0.2 s on NVMe, about 1 s at 125 MiB/s. An overlapped or half-budget spill would hide it, and isn't built.
 - **Joins of different runs share one pool.** Each sizes its read buffers from what the pool has free, so Joins at once read with smaller buffers, and can still fail with `MEMORY_EXHAUSTED` under a small budget. That is retryable, and the run stays `SEALED`.
@@ -599,4 +600,4 @@ In a real pipeline, reading the source can overlap with Ingest, and processing r
 
 ## Deviations from the proposal
 
-These are listed in [PLAN.md §2](PLAN.md#2-deviations-from-the-proposal). In short: the API uses TCP with TLS instead of a Unix socket, metrics go to OpenTelemetry instead of Prometheus, the test oracle is in Go instead of DuckDB, and spill compression is a prototype, off by default.
+These are listed in [PLAN.md §2](docs/PLAN.md#2-deviations-from-the-proposal). In short: the API uses TCP with TLS instead of a Unix socket, metrics go to OpenTelemetry instead of Prometheus, the test oracle is in Go instead of DuckDB, and spill compression is a prototype, off by default.

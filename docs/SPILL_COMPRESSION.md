@@ -63,7 +63,7 @@ The figures are for 32 KiB blocks. zstd's encoder holds about 300 KiB whatever t
 
 ### Method
 
-- **Machine:** a cloud container with 4 vCPUs of an Intel Xeon at 2.1 GHz and 16 GB of RAM, with ext4 on a virtio disk that reads about 1.2 GB/s with direct I/O. Go 1.27, klauspost/compress 1.20.3. This is not the machine of [poc/POC-RESULTS.md](poc/POC-RESULTS.md), so compare times only within these tables.
+- **Machine:** a cloud container with 4 vCPUs of an Intel Xeon at 2.1 GHz and 16 GB of RAM, with ext4 on a virtio disk that reads about 1.2 GB/s with direct I/O. Go 1.27, klauspost/compress 1.20.3. This is not the machine of [POC-RESULTS.md](POC-RESULTS.md), so compare times only within these tables.
 - **Data:** the e2e generator's records, seed 20, Typical mix, RF keys: Payment and BankLine records as protobuf unless a table says otherwise. They were generated before the clock started, and dropped before each Join so that the garbage collector's work on them wouldn't count.
 - **Run:** `TestCodecs_measure` in `internal/run`, which drives a `run.Manager` in-process, with no gRPC. It ingests over 4 streams at once, seals, empties the page cache, and joins with 4 workers, keeping a count of the results only. Every Join had the same number of results with every codec, and checked the control totals.
 - **Budget:** 128 MiB, so 32 KiB blocks, and about 0.9 budgets of records per file.
