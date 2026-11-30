@@ -26,7 +26,7 @@ import (
 // measurement compresses to report their ratios.
 const sampleBytes = 64 << 20
 
-// TestMeasure takes the measurements of PLAN.md §8.5 for POC-RESULTS.md:
+// TestMeasure takes the measurements of docs/PLAN.md §8.5 for docs/POC-RESULTS.md:
 // one run per scenario, ingested over 4 streams and joined, in a 512 MiB
 // container without swap. It prints a RESULT line of JSON per scenario.
 //

@@ -1,0 +1,48 @@
+# Performance
+
+Measured on an AMD Ryzen 9 5950X (32 CPUs, 31 GB RAM, NVMe, Fedora 44) under rootless podman, on 2026-11-18, in two passes that agreed to within a few percent in memory and 25% in time. The container had `--memory=512m` with no swap. The data was marshaled records, the way a client sends them. Unless a row says otherwise, the left side was Payment records and the right side BankLine records, both as protobuf, with 18-byte keys. Their values averaged 226 bytes and compress about 1.8 times with zstd. About 93% of keys had one record on each side. A scenario's size is the key and value bytes of both sides together; the Left and Right columns show how it splits. Both sides have the same number of records, so a Payment/BankLine run puts more of its bytes on the left, where the records are larger. The data directory was on btrfs with compression turned off. Every result was checked by a streaming verifier. The full method and tables, the other profiles, and the comparison with the hash-bucket design this replaced are in [POC-RESULTS.md](POC-RESULTS.md).
+
+## Throughput
+
+| Data (left / right) | Scenario (total size, budget, `GOMEMLIMIT`) | Left side | Right side | Ingest | Seal | Join | Ingest + Seal + join | Run files | Disk peak |
+|---|---|---|---|---|---|---|---|---|---|
+| Payment/BankLine, protobuf | 1 GiB, 128 MiB budget, `GOMEMLIMIT` unset | 2.20 M records, 585 MiB (57%) | 2.20 M records, 438 MiB (43%) | 4.7 s (216 MiB/s) | 0.02 s | 2.5 s (409 MiB/s) | 7.3 s | 10 | 1,069 MiB |
+| Payment/BankLine, protobuf | 1 GiB, 128 MiB budget, `GOMEMLIMIT` 90% | 2.20 M records, 585 MiB (57%) | 2.20 M records, 438 MiB (43%) | 4.7 s (218 MiB/s) | 0.01 s | 2.7 s (374 MiB/s) | 7.4 s | 10 | 1,069 MiB |
+| Payment/BankLine, protobuf | 1 GiB, 358 MiB budget (default), `GOMEMLIMIT` 90% | 2.20 M records, 585 MiB (57%) | 2.20 M records, 438 MiB (43%) | 4.8 s (213 MiB/s) | 0.10 s | 2.6 s (400 MiB/s) | 7.5 s | 4 | 1,069 MiB |
+| Payment/BankLine, protobuf | 10 GiB, 128 MiB budget, `GOMEMLIMIT` unset | 21.96 M records, 5.71 GiB (57%) | 21.97 M records, 4.28 GiB (43%) | 46.9 s (218 MiB/s) | 0.03 s | 23.3 s (440 MiB/s) | 70.2 s | 92 | 10,688 MiB |
+| Payment/BankLine, protobuf | 10 GiB, 128 MiB budget, `GOMEMLIMIT` 90% | 21.96 M records, 5.71 GiB (57%) | 21.97 M records, 4.28 GiB (43%) | 47.6 s (215 MiB/s) | 0.02 s | 23.7 s (432 MiB/s) | 71.2 s | 92 | 10,688 MiB |
+| Payment/BankLine, protobuf | 10 GiB, 358 MiB budget (default), `GOMEMLIMIT` 90% | 21.96 M records, 5.71 GiB (57%) | 21.97 M records, 4.28 GiB (43%) | 48.0 s (213 MiB/s) | 0.55 s | 20.7 s (493 MiB/s) | 69.3 s | 32 | 10,688 MiB |
+| Payment/BankLine, Avro | 10 GiB, 358 MiB budget (default), `GOMEMLIMIT` 90% | 26.57 M records, 5.88 GiB (59%) | 26.57 M records, 4.11 GiB (41%) | 53.8 s (190 MiB/s) | 0.36 s | 24.1 s (424 MiB/s) | 78.3 s | 33 | 10,777 MiB |
+| Payment/BankLine, JSON | 10 GiB, 358 MiB budget (default), `GOMEMLIMIT` 90% | 10.16 M records, 5.99 GiB (60%) | 10.16 M records, 4.01 GiB (40%) | 32.1 s (319 MiB/s) | 0.13 s | 17.9 s (572 MiB/s) | 50.1 s | 31 | 10,450 MiB |
+| CardSettlement, protobuf | 10 GiB, 358 MiB budget (default), `GOMEMLIMIT` 90% | 33.17 M records, 5.00 GiB (50%) | 33.17 M records, 5.00 GiB (50%) | 59.1 s (173 MiB/s) | 0.39 s | 24.1 s (425 MiB/s) | 83.6 s | 34 | 10,935 MiB |
+| Envelope, protobuf | 10 GiB, 358 MiB budget (default), `GOMEMLIMIT` 90% | 8.95 M records, 5.00 GiB (50%) | 8.95 M records, 5.00 GiB (50%) | 28.8 s (355 MiB/s) | 0.06 s | 17.6 s (583 MiB/s) | 46.5 s | 31 | 10,430 MiB |
+| Tiny, protobuf | 275 MiB, 128 MiB budget, `GOMEMLIMIT` unset | 3.49 M records, 138 MiB (50%) | 3.49 M records, 138 MiB (50%) | 2.1 s (132 MiB/s) | 0.21 s | 2.2 s (124 MiB/s) | 4.5 s | 4 | 342 MiB |
+| Tiny, protobuf | 275 MiB, 128 MiB budget, `GOMEMLIMIT` 90% | 3.49 M records, 138 MiB (50%) | 3.49 M records, 138 MiB (50%) | 2.1 s (130 MiB/s) | 0.23 s | 2.1 s (129 MiB/s) | 4.5 s | 4 | 342 MiB |
+| Old generator, 1000-byte values | 10 GiB, 358 MiB budget (default), `GOMEMLIMIT` 90% | 5.25 M records, 4.97 GiB (50%) | 5.25 M records, 4.97 GiB (50%) | 21.2 s (481 MiB/s) | 0.15 s | 11.4 s (893 MiB/s) | 32.7 s | 30 | 10,287 MiB |
+
+Times are wall-clock as the client saw them, and throughput is the key and value bytes sent over that time. CreateRun and DeleteRun weren't timed. The client generated the data and verified every result on the same machine, and the join time includes that verification, so these times are upper bounds for the sidecar.
+
+- **Against the hash-bucket design,** on the same data and machine, ingest plus join took 13 to 32% less time at 10 GiB. Ingest took 16 to 42% less, most where the bucket design spilled most often (70.7 s against 46.9 s at 10 GiB under 128 MiB), except at 1 GiB under the default budget, which is only three budgets of data and took the same time. The join took about as long, within the noise. Files went from 149,652 to 92 at 10 GiB under 128 MiB, and from about 50,000 to about 32 at the default budget.
+- **Seal now writes** what a spilled run still holds as its last file: at most 0.55 s here. No run had enough files for Seal to merge any.
+- **The budget barely changed the time,** only the number of files: about one per 0.9 budgets of data.
+- **Smaller records cost more per byte.** The join ran at 1.0 to 2.8 M records/s for the realistic profiles. With Tiny records of 41 bytes of key and value, the cost per record dominates, at about 3.2 M records/s.
+- **The sidecar doesn't compress its run files,** and the data directory here didn't either, so the disk peak is the space they took: 1.02 to 1.07 times the key and value bytes, and 1.24 times for Tiny records. Every byte is on disk by Seal, and a Join writes nothing.
+
+In a real pipeline, reading the source can overlap with Ingest, and processing results can overlap with Join, because both stream in batches. Each step then takes about as long as the slower of the two sides.
+
+## Memory
+
+| Scenario | Budget | Pool peak | Peak RSS (VmHWM) | RSS / container limit |
+|---|---|---|---|---|
+| 1 GiB, 128 MiB budget, `GOMEMLIMIT` unset | 128 MiB | 127.7 MiB | 317 MiB | 62% |
+| 10 GiB, 128 MiB budget, `GOMEMLIMIT` unset | 128 MiB | 128.0 MiB | 366 MiB | 72% |
+| 1 GiB, default budget, `GOMEMLIMIT` unset | 358 MiB | **OOM-killed 1.7 s into ingest** | | |
+| 10 GiB, default budget, `GOMEMLIMIT` unset | 358 MiB | **OOM-killed 1.9 s into ingest** | | |
+| 1 GiB, default budget, `GOMEMLIMIT` 90% | 358 MiB | 358.4 MiB | 465 MiB | 91% |
+| 10 GiB, default budget, `GOMEMLIMIT` 90% | 358 MiB | 358.4 MiB | 462 MiB | 90% |
+
+- **The reservation accounting holds.** The pool's peak reached the budget in every run and never went over it.
+- **Go's garbage collector is the gap.** With `GOMEMLIMIT` unset, the peak resident set was 2.3 to 2.9 times the pool peak. That is the GC's default heap headroom (`GOGC=100`), and it makes the proposal's default budget of 70% of the container limit unworkable. The design doesn't change this; the bucket design measured the same.
+- **`GOMEMLIMIT` at 90% of the limit closes the gap,** with no measurable loss of throughput. The runtime holds the process at about the soft limit, and about 9% of the container is left for stacks, the binary and gRPC buffers. Every default-budget run with it completed, for every profile and encoding, at 90 to 91% of the container limit. The POC doesn't set `GOMEMLIMIT` itself.
+- **The join holds read buffers, not the data:** 63 MiB for 92 files at 10 GiB under 128 MiB, and 30 to 34 MiB for about 32 files at the default budget, with 4 workers.
+- **Backpressure works.** A client reading at 5 MiB/s pulled 1.1 GiB of results from a 256 MiB container with a 64 MiB budget, over 3 min 40 s. The container was never OOM-killed, and the pool peaked within the budget.

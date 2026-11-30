@@ -1,0 +1,58 @@
+# Development
+
+## Requirements
+
+- Go 1.27
+- Podman or Docker. Rootless podman needs the `memory` cgroup controller delegated, otherwise the memory tests mean nothing. `make e2e` checks this before it runs.
+- Only to regenerate the gRPC code: `protoc`, `protoc-gen-go` and `protoc-gen-go-grpc`
+- Only to regenerate the test generator's reference code (`make reference`): `protoc`, able to find `google/protobuf/timestamp.proto`. A `protoc` built from source needs `PROTOBUF_INCLUDE` set to its `src` directory. The target installs its own pinned `avroc` and `avroc-gen-go` v0.3.0 and `protoc-gen-go` v1.36.6 into `poc/.local/tools`.
+
+All commands below run from `poc/`.
+
+## Tests
+
+| Command | Runs |
+|---|---|
+| `make test` | Unit, property-based (against the oracle) and in-process gRPC tests, with `-race` |
+| `make e2e` | Builds the image, then runs every container test in PLAN.md §8.4; `TestRealisticSpill`, which joins realistic records of varying size under a 4 MiB budget; and the sorted-runs tests of hot keys, large values and value order. About 4 minutes on the machine in [Performance](performance.md). |
+| `make e2e-short` | The same, skipping the multi-GiB tests |
+| `make proto` | Regenerates `gen/` from `../proto` |
+| `make reference` | Re-emits the test generator's reference `.proto` and `.avdl` schemas and regenerates the Go code the byte-exact tests in `e2e/gen/reference` compare values against |
+
+The e2e tests drive the image through the engine's CLI. Set `RECON_E2E_ENGINE` to choose `podman` or `docker`, and `RECON_E2E_IMAGE` to choose the image (the Makefile sets both). Set `RECON_E2E_DATA_ROOT` to choose where the containers' data directories go (`/var/tmp` by default; not a tmpfs). Every container runs with swap disabled (`--memory-swap` equal to `--memory`), so an OOM kill can't be hidden by swapping.
+
+The test data comes from `e2e/gen`, which marshals realistic records as protobuf, Avro or JSON. To see how large and how compressible its profiles are, or to check them against a file of your own values, run `go run ./e2e/gen/cmd/datastats` (`-h` lists the options).
+
+## Repository layout
+
+```
+docs/              documentation
+  PROPOSAL.md        design proposal (§ references point here)
+  PLAN.md            implementation plan for this POC
+  POC-RESULTS.md     full measurement report
+proto/             recon.v1 API (shared with the proposal)
+poc/               Go module "poc"
+  cmd/recon-sidecar/   main
+  internal/app/        Init, settings, telemetry
+  internal/api/        gRPC server: validation, state checks, error mapping
+  internal/run/        run manager and state machine
+  internal/mem/        memory reservation pool, idle blocks and spill trigger
+  internal/record/     the record encoding, hashes and fences
+  internal/buffer/     a run's blocks and sorted run files
+  internal/merge/      the loser-tree merge
+  internal/spill/      run file writer and cursor, compressed blocks, disk accounting, startup wipe
+  internal/join/       plan, merge workers, emitter, hot keys, merge at Seal
+  internal/oracle/     naive full outer join used by tests
+  gen/recon/v1/        generated gRPC code (committed)
+  e2e/                 container tests, harness and data generator
+```
+
+## Reproducing the measurements
+
+To reproduce the [performance numbers](performance.md), use a data root the filesystem doesn't compress. On btrfs, make an empty directory and run `chattr +m` on it before anything is written there. A pass takes about 10 minutes and needs about 11 GiB of free disk in the data root:
+
+```sh
+mkdir /var/tmp/recon-e2e-nocomp && chattr +m /var/tmp/recon-e2e-nocomp
+make image
+RECON_E2E_IMAGE=recon-sidecar:dev RECON_E2E_DATA_ROOT=/var/tmp/recon-e2e-nocomp go test -tags e2e,measure -run TestMeasure -timeout 3h -v ./e2e/
+```

@@ -1,6 +1,6 @@
 # POC results
 
-These are the measurements PLAN.md §8.5 asks for, of the POC as built since it adopted sorted runs and a streaming merge join ([BUCKET_ARCHITECTURE_EVALUATION.md](../BUCKET_ARCHITECTURE_EVALUATION.md)). Every number below was measured by `TestMeasure` (`e2e/measure_test.go`), unless it says otherwise. The suite ran twice on 2026-11-18, one pass after the other. The tables come from the first pass.
+These are the measurements PLAN.md §8.5 asks for, of the POC as built since it adopted sorted runs and a streaming merge join ([BUCKET_ARCHITECTURE_EVALUATION.md](BUCKET_ARCHITECTURE_EVALUATION.md)). Every number below was measured by `TestMeasure` (`e2e/measure_test.go`), unless it says otherwise. The suite ran twice on 2026-11-18, one pass after the other. The tables come from the first pass.
 
 The second pass agreed with it, where a difference is the gap between the two passes over their mean. The pool peak, the disk peak and the number of run files were the same in every run. VmHWM was within 8%, the Go peak within 4%, ingest times within 3% and join times within 13%, except the old generator's join, which took 11.4 s in the first pass and 14.6 s in the second. Seal took the same time to within 31 ms. Both default-budget scenarios without `GOMEMLIMIT` were OOM-killed again, 1.6 s into ingest. So treat differences of a few percent in memory, and of up to about 25% in join times, as noise.
 
@@ -110,7 +110,7 @@ The bucket design's numbers are the first pass of its published measurements (co
 
 - **Ingest gained most where the bucket design spilled most often:** by 34% and 27% at 10 GiB under 128 MiB, and by 38% and 29% at 1 GiB under 128 MiB. A spill is now one sequential write of about a budget of sorted records instead of many small per-bucket pieces. At 1 GiB under the default budget the data is only three budgets, and the times were the same.
 - **The join is the same, within the noise.** It ranged from 16% less time (CardSettlement) to 15% more (Envelope). The evaluation measured the join's CPU, not its time, as what separates the designs, and found that the client's single receiving goroutine floors join time; that wasn't measured here.
-- **Files went from tens of thousands to tens:** one file per spill, about one per budget of data. That is what matters on a network volume, where each file costs round trips ([SPILL_STORAGE_RESEARCH.md](../SPILL_STORAGE_RESEARCH.md)).
+- **Files went from tens of thousands to tens:** one file per spill, about one per budget of data. That is what matters on a network volume, where each file costs round trips ([SPILL_STORAGE_RESEARCH.md](SPILL_STORAGE_RESEARCH.md)).
 - **Memory is the same,** because what sets the resident set is the budget and the garbage collector's headroom, not the design. Tiny records' peak dropped by about 30 MiB, from 322 to 337 MiB to 291 to 292 MiB.
 - **These match the evaluation's lab,** which measured 92 files and about 50 s for 10 GiB at 128 MiB (35 s ingest and Seal, 15 s join) on its prototype, with a driver that didn't check results. Here the join includes the client's verification of every result.
 
