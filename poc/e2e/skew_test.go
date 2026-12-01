@@ -52,8 +52,8 @@ func concat(seqs ...iter.Seq[harness.Record]) iter.Seq[harness.Record] {
 
 // TestOneSidedHotKey ingests 64 MiB of one key, on one side, under a
 // 32 MiB budget and a 3 MiB maximum Match: it needs no Match, so the Classify
-// streams it, every value once, however large it is. sort_merge streams it
-// in ingest order, in one task. hash sends it as its workers read the
+// streams it, every value once, however large it is. sort_merge, named or
+// fallen back to, streams it in ingest order, in one task. hash sends it as its workers read the
 // larger side's units, at once, so the values come in no particular order,
 // which v1 leaves free for separate results (PROPOSAL.md §3, goal 5;
 // docs/proposal/v2/guarantees.md).
@@ -75,13 +75,14 @@ func TestOneSidedHotKey(t *testing.T) {
 			if err := harness.Ingest(ctx, c.Client, id, concat(cfg.Records(0, 2), hotRecords(key, left, right, 1000), cfg.Records(1, 2))); err != nil {
 				t.Fatal(err)
 			}
-			seal(ctx, t, c, id)
+			sealed := seal(ctx, t, c, id)
 			if files, _ := spillFiles(t, c, id); files < 2 {
 				t.Fatalf("%d run files, want the key spread over several", files)
 			}
 
 			v := gen.NewVerifier(cfg)
-			inOrder := harness.Algorithm() == "sort_merge"
+			// The run joins as sort_merge if it named it, or fell back to it.
+			inOrder := harness.AlgorithmOf(sealed.GetJoinAlgorithm()) == "sort_merge"
 			var next uint64
 			seen := make([]bool, n)
 			err := harness.Classify(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id}, func(r *vennv1.ClassifyResult) error {

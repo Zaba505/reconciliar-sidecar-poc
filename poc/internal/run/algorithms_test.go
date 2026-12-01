@@ -54,25 +54,36 @@ func settingName(settings *vennv1.JoinAlgorithm) string {
 	return strings.Join(strings.Fields(string(b)), "")
 }
 
-// algorithmOf returns the name of the algorithm settings names.
+// everyAlgorithm is every algorithm the sidecar has, with its defaults,
+// sort_merge first.
+func everyAlgorithm() []*vennv1.JoinAlgorithm {
+	return []*vennv1.JoinAlgorithm{sortmerge.Defaults(), hash.With(0)}
+}
+
+// algorithmOf returns the name of the algorithm settings names, the name of
+// the member of JoinAlgorithm's oneof it sets, or "" if it sets none.
 func algorithmOf(settings *vennv1.JoinAlgorithm) string {
-	if settings.GetHash() != nil {
-		return hash.Name
+	m := settings.ProtoReflect()
+	fd := m.WhichOneof(m.Descriptor().Oneofs().ByName("algorithm"))
+	if fd == nil {
+		return ""
 	}
-	return sortmerge.Name
+	return string(fd.Name())
 }
 
 // TestAlgorithms_every_algorithm_is_compared fails once the sidecar has an
-// algorithm everySetting doesn't name, so that a new algorithm can't skip
-// the comparison with sort_merge.
+// algorithm that everySetting or everyAlgorithm doesn't name, so that a new
+// algorithm can't skip the comparisons with sort_merge.
 func TestAlgorithms_every_algorithm_is_compared(t *testing.T) {
 	e := newEnv(t, 1<<20)
-	named := map[string]bool{}
-	for _, s := range everySetting() {
-		named[algorithmOf(s)] = true
-	}
-	if got, want := e.m.Algorithms(), slices.Sorted(maps.Keys(named)); !slices.Equal(got, want) {
-		t.Errorf("the sidecar has the algorithms %v, everySetting names %v", got, want)
+	for list, settings := range map[string][]*vennv1.JoinAlgorithm{"everySetting": everySetting(), "everyAlgorithm": everyAlgorithm()} {
+		named := map[string]bool{}
+		for _, s := range settings {
+			named[algorithmOf(s)] = true
+		}
+		if got, want := e.m.Algorithms(), slices.Sorted(maps.Keys(named)); !slices.Equal(got, want) {
+			t.Errorf("the sidecar has the algorithms %v, %s names %v", got, list, want)
+		}
 	}
 }
 
@@ -149,6 +160,14 @@ func TestAlgorithms_property_every_setting_matches_sort_merge(t *testing.T) {
 		spillAt := rapid.SliceOfN(rapid.IntRange(0, len(msgs)), 0, 4).Draw(rt, "spill at")
 
 		var want compared
+		var managers []*Manager
+		defer func() {
+			for _, m := range managers {
+				if err := m.Close(context.Background()); err != nil {
+					rt.Errorf("Close: %v", err)
+				}
+			}
+		}()
 		for i, settings := range everySetting() {
 			name := settingName(settings)
 			pool := mem.NewPool(limit + measure.KeysBytes + int64(streams)*streamBytes)
@@ -164,6 +183,7 @@ func TestAlgorithms_property_every_setting_matches_sort_merge(t *testing.T) {
 			if err != nil {
 				rt.Fatal(err)
 			}
+			managers = append(managers, m)
 			id, _, err := m.Create(settings, "")
 			if err != nil {
 				rt.Fatalf("Create %s: %v", name, err)
@@ -199,9 +219,6 @@ func TestAlgorithms_property_every_setting_matches_sort_merge(t *testing.T) {
 				}
 			} else if d := sameAsSortMerge(want, got); d != "" {
 				rt.Fatalf("%s: %s", name, d)
-			}
-			if err := m.Close(context.Background()); err != nil {
-				rt.Fatal(err)
 			}
 		}
 	})
@@ -282,8 +299,9 @@ func recordedOf(t *testing.T, tel *humustest.Telemetry, names []string) []string
 
 // TestAlgorithms_the_same_measurements streams the same input, one stream
 // at a time, to a run of each algorithm, alone on a sidecar of its own: each
-// reports the same data shape, estimates and results' totals, in its
-// SealReport and ClassifyReport and in the metrics, as sort_merge does.
+// reports the same data shape and estimates, in its SealReport, the same
+// results' totals, in its ClassifyReport, and the same of all three in the
+// metrics, as sort_merge does.
 // Only time, IO, memory and diagnostics may differ, and none of them is
 // compared. hash's run is checked not to have fallen back, so that the
 // comparison is of hash's own figures. The input has more keys than the
@@ -302,7 +320,7 @@ func TestAlgorithms_the_same_measurements(t *testing.T) {
 		recorded []string
 	}
 	var want measured
-	for i, settings := range []*vennv1.JoinAlgorithm{sortmerge.Defaults(), hash.With(0)} {
+	for i, settings := range everyAlgorithm() {
 		name := settingName(settings)
 		tel := humustest.NewTelemetry()
 		e := newReportEnv(t, meterProvider(t, tel), &recorder{})
@@ -350,16 +368,8 @@ func TestAlgorithms_the_same_measurements(t *testing.T) {
 			t.Errorf("%s's results' totals %v, sort_merge's %v", name, got.report.GetResults(), want.report.GetResults())
 		}
 		if !slices.Equal(got.recorded, want.recorded) {
-			for _, s := range got.recorded {
-				if !slices.Contains(want.recorded, s) {
-					t.Errorf("%s recorded %s, which sort_merge didn't", name, s)
-				}
-			}
-			for _, s := range want.recorded {
-				if !slices.Contains(got.recorded, s) {
-					t.Errorf("sort_merge recorded %s, which %s didn't", s, name)
-				}
-			}
+			t.Errorf("%s recorded, of the data shape, estimates and results' totals:\n%s\nsort_merge:\n%s",
+				name, strings.Join(got.recorded, "\n"), strings.Join(want.recorded, "\n"))
 		}
 	}
 }

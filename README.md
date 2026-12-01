@@ -15,7 +15,7 @@ The POC set out to answer two questions, and v2 a third:
 
 1. **Does the design hold?** Yes. It passes the full end-to-end suite of PLAN.md §8.4, run against the container image once per algorithm. Its output is identical under tiny and huge memory budgets, at every parallelism tested, and identical between the algorithms and their settings.
 2. **Can Go keep to a memory budget?** Yes, but only with `GOMEMLIMIT` set. See [Performance](docs/performance.md).
-3. **Does a second algorithm pay off?** Not on the data measured so far. `hash` runs as `hash` only when what it holds, the smaller side and the larger side's values of shared keys, fits its share of the budget, and on such runs it was slower than `sort_merge`. On every larger run it fell back to `sort_merge` at Ingest and took about as long. See [`sort_merge` against `hash`](docs/performance.md#sort_merge-against-hash).
+3. **Does a second algorithm pay off?** Not on the data measured so far. `hash` runs as `hash` only when what it holds, the smaller side and the larger side's values of shared keys, fits its share of the budget, and on such runs it was slower than `sort_merge`. On every run larger than the budget it fell back to `sort_merge` at Ingest and took about as long. See [`sort_merge` against `hash`](docs/performance.md#sort_merge-against-hash).
 
 The storage and join layer follows the sorted-runs architecture recommended by [BUCKET_ARCHITECTURE_EVALUATION.md](docs/BUCKET_ARCHITECTURE_EVALUATION.md), with its six conditions for adoption built in (see [Sorted runs](docs/design.md#sorted-runs-and-the-conditions-for-adoption)). The hash-bucket design it replaced is described in that report.
 

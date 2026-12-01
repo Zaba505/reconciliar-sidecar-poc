@@ -333,10 +333,25 @@ func measure(t *testing.T, name, algo string, cfg gen.Config, target int64, opts
 	if fb := sealed.GetFallback(); fb != nil {
 		m.Fallback = fb.GetStage() + "/" + fb.GetReason()
 	}
+	// The run joins as the algorithm it named, or as sort_merge once it fell
+	// back, which sort_merge never does.
+	switch {
+	case m.Fallback == "" && m.SealedAlgorithm != algo,
+		m.Fallback != "" && (algo == "sort_merge" || m.SealedAlgorithm != "sort_merge"):
+		t.Errorf("SealRun's join_algorithm %v with fallback %v, for a run of %s", sealed.GetJoinAlgorithm(), sealed.GetFallback(), algo)
+	}
 	m.SpillFiles, m.SpillBytes = spillFiles(t, c, id)
-	for _, r := range c.Logs() {
-		if r.Body == "run sealed" && r.Attributes["venn.run_id"] == id.GetValue() {
-			m.RunSealed = r.Attributes
+	// The record can reach the container's log a moment after SealRun
+	// returns.
+	for wait := time.Now().Add(10 * time.Second); m.RunSealed == nil; time.Sleep(100 * time.Millisecond) {
+		for _, r := range c.Logs() {
+			if r.Body == "run sealed" && r.Attributes["venn.run_id"] == id.GetValue() {
+				m.RunSealed = r.Attributes
+			}
+		}
+		if m.RunSealed == nil && time.Now().After(wait) {
+			t.Errorf("no run sealed record for run %s", id.GetValue())
+			break
 		}
 	}
 

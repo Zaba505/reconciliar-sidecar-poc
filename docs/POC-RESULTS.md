@@ -77,7 +77,7 @@ Every `hash` run of the scenarios above fell back at Ingest with `build_too_larg
 | Tiny, protobuf | 275 MiB, 128 MiB budget, `GOMEMLIMIT` 90% | 2.1 / 0.24 / 2.3 s | 4.6 s | 2.3 / 0.24 / 2.2 s | 4.7 s | +1% |
 | Old generator, 1000-byte values | 10 GiB, default budget, `GOMEMLIMIT` 90% | 22.0 / 0.16 / 11.5 s | 33.6 s | 21.6 / 0.38 / 12.6 s | 34.7 s | +3% |
 
-Both algorithms were OOM-killed 1.0 to 1.3 s into ingest in the two default-budget scenarios without `GOMEMLIMIT`, as before.
+The difference is of the totals before rounding. Both algorithms were OOM-killed 1.0 to 1.3 s into ingest in the two default-budget scenarios without `GOMEMLIMIT`, as before.
 
 | Scenario | `sort_merge`: run files, pool peak, VmHWM | `hash`: run files, pool peak, VmHWM | Estimated need: `sort_merge` / `hash` |
 |---|---|---|---|
@@ -95,7 +95,7 @@ Both algorithms were OOM-killed 1.0 to 1.3 s into ingest in the two default-budg
 | Tiny, protobuf, 275 MiB, 128 MiB budget, `GOMEMLIMIT` 90% | 4, 126.3 MiB, 303 MiB | 4, 126.3 MiB, 301 MiB | 18 MiB / 0.57 GiB |
 | Tiny, protobuf, 275 MiB, 128 MiB budget, `GOMEMLIMIT` unset | 4, 126.3 MiB, 304 MiB | 4, 126.3 MiB, 298 MiB | 18 MiB / 0.57 GiB |
 
-- **The difference is within this machine's noise,** −7% to +15%, which a single pass can't narrow; the earlier passes differed by up to 25% in join time. Seal took longer after a fallback, 0.24 to 0.95 s against 0.02 to 0.49 s, for the conversion, and two runs ended with one run file more.
+- **The difference is within this machine's noise,** −7% to +15%, which a single pass can't narrow; the earlier passes differed by up to 25% in join time. Seal took as long or longer after a fallback, 0.24 to 0.95 s against 0.02 to 0.49 s, for the conversion, and two runs ended with one run file more.
 - **The memory was the same:** the pool peaks to within 0.1 MiB, and the peak resident set within the earlier passes' 8%, but for the 10 GiB 128 MiB-budget run with `GOMEMLIMIT` 90%, where `sort_merge`'s was 391 MiB and `hash`'s 341 MiB, both well under the limit.
 - **The estimates say so before a run is tried.** Every run's report, under either algorithm, estimated `hash`'s need at 0.9 to 2.1 times the run's key and value bytes, against `sort_merge`'s 18 to 111 MiB, so a client can read from one `sort_merge` run that `hash` won't fit the next one like it.
 
