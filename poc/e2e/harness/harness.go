@@ -1,4 +1,4 @@
-// Package harness runs the recon-sidecar image in podman or docker for the
+// Package harness runs the venn-sidecar image in podman or docker for the
 // e2e tests, through the engine's CLI.
 //
 // A test package calls Main from its TestMain, and each test starts its own
@@ -40,21 +40,21 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 )
 
 // The ports and data directory of the image.
 const (
 	apiPort          = "7443"
 	healthPort       = "8081"
-	containerDataDir = "/var/lib/recon"
+	containerDataDir = "/var/lib/venn"
 	hostIP           = "127.0.0.1"
 	readyTimeout     = 60 * time.Second
 	samplePeriod     = 500 * time.Millisecond
 	defaultMemory    = "1g"
 	startAttempts    = 5
 	// defaultDataRoot holds the containers' data directories unless
-	// RECON_E2E_DATA_ROOT names another. A data root must not be a tmpfs,
+	// VENN_E2E_DATA_ROOT names another. A data root must not be a tmpfs,
 	// whose pages are charged to the container's memory cgroup (§6.3), and
 	// /tmp often is.
 	defaultDataRoot = "/var/tmp"
@@ -70,13 +70,13 @@ var env struct {
 }
 
 // Main sets up the harness, runs the tests and cleans up, returning the
-// exit code for os.Exit. It reads the engine from RECON_E2E_ENGINE (podman
-// or docker by default), the image from RECON_E2E_IMAGE
-// (recon-sidecar:dev by default) and the directory to make the containers'
-// data directories in from RECON_E2E_DATA_ROOT (/var/tmp by default), and
+// exit code for os.Exit. It reads the engine from VENN_E2E_ENGINE (podman
+// or docker by default), the image from VENN_E2E_IMAGE
+// (venn-sidecar:dev by default) and the directory to make the containers'
+// data directories in from VENN_E2E_DATA_ROOT (/var/tmp by default), and
 // generates the TLS certificates every container is given.
 func Main(m *testing.M) int {
-	env.engine = os.Getenv("RECON_E2E_ENGINE")
+	env.engine = os.Getenv("VENN_E2E_ENGINE")
 	if env.engine == "" {
 		for _, name := range []string{"podman", "docker"} {
 			if p, err := exec.LookPath(name); err == nil {
@@ -86,12 +86,12 @@ func Main(m *testing.M) int {
 		}
 	}
 	if env.engine == "" {
-		fmt.Fprintln(os.Stderr, "harness: neither podman nor docker found; set RECON_E2E_ENGINE")
+		fmt.Fprintln(os.Stderr, "harness: neither podman nor docker found; set VENN_E2E_ENGINE")
 		return 1
 	}
-	env.image = os.Getenv("RECON_E2E_IMAGE")
+	env.image = os.Getenv("VENN_E2E_IMAGE")
 	if env.image == "" {
-		env.image = "recon-sidecar:dev"
+		env.image = "venn-sidecar:dev"
 	}
 	if out, err := engine(context.Background(), "image", "inspect", env.image); err != nil {
 		fmt.Fprintf(os.Stderr, "harness: image %s not found (run make image): %v\n%s", env.image, err, out)
@@ -100,7 +100,7 @@ func Main(m *testing.M) int {
 	out, _ := engine(context.Background(), "info", "--format", "{{.Host.Security.Rootless}}")
 	env.rootless = strings.TrimSpace(string(out)) == "true"
 
-	dir, err := os.MkdirTemp("", "recon-e2e-tls-")
+	dir, err := os.MkdirTemp("", "venn-e2e-tls-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "harness:", err)
 		return 1
@@ -115,7 +115,7 @@ func Main(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, "harness:", err)
 		return 1
 	}
-	if env.data, err = os.MkdirTemp(root, "recon-e2e-data-"); err != nil {
+	if env.data, err = os.MkdirTemp(root, "venn-e2e-data-"); err != nil {
 		fmt.Fprintln(os.Stderr, "harness:", err)
 		return 1
 	}
@@ -129,11 +129,11 @@ func Main(m *testing.M) int {
 }
 
 // dataRoot returns the directory to make the containers' data directories
-// in: RECON_E2E_DATA_ROOT, or defaultDataRoot if it is unset. It makes the
+// in: VENN_E2E_DATA_ROOT, or defaultDataRoot if it is unset. It makes the
 // directory absolute, because the engine takes a relative bind-mount
 // source for the name of a volume.
 func dataRoot() (string, error) {
-	root := os.Getenv("RECON_E2E_DATA_ROOT")
+	root := os.Getenv("VENN_E2E_DATA_ROOT")
 	if root == "" {
 		return defaultDataRoot, nil
 	}
@@ -167,7 +167,7 @@ func Env(name, value string) Option {
 }
 
 // Unset removes one of the harness's default variables, such as
-// RECON_TLS_KEY_FILE.
+// VENN_TLS_KEY_FILE.
 func Unset(name string) Option {
 	return func(c *config) { delete(c.env, name) }
 }
@@ -208,7 +208,7 @@ type Container struct {
 	HealthAddr string // 127.0.0.1:port of the plaintext health service
 
 	Conn   *grpc.ClientConn // TLS connection to the API
-	Client reconv1.ReconcilerClient
+	Client vennv1.VennClient
 	Health healthpb.HealthClient
 
 	healthConn *grpc.ClientConn
@@ -227,8 +227,8 @@ func Start(t testing.TB, opts ...Option) *Container {
 	}
 	cfg := &config{
 		env: map[string]string{
-			"RECON_TLS_CERT_FILE": ContainerTLS + "/" + CertFile,
-			"RECON_TLS_KEY_FILE":  ContainerTLS + "/" + KeyFile,
+			"VENN_TLS_CERT_FILE": ContainerTLS + "/" + CertFile,
+			"VENN_TLS_KEY_FILE":  ContainerTLS + "/" + KeyFile,
 		},
 		memory: defaultMemory,
 	}
@@ -312,7 +312,7 @@ func run(t testing.TB, args []string) (string, [2]int) {
 		if err := reservePorts(hostPorts[:]); err != nil {
 			t.Fatalf("harness: %v", err)
 		}
-		name := "recon-e2e-" + strings.ToLower(rand.Text()[:12])
+		name := "venn-e2e-" + strings.ToLower(rand.Text()[:12])
 		runArgs := append([]string{"run", "-d", "--name", name,
 			"-p", fmt.Sprintf("%s:%d:%s", hostIP, hostPorts[0], apiPort),
 			"-p", fmt.Sprintf("%s:%d:%s", hostIP, hostPorts[1], healthPort),
@@ -359,7 +359,7 @@ func (c *Container) connect() {
 	if err != nil {
 		c.t.Fatalf("harness: dial API: %v", err)
 	}
-	c.Client = reconv1.NewReconcilerClient(c.Conn)
+	c.Client = vennv1.NewVennClient(c.Conn)
 }
 
 func (c *Container) closeClients() {

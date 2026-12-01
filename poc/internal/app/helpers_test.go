@@ -44,10 +44,10 @@ func newTestEnv(t *testing.T) *testEnv {
 		host: h,
 		ca:   ca,
 		env: map[string]string{
-			"RECON_TLS_CERT_FILE":    h.Path("tls/server.pem"),
-			"RECON_TLS_KEY_FILE":     h.Path("tls/server-key.pem"),
-			"RECON_DATA_DIR":         h.Path("data"),
-			"RECON_DISK_LIMIT_BYTES": "1GiB",
+			"VENN_TLS_CERT_FILE":    h.Path("tls/server.pem"),
+			"VENN_TLS_KEY_FILE":     h.Path("tls/server-key.pem"),
+			"VENN_DATA_DIR":         h.Path("data"),
+			"VENN_DISK_LIMIT_BYTES": "1GiB",
 		},
 		cgroup: h.Path("cgroup/memory.max"),
 	}

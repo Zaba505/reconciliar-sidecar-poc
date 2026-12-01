@@ -12,23 +12,23 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"poc/e2e/harness"
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/oracle"
 )
 
-// expected returns the results a correct Join of c's run gives, in the
+// expected returns the results a correct Classify of c's run gives, in the
 // oracle's order.
-func expected(c Config) []*reconv1.JoinResult {
+func expected(c Config) []*vennv1.ClassifyResult {
 	var records []oracle.Record
 	for r := range c.Records(0, 1) {
 		records = append(records, oracle.Record{Side: oracle.Side(r.Side - 1), Key: r.Key, Value: r.Value})
 	}
-	return oracle.Join(records)
+	return oracle.Classify(records)
 }
 
-// shuffled shuffles results, and the values of each Match, the way a Join
+// shuffled shuffles results, and the values of each Match, the way a Classify
 // may order them.
-func shuffled(results []*reconv1.JoinResult, seed uint64) []*reconv1.JoinResult {
+func shuffled(results []*vennv1.ClassifyResult, seed uint64) []*vennv1.ClassifyResult {
 	r := rand.New(rand.NewPCG(seed, 1))
 	r.Shuffle(len(results), func(i, j int) { results[i], results[j] = results[j], results[i] })
 	for _, res := range results {
@@ -41,17 +41,17 @@ func shuffled(results []*reconv1.JoinResult, seed uint64) []*reconv1.JoinResult 
 }
 
 // cloned deep-copies results, so that a test can change them.
-func cloned(results []*reconv1.JoinResult) []*reconv1.JoinResult {
-	out := make([]*reconv1.JoinResult, len(results))
+func cloned(results []*vennv1.ClassifyResult) []*vennv1.ClassifyResult {
+	out := make([]*vennv1.ClassifyResult, len(results))
 	for i, r := range results {
-		out[i] = proto.Clone(r).(*reconv1.JoinResult)
+		out[i] = proto.Clone(r).(*vennv1.ClassifyResult)
 	}
 	return out
 }
 
 // verify checks results with a Verifier of c that has workers workers,
 // and returns the first error it found.
-func verify(c Config, workers int, results []*reconv1.JoinResult) error {
+func verify(c Config, workers int, results []*vennv1.ClassifyResult) error {
 	v := newVerifier(c, workers)
 	for _, r := range results {
 		if v.Add(r) != nil {
@@ -69,7 +69,7 @@ func name(c Config) string {
 	return fmt.Sprintf("%s-%v+%s-%v/%v/%v", c.Left.Schema.Name, c.Left.Encoding, c.Right.Schema.Name, c.Right.Encoding, c.Mix, c.KeyFormat)
 }
 
-func TestVerifier_accepts_a_correct_Join(t *testing.T) {
+func TestVerifier_accepts_a_correct_Classify(t *testing.T) {
 	var configs []Config
 	for _, mix := range []Mix{Stress, Typical} {
 		for _, f := range []KeyFormat{DecimalKeys, RFKeys} {
@@ -103,7 +103,7 @@ type picks struct {
 	match int // a Match with at least two left values
 }
 
-func pick(t *testing.T, c Config, results []*reconv1.JoinResult) picks {
+func pick(t *testing.T, c Config, results []*vennv1.ClassifyResult) picks {
 	p := picks{-1, -1, -1}
 	for i, r := range results {
 		switch {
@@ -125,97 +125,97 @@ func pick(t *testing.T, c Config, results []*reconv1.JoinResult) picks {
 }
 
 func TestVerifier_rejects_mistakes(t *testing.T) {
-	leftOnly := func(rs []*reconv1.JoinResult, i int) *reconv1.Record { return rs[i].GetLeftOnly() }
-	key := func(c Config, rs []*reconv1.JoinResult, i int) int {
+	leftOnly := func(rs []*vennv1.ClassifyResult, i int) *vennv1.Record { return rs[i].GetLeftOnly() }
+	key := func(c Config, rs []*vennv1.ClassifyResult, i int) int {
 		k, _ := c.ParseKey(leftOnly(rs, i).GetKey())
 		return k
 	}
 	mistakes := []struct {
 		name string
 		want string // in the error
-		make func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult
+		make func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult
 	}{
-		{"a value of another key", "isn't one of its 1: it is value 0 of key", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a value of another key", "isn't one of its 1: it is value 0 of key", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			leftOnly(rs, p.one).Value = leftOnly(rs, p.two).Value
 			return rs
 		}},
-		{"a value of the other side", "isn't one of its 1: it is right value 0 of key", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a value of the other side", "isn't one of its 1: it is right value 0 of key", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			leftOnly(rs, p.one).Value = c.Value(harness.Right, key(c, rs, p.one), 0)
 			return rs
 		}},
-		{"a value it doesn't have", "isn't one of its 1: it is value 1", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a value it doesn't have", "isn't one of its 1: it is value 1", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			leftOnly(rs, p.one).Value = c.Value(harness.Left, key(c, rs, p.one), 1)
 			return rs
 		}},
-		{"a changed byte", "it differs from value", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a changed byte", "it differs from value", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			v := rs[p.match].GetBoth().GetRight()[0]
 			v[len(v)-1] ^= 1
 			return rs
 		}},
-		{"a truncated value", "it differs from value 0 at byte", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a truncated value", "it differs from value 0 at byte", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			r := leftOnly(rs, p.one)
 			r.Value = r.Value[:len(r.Value)-1]
 			return rs
 		}},
-		{"a value cut to 4 bytes", "its 4 bytes name no left record of the run", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a value cut to 4 bytes", "its 4 bytes name no left record of the run", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			r := leftOnly(rs, p.one)
 			r.Value = r.Value[:4]
 			return rs
 		}},
-		{"a duplicate result", "seen twice", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
-			return append(rs, proto.Clone(rs[p.one]).(*reconv1.JoinResult))
+		{"a duplicate result", "seen twice", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
+			return append(rs, proto.Clone(rs[p.one]).(*vennv1.ClassifyResult))
 		}},
-		{"a duplicate value in a Match", "appears twice", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a duplicate value in a Match", "appears twice", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			m := rs[p.match].GetBoth()
 			m.Left[1] = m.Left[0]
 			return rs
 		}},
-		{"a missing value in a Match", "left values, want", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a missing value in a Match", "left values, want", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			m := rs[p.match].GetBoth()
 			m.Left = m.Left[1:]
 			return rs
 		}},
-		{"a missing result", "keys are missing results", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a missing result", "keys are missing results", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			return slices.Delete(rs, p.one, p.one+1)
 		}},
-		{"a Match for a one-sided key", "a Match, but it has 1 left and 0 right records", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a Match for a one-sided key", "a Match, but it has 1 left and 0 right records", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			r := leftOnly(rs, p.one)
-			rs[p.one] = &reconv1.JoinResult{Result: &reconv1.JoinResult_Both{Both: &reconv1.Match{Key: r.Key, Left: [][]byte{r.Value}, Right: [][]byte{r.Value}}}}
+			rs[p.one] = &vennv1.ClassifyResult{Result: &vennv1.ClassifyResult_Both{Both: &vennv1.Match{Key: r.Key, Left: [][]byte{r.Value}, Right: [][]byte{r.Value}}}}
 			return rs
 		}},
-		{"a one-sided result for a matched key", "a left-only result, but it has", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a one-sided result for a matched key", "a left-only result, but it has", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			m := rs[p.match].GetBoth()
-			rs[p.match] = &reconv1.JoinResult{Result: &reconv1.JoinResult_LeftOnly{LeftOnly: &reconv1.Record{Key: m.Key, Value: m.Left[0]}}}
+			rs[p.match] = &vennv1.ClassifyResult{Result: &vennv1.ClassifyResult_LeftOnly{LeftOnly: &vennv1.Record{Key: m.Key, Value: m.Left[0]}}}
 			return rs
 		}},
-		{"the wrong side's state", "a right-only result, but it has 1 left and 0 right records", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
-			rs[p.one] = &reconv1.JoinResult{Result: &reconv1.JoinResult_RightOnly{RightOnly: leftOnly(rs, p.one)}}
+		{"the wrong side's state", "a right-only result, but it has 1 left and 0 right records", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
+			rs[p.one] = &vennv1.ClassifyResult{Result: &vennv1.ClassifyResult_RightOnly{RightOnly: leftOnly(rs, p.one)}}
 			return rs
 		}},
-		{"an unknown key", "unexpected key", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"an unknown key", "unexpected key", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			leftOnly(rs, p.one).Key = c.Key(c.Keys)
 			return rs
 		}},
-		{"a malformed key", "unexpected key", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a malformed key", "unexpected key", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			leftOnly(rs, p.one).Key = []byte("key-12")
 			return rs
 		}},
-		{"a result with no state", "no state", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
-			return append(rs, &reconv1.JoinResult{})
+		{"a result with no state", "no state", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
+			return append(rs, &vennv1.ClassifyResult{})
 		}},
-		{"an empty Match", "unexpected key", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
-			return append(rs, &reconv1.JoinResult{Result: &reconv1.JoinResult_Both{}})
+		{"an empty Match", "unexpected key", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
+			return append(rs, &vennv1.ClassifyResult{Result: &vennv1.ClassifyResult_Both{}})
 		}},
-		{"an empty right-only result", "unexpected key", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
-			return append(rs, &reconv1.JoinResult{Result: &reconv1.JoinResult_RightOnly{}})
+		{"an empty right-only result", "unexpected key", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
+			return append(rs, &vennv1.ClassifyResult{Result: &vennv1.ClassifyResult_RightOnly{}})
 		}},
-		{"a correct value under the key in another format", "unexpected key", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a correct value under the key in another format", "unexpected key", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			other := c
 			other.KeyFormat = RFKeys + DecimalKeys - c.KeyFormat
 			leftOnly(rs, p.one).Key = other.Key(key(c, rs, p.one))
 			return rs
 		}},
-		{"a correct value under its key in lower case", "unexpected key", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a correct value under its key in lower case", "unexpected key", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			r := leftOnly(rs, p.one)
 			r.Key = bytes.ToLower(r.Key)
 			if c.KeyFormat == DecimalKeys {
@@ -223,11 +223,11 @@ func TestVerifier_rejects_mistakes(t *testing.T) {
 			}
 			return rs
 		}},
-		{"a Match without its right values", "right values, want", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a Match without its right values", "right values, want", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			rs[p.match].GetBoth().Right = nil
 			return rs
 		}},
-		{"a Match with an extra value", "left values, want", func(c Config, rs []*reconv1.JoinResult, p picks) []*reconv1.JoinResult {
+		{"a Match with an extra value", "left values, want", func(c Config, rs []*vennv1.ClassifyResult, p picks) []*vennv1.ClassifyResult {
 			m := rs[p.match].GetBoth()
 			k, _ := c.ParseKey(m.Key)
 			l, _ := c.Counts(k)
@@ -268,7 +268,7 @@ func TestVerifier_Add_stops_at_the_first_error(t *testing.T) {
 	for _, w := range []int{1, 4} {
 		t.Run(fmt.Sprintf("%d workers", w), func(t *testing.T) {
 			rs := cloned(results)
-			i := slices.IndexFunc(rs, func(r *reconv1.JoinResult) bool { return r.GetLeftOnly() != nil })
+			i := slices.IndexFunc(rs, func(r *vennv1.ClassifyResult) bool { return r.GetLeftOnly() != nil })
 			rs[0], rs[i] = rs[i], rs[0]
 			bad := rs[0].GetLeftOnly().Value
 			bad[len(bad)-1] ^= 1
@@ -328,7 +328,7 @@ func TestVerifier_leaves_nothing_running(t *testing.T) {
 			break
 		}
 	}
-	for name, rs := range map[string][]*reconv1.JoinResult{
+	for name, rs := range map[string][]*vennv1.ClassifyResult{
 		"after an error": bad,
 		"part way":       results[:len(results)/2],
 	} {
@@ -445,8 +445,8 @@ func TestVerifier_of_no_keys(t *testing.T) {
 	if err := verify(c, 3, nil); err != nil {
 		t.Errorf("no results: %v", err)
 	}
-	r := &reconv1.JoinResult{Result: &reconv1.JoinResult_LeftOnly{LeftOnly: &reconv1.Record{Key: c.Key(0), Value: c.Value(harness.Left, 0, 0)}}}
-	if err := verify(c, 3, []*reconv1.JoinResult{r}); err == nil || !strings.Contains(err.Error(), "unexpected key") {
+	r := &vennv1.ClassifyResult{Result: &vennv1.ClassifyResult_LeftOnly{LeftOnly: &vennv1.Record{Key: c.Key(0), Value: c.Value(harness.Left, 0, 0)}}}
+	if err := verify(c, 3, []*vennv1.ClassifyResult{r}); err == nil || !strings.Contains(err.Error(), "unexpected key") {
 		t.Errorf("a result: got %v, want an unexpected key", err)
 	}
 }

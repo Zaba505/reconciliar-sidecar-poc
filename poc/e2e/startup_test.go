@@ -16,7 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"poc/e2e/harness"
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 )
 
 func TestHealth(t *testing.T) {
@@ -38,7 +38,7 @@ func TestHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = plain.Close() }()
-	_, err = reconv1.NewReconcilerClient(plain).DeleteRun(ctx, &reconv1.DeleteRunRequest{})
+	_, err = vennv1.NewVennClient(plain).DeleteRun(ctx, &vennv1.DeleteRunRequest{})
 	if status.Code(err) != codes.Unavailable {
 		t.Errorf("plaintext API call: %v, want Unavailable", err)
 	}
@@ -49,7 +49,7 @@ func TestHealth(t *testing.T) {
 			t.Fatalf("TLS connection to the API never turned ready; last state %v", st)
 		}
 	}
-	_, err = c.Client.DeleteRun(ctx, &reconv1.DeleteRunRequest{})
+	_, err = c.Client.DeleteRun(ctx, &vennv1.DeleteRunRequest{})
 	if status.Code(err) == codes.Unavailable {
 		t.Errorf("TLS API call: %v, want it to reach the server", err)
 	}
@@ -62,11 +62,11 @@ func TestConfigValidation(t *testing.T) {
 		opts    []harness.Option
 		wantVar string
 	}{
-		{"missing TLS cert file", []harness.Option{harness.Env("RECON_TLS_CERT_FILE", harness.ContainerTLS+"/missing.pem")}, "RECON_TLS_CERT_FILE"},
-		{"missing TLS key file", []harness.Option{harness.Unset("RECON_TLS_KEY_FILE")}, "RECON_TLS_KEY_FILE"},
-		{"memory limit above --memory", []harness.Option{harness.Memory("256m"), harness.Env("RECON_MEMORY_LIMIT_BYTES", "512MiB")}, "RECON_MEMORY_LIMIT_BYTES"},
-		{"unwritable data dir", []harness.Option{harness.ReadOnlyDataDir()}, "RECON_DATA_DIR"},
-		{"max buckets 0", []harness.Option{harness.Env("RECON_MAX_BUCKETS", "0")}, "RECON_MAX_BUCKETS"},
+		{"missing TLS cert file", []harness.Option{harness.Env("VENN_TLS_CERT_FILE", harness.ContainerTLS+"/missing.pem")}, "VENN_TLS_CERT_FILE"},
+		{"missing TLS key file", []harness.Option{harness.Unset("VENN_TLS_KEY_FILE")}, "VENN_TLS_KEY_FILE"},
+		{"memory limit above --memory", []harness.Option{harness.Memory("256m"), harness.Env("VENN_MEMORY_LIMIT_BYTES", "512MiB")}, "VENN_MEMORY_LIMIT_BYTES"},
+		{"unwritable data dir", []harness.Option{harness.ReadOnlyDataDir()}, "VENN_DATA_DIR"},
+		{"max runs 0", []harness.Option{harness.Env("VENN_MAX_RUNS", "0")}, "VENN_MAX_RUNS"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,16 +97,16 @@ func TestConfigDefaults(t *testing.T) {
 		t.Fatal("no \"effective limits\" record in the logs")
 	}
 	want := map[string]int64{
-		"recon.memory_limit_bytes": (512 << 20) * 7 / 10,
-		"recon.join_parallelism":   2,
-		"recon.max_buckets":        4096,
+		"venn.memory_limit_bytes": (512 << 20) * 7 / 10,
+		"venn.join_parallelism":   2,
+		"venn.max_runs":           8,
 	}
 	for k, v := range want {
 		if got, ok := rec.Int(k); !ok || got != v {
 			t.Errorf("%s = %d (present %t), want %d", k, got, ok, v)
 		}
 	}
-	if got, ok := rec.Int("recon.disk_limit_bytes"); !ok || got <= 0 {
-		t.Errorf("recon.disk_limit_bytes = %d (present %t), want a positive default", got, ok)
+	if got, ok := rec.Int("venn.disk_limit_bytes"); !ok || got <= 0 {
+		t.Errorf("venn.disk_limit_bytes = %d (present %t), want a positive default", got, ok)
 	}
 }

@@ -1,6 +1,6 @@
 //go:build e2e
 
-// Package e2e tests the recon-sidecar image as a running container.
+// Package e2e tests the venn-sidecar image as a running container.
 package e2e
 
 import (

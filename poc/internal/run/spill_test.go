@@ -24,7 +24,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"pgregory.net/rapid"
 
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/join"
 	"poc/internal/mem"
 	"poc/internal/oracle"
@@ -35,7 +35,7 @@ import (
 // message is one ingest message: records of one side.
 type message struct {
 	side    record.Side
-	records []*reconv1.Record
+	records []*vennv1.Record
 	size    int64
 }
 
@@ -48,10 +48,10 @@ func messages(records []oracle.Record, per int) ([]message, []oracle.Record) {
 			msgs = append(msgs, message{side: record.Side(r.Side)})
 		}
 		m := &msgs[len(msgs)-1]
-		m.records = append(m.records, &reconv1.Record{Key: r.Key, Value: r.Value})
+		m.records = append(m.records, &vennv1.Record{Key: r.Key, Value: r.Value})
 	}
 	for i := range msgs {
-		msgs[i].size = int64(proto.Size(&reconv1.RecordBatch{Records: msgs[i].records}))
+		msgs[i].size = int64(proto.Size(&vennv1.RecordBatch{Records: msgs[i].records}))
 	}
 	return msgs, records
 }
@@ -100,7 +100,7 @@ func randomRecords(rng *rand.Rand, n, keys, valueSize int) []oracle.Record {
 	return out
 }
 
-func joinRun(r *Run) ([]*reconv1.JoinResult, error) { return joinAll(r) }
+func classifyRun(r *Run) ([]*vennv1.ClassifyResult, error) { return classifyAll(r) }
 
 var runFilePath = regexp.MustCompile(`^[0-9]{6}\.run$`)
 
@@ -130,7 +130,7 @@ func TestRun_spills_past_the_budget_and_joins_like_the_oracle(t *testing.T) {
 	e := newEnv(t, 256<<10)
 	logs := &recorder{}
 	e.m.log = slog.New(logs)
-	id, r := e.create(t, 16)
+	id, r := e.create(t)
 	msgs, records := messages(randomRecords(rand.New(rand.NewPCG(1, 1)), 20_000, 3000, 200), 200)
 	if err := ingestStreams(r, 3, msgs); err != nil {
 		t.Fatal(err)
@@ -145,7 +145,7 @@ func TestRun_spills_past_the_budget_and_joins_like_the_oracle(t *testing.T) {
 	// Seal wrote the rest as one more file, and merged files until one
 	// worker reads them.
 	sealed := logs.find("run sealed")
-	if len(sealed) != 1 || sealed[0]["recon.run_files"].Int64() != int64(len(r.buf.Files())) || sealed[0]["recon.spills"].Int64() < int64(len(files)+1) {
+	if len(sealed) != 1 || sealed[0]["venn.run_files"].Int64() != int64(len(r.buf.Files())) || sealed[0]["venn.spills"].Int64() < int64(len(files)+1) {
 		t.Errorf("run sealed records %v, want one with the run's %d files, after %d spills or more", sealed, len(r.buf.Files()), len(files)+1)
 	}
 	if got := runFileNames(t, r.dir); len(got) != len(r.buf.Files()) {
@@ -154,36 +154,36 @@ func TestRun_spills_past_the_budget_and_joins_like_the_oracle(t *testing.T) {
 	if e.inUse() != spill.FilesMem(r.buf.Files()) {
 		t.Errorf("a sealed run that spilled holds %d bytes, want its files' tables only", e.inUse())
 	}
-	got, err := joinRun(r)
+	got, err := classifyRun(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := oracle.Diff(oracle.Join(records), got); d != "" {
+	if d := oracle.Diff(oracle.Classify(records), got); d != "" {
 		t.Error(d)
 	}
-	again, err := joinRun(r)
+	again, err := classifyRun(r)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d := oracle.Diff(got, again); d != "" {
-		t.Errorf("a second Join differs: %s", d)
+		t.Errorf("a second Classify differs: %s", d)
 	}
 	if e.pool.Peak() > e.pool.Limit() {
 		t.Errorf("pool peak %d, above the limit %d", e.pool.Peak(), e.pool.Limit())
 	}
-	finished := logs.find("join finished")
+	finished := logs.find("classify finished")
 	if len(finished) != 2 {
-		t.Fatalf("%d join finished records, want one per Join", len(finished))
+		t.Fatalf("%d classify finished records, want one per Classify", len(finished))
 	}
 	attrs := finished[1]
-	if attrs["recon.run_id"].String() != id || attrs["recon.join_files"].Int64() != int64(len(r.buf.Files())) || attrs["recon.join_workers"].Int64() < 1 || attrs["recon.join_tasks"].Int64() < 2 {
-		t.Errorf("join finished record %v, want the run's ID, files, workers and tasks", attrs)
+	if attrs["venn.run_id"].String() != id || attrs["venn.join_files"].Int64() != int64(len(r.buf.Files())) || attrs["venn.join_workers"].Int64() < 1 || attrs["venn.join_tasks"].Int64() < 2 {
+		t.Errorf("classify finished record %v, want the run's ID, files, workers and tasks", attrs)
 	}
-	if attrs["recon.pool_peak_bytes"].Int64() != e.pool.Peak() || attrs["recon.disk_peak_bytes"].Int64() != e.disk.Peak() {
-		t.Errorf("join finished record %v, want the pool's peak %d and the disk's %d", attrs, e.pool.Peak(), e.disk.Peak())
+	if attrs["venn.pool_peak_bytes"].Int64() != e.pool.Peak() || attrs["venn.disk_peak_bytes"].Int64() != e.disk.Peak() {
+		t.Errorf("classify finished record %v, want the pool's peak %d and the disk's %d", attrs, e.pool.Peak(), e.disk.Peak())
 	}
-	if attrs["recon.go_peak_bytes"].Int64() <= 0 || attrs["recon.join_read_buffer_bytes"].Int64() < spill.Align {
-		t.Errorf("join finished record %v, want the Go runtime's peak memory and the read buffers' size", attrs)
+	if attrs["venn.go_peak_bytes"].Int64() <= 0 || attrs["venn.join_read_buffer_bytes"].Int64() < spill.Align {
+		t.Errorf("classify finished record %v, want the Go runtime's peak memory and the read buffers' size", attrs)
 	}
 
 	if err := e.m.Delete(id); err != nil {
@@ -199,7 +199,7 @@ func TestRun_spills_past_the_budget_and_joins_like_the_oracle(t *testing.T) {
 
 func TestRun_a_run_that_never_spilled_stays_in_memory(t *testing.T) {
 	e := newEnvWithDisk(t, 1<<20, 1)
-	_, r := e.create(t, 4)
+	_, r := e.create(t)
 	msgs, records := messages(randomRecords(rand.New(rand.NewPCG(2, 1)), 2000, 300, 100), 50)
 	if err := ingestStreams(r, 2, msgs); err != nil {
 		t.Fatal(err)
@@ -207,11 +207,11 @@ func TestRun_a_run_that_never_spilled_stays_in_memory(t *testing.T) {
 	if _, err := r.Seal(); err != nil {
 		t.Fatalf("Seal of a run in memory with no disk: %v", err)
 	}
-	got, err := joinRun(r)
+	got, err := classifyRun(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := oracle.Diff(oracle.Join(records), got); d != "" {
+	if d := oracle.Diff(oracle.Classify(records), got); d != "" {
 		t.Error(d)
 	}
 	if files := runFileNames(t, r.dir); len(files) != 0 {
@@ -221,7 +221,7 @@ func TestRun_a_run_that_never_spilled_stays_in_memory(t *testing.T) {
 
 func TestRun_DISK_EXHAUSTED_during_ingest_fails_the_run(t *testing.T) {
 	e := newEnvWithDisk(t, 64<<10, 128<<10)
-	id, r := e.create(t, 4)
+	id, r := e.create(t)
 	msgs, _ := messages(randomRecords(rand.New(rand.NewPCG(2, 2)), 5000, 1000, 200), 50)
 	err := ingestStreams(r, 1, msgs)
 	if !errors.Is(err, spill.ErrDiskExhausted) {
@@ -231,7 +231,7 @@ func TestRun_DISK_EXHAUSTED_during_ingest_fails_the_run(t *testing.T) {
 		t.Errorf("%d bytes on disk, above the limit", e.disk.Used())
 	}
 	_, err = r.Seal()
-	wantReason(t, "Seal", err, reconv1.ErrorReason_ERROR_REASON_RUN_FAILED)
+	wantReason(t, "Seal", err, vennv1.ErrorReason_ERROR_REASON_RUN_FAILED)
 	if err := e.m.Delete(id); err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func TestRun_DISK_EXHAUSTED_during_ingest_fails_the_run(t *testing.T) {
 	}
 
 	// The disk is free again.
-	_, r = e.create(t, 4)
+	_, r = e.create(t)
 	msgs, records := messages(randomRecords(rand.New(rand.NewPCG(3, 3)), 1000, 300, 100), 50)
 	if err := ingestStreams(r, 1, msgs); err != nil {
 		t.Fatalf("Ingest after the Delete: %v", err)
@@ -251,18 +251,18 @@ func TestRun_DISK_EXHAUSTED_during_ingest_fails_the_run(t *testing.T) {
 	if _, err := r.Seal(); err != nil {
 		t.Fatal(err)
 	}
-	got, err := joinRun(r)
+	got, err := classifyRun(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := oracle.Diff(oracle.Join(records), got); d != "" {
+	if d := oracle.Diff(oracle.Classify(records), got); d != "" {
 		t.Error(d)
 	}
 }
 
 func TestRun_DISK_EXHAUSTED_fails_the_reserving_run_only(t *testing.T) {
 	e := newEnvWithDisk(t, 64<<10, 1)
-	_, full := e.create(t, 1)
+	_, full := e.create(t)
 	msgs, want := messages(randomRecords(rand.New(rand.NewPCG(4, 4)), 100, 20, 200), 10)
 	if err := ingestStreams(full, 1, msgs); err != nil {
 		t.Fatal(err)
@@ -271,7 +271,7 @@ func TestRun_DISK_EXHAUSTED_fails_the_reserving_run_only(t *testing.T) {
 	// Making room for this message means spilling the other run, which the
 	// disk can't hold: the stream fails, and its run with it, though it
 	// accepted no record.
-	_, r := e.create(t, 1)
+	_, r := e.create(t)
 	in, err := r.BeginIngest()
 	if err != nil {
 		t.Fatal(err)
@@ -282,16 +282,16 @@ func TestRun_DISK_EXHAUSTED_fails_the_reserving_run_only(t *testing.T) {
 	}
 	in.Abandon()
 	_, err = r.Seal()
-	wantReason(t, "Seal of the run whose stream hit the disk limit", err, reconv1.ErrorReason_ERROR_REASON_RUN_FAILED)
+	wantReason(t, "Seal of the run whose stream hit the disk limit", err, vennv1.ErrorReason_ERROR_REASON_RUN_FAILED)
 
 	if _, err := full.Seal(); err != nil {
 		t.Fatalf("the other run: %v", err)
 	}
-	got, err := joinRun(full)
+	got, err := classifyRun(full)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := oracle.Diff(oracle.Join(want), got); d != "" {
+	if d := oracle.Diff(oracle.Classify(want), got); d != "" {
 		t.Error(d)
 	}
 }
@@ -302,7 +302,7 @@ func TestRun_DISK_EXHAUSTED_fails_the_reserving_run_only(t *testing.T) {
 // Seal succeeds.
 func TestRun_DISK_EXHAUSTED_at_Seal_leaves_the_run_OPEN(t *testing.T) {
 	e := newEnvWithDisk(t, 128<<10, 1<<20)
-	_, r := e.create(t, 4)
+	_, r := e.create(t)
 	msgs, records := messages(randomRecords(rand.New(rand.NewPCG(5, 4)), 3000, 500, 100), 50)
 	if err := ingestStreams(r, 1, msgs); err != nil {
 		t.Fatal(err)
@@ -311,7 +311,7 @@ func TestRun_DISK_EXHAUSTED_at_Seal_leaves_the_run_OPEN(t *testing.T) {
 		t.Fatal("the run didn't spill")
 	}
 	// Another run takes what is left of the disk.
-	otherID, _ := e.create(t, 1)
+	otherID, _ := e.create(t)
 	filler := e.disk.Limit() - e.disk.Used()
 	if err := e.disk.Reserve(filler); err != nil {
 		t.Fatal(err)
@@ -320,8 +320,8 @@ func TestRun_DISK_EXHAUSTED_at_Seal_leaves_the_run_OPEN(t *testing.T) {
 	if !errors.Is(err, spill.ErrDiskExhausted) {
 		t.Fatalf("Seal with a full disk: %v, want ErrDiskExhausted", err)
 	}
-	if _, err := joinRun(r); reason(err) != reconv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE {
-		t.Errorf("Join after a failed Seal: %v, want the run not sealed", err)
+	if _, err := classifyRun(r); reason(err) != vennv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE {
+		t.Errorf("Classify after a failed Seal: %v, want the run not sealed", err)
 	}
 	// More records may come, and the run seals once the disk has room.
 	more, extra := messages(randomRecords(rand.New(rand.NewPCG(6, 4)), 50, 500, 100), 50)
@@ -335,30 +335,30 @@ func TestRun_DISK_EXHAUSTED_at_Seal_leaves_the_run_OPEN(t *testing.T) {
 	if _, err := r.Seal(); err != nil {
 		t.Fatalf("Seal once the disk has room: %v", err)
 	}
-	got, err := joinRun(r)
+	got, err := classifyRun(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := oracle.Diff(oracle.Join(append(records, extra...)), got); d != "" {
+	if d := oracle.Diff(oracle.Classify(append(records, extra...)), got); d != "" {
 		t.Error(d)
 	}
 }
 
-func TestRun_DISK_EXHAUSTED_during_a_Join_leaves_the_run_SEALED(t *testing.T) {
+func TestRun_DISK_EXHAUSTED_during_a_Classify_leaves_the_run_SEALED(t *testing.T) {
 	e := newEnvWithDisk(t, 64<<10, 1)
 	e.m.cfg.JoinParallelism = 1
-	otherID, other := e.create(t, 1)
+	otherID, other := e.create(t)
 	msgs, _ := messages(randomRecords(rand.New(rand.NewPCG(5, 5)), 100, 50, 200), 10)
 	if err := ingestStreams(other, 1, msgs); err != nil {
 		t.Fatal(err)
 	}
-	_, r := e.create(t, 1)
+	_, r := e.create(t)
 	msgs, records := messages(randomRecords(rand.New(rand.NewPCG(6, 6)), 60, 50, 200), 10)
 	if err := ingestStreams(r, 1, msgs); err != nil {
 		t.Fatal(err)
 	}
 	if e.disk.Used() != 0 {
-		t.Fatalf("%d bytes on disk before the Join", e.disk.Used())
+		t.Fatalf("%d bytes on disk before the Classify", e.disk.Used())
 	}
 	sealed, err := r.Seal()
 	if err != nil {
@@ -368,24 +368,24 @@ func TestRun_DISK_EXHAUSTED_during_a_Join_leaves_the_run_SEALED(t *testing.T) {
 	// the disk can't hold a byte of.
 	room := e.pool.Limit() - e.pool.Used() + e.pool.Idle()
 	e.m.cfg.OutputBatchBytes = room + other.buf.SpillSize()/2
-	if _, err := joinRun(r); !errors.Is(err, spill.ErrDiskExhausted) {
-		t.Fatalf("Join: %v, want ErrDiskExhausted", err)
+	if _, err := classifyRun(r); !errors.Is(err, spill.ErrDiskExhausted) {
+		t.Fatalf("Classify: %v, want ErrDiskExhausted", err)
 	}
 	if again, err := r.Seal(); err != nil || again != sealed {
-		t.Errorf("Seal after the failed Join: %v, %v; want the run still SEALED", again, err)
+		t.Errorf("Seal after the failed Classify: %v, %v; want the run still SEALED", again, err)
 	}
 
-	// With the other run gone, a Join with the usual batches fits, from
+	// With the other run gone, a Classify with the usual batches fits, from
 	// memory.
 	if err := e.m.Delete(otherID); err != nil {
 		t.Fatal(err)
 	}
 	e.m.cfg.OutputBatchBytes = 4096
-	got, err := joinRun(r)
+	got, err := classifyRun(r)
 	if err != nil {
-		t.Fatalf("Join after deleting the other run: %v", err)
+		t.Fatalf("Classify after deleting the other run: %v", err)
 	}
-	if d := oracle.Diff(oracle.Join(records), got); d != "" {
+	if d := oracle.Diff(oracle.Classify(records), got); d != "" {
 		t.Error(d)
 	}
 }
@@ -403,7 +403,7 @@ func TestRun_concurrent_runs_spill_one_another(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range runs {
 		wg.Go(func() {
-			id, err := e.m.Create(uint32(8 << i))
+			id, err := e.m.Create()
 			if err != nil {
 				t.Error(err)
 				return
@@ -435,11 +435,11 @@ func TestRun_concurrent_runs_spill_one_another(t *testing.T) {
 		t.FailNow()
 	}
 	for i, run := range runs {
-		got, err := joinRun(run.r)
+		got, err := classifyRun(run.r)
 		if err != nil {
-			t.Fatalf("run %d: Join: %v", i, err)
+			t.Fatalf("run %d: Classify: %v", i, err)
 		}
-		if d := oracle.Diff(oracle.Join(run.records), got); d != "" {
+		if d := oracle.Diff(oracle.Classify(run.records), got); d != "" {
 			t.Errorf("run %d: %s", i, d)
 		}
 		if err := e.m.Delete(run.id); err != nil {
@@ -451,23 +451,23 @@ func TestRun_concurrent_runs_spill_one_another(t *testing.T) {
 	}
 }
 
-// TestRun_concurrent_Joins_share_the_pool joins three sealed runs at once.
-// Each Join sizes its read buffers from what the pool has free, so Joins
+// TestRun_concurrent_Classifies_share_the_pool joins three sealed runs at once.
+// Each Classify sizes its read buffers from what the pool has free, so Classifies
 // of several runs at once read with smaller buffers: they must all match
 // the oracle, or fail with ErrExhausted and leave the run SEALED.
-func TestRun_concurrent_Joins_share_the_pool(t *testing.T) {
+func TestRun_concurrent_Classifies_share_the_pool(t *testing.T) {
 	e := newEnv(t, 512<<10)
 	type joined struct {
 		id      string
 		r       *Run
 		records []oracle.Record
-		sealed  *reconv1.SealRunResponse
-		got     []*reconv1.JoinResult
+		sealed  *vennv1.SealRunResponse
+		got     []*vennv1.ClassifyResult
 		err     error
 	}
 	runs := make([]joined, 3)
 	for i := range runs {
-		id, r := e.create(t, uint32(8<<i))
+		id, r := e.create(t)
 		msgs, records := messages(randomRecords(rand.New(rand.NewPCG(uint64(i), 9)), 10_000, 2000, 150), 100)
 		if err := ingestStreams(r, 2, msgs); err != nil {
 			t.Fatalf("run %d: %v", i, err)
@@ -480,45 +480,45 @@ func TestRun_concurrent_Joins_share_the_pool(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for i := range runs {
-		wg.Go(func() { runs[i].got, runs[i].err = joinRun(runs[i].r) })
+		wg.Go(func() { runs[i].got, runs[i].err = classifyRun(runs[i].r) })
 	}
 	wg.Wait()
 	var exhausted int
 	for i, run := range runs {
 		if run.err != nil {
 			if !errors.Is(run.err, mem.ErrExhausted) {
-				t.Errorf("run %d: Join: %v, want nil or %v", i, run.err, mem.ErrExhausted)
+				t.Errorf("run %d: Classify: %v, want nil or %v", i, run.err, mem.ErrExhausted)
 				continue
 			}
 			exhausted++
 			if again, err := run.r.Seal(); err != nil || again != run.sealed {
-				t.Errorf("run %d: Seal after a failed Join: %v, %v; want the run still SEALED", i, again, err)
+				t.Errorf("run %d: Seal after a failed Classify: %v, %v; want the run still SEALED", i, again, err)
 				continue
 			}
-			if run.got, run.err = joinRun(run.r); run.err != nil {
-				t.Errorf("run %d: Join on its own: %v", i, run.err)
+			if run.got, run.err = classifyRun(run.r); run.err != nil {
+				t.Errorf("run %d: Classify on its own: %v", i, run.err)
 				continue
 			}
 		}
-		if d := oracle.Diff(oracle.Join(run.records), run.got); d != "" {
+		if d := oracle.Diff(oracle.Classify(run.records), run.got); d != "" {
 			t.Errorf("run %d: %s", i, d)
 		}
 		if err := e.m.Delete(run.id); err != nil {
 			t.Error(err)
 		}
 	}
-	t.Logf("%d of %d concurrent Joins ran out of memory", exhausted, len(runs))
+	t.Logf("%d of %d concurrent Classifies ran out of memory", exhausted, len(runs))
 	if e.disk.Used() != 0 || e.inUse() != 0 {
 		t.Errorf("after every Delete: %d bytes on disk, %d reserved", e.disk.Used(), e.inUse())
 	}
 }
 
-// TestRun_Delete_during_a_Join_of_files deletes a run whose Join is
-// stuck in a send: Delete doesn't wait for it, the Join ends with
+// TestRun_Delete_during_a_Classify_of_files deletes a run whose Classify is
+// stuck in a send: Delete doesn't wait for it, the Classify ends with
 // ErrAborted once the send returns, and frees the run's memory.
-func TestRun_Delete_during_a_Join_of_files(t *testing.T) {
+func TestRun_Delete_during_a_Classify_of_files(t *testing.T) {
 	e := newEnv(t, 256<<10)
-	id, r := e.create(t, 4)
+	id, r := e.create(t)
 	msgs, _ := messages(randomRecords(rand.New(rand.NewPCG(8, 8)), 10_000, 2000, 100), 100)
 	if err := ingestStreams(r, 2, msgs); err != nil {
 		t.Fatal(err)
@@ -531,7 +531,7 @@ func TestRun_Delete_during_a_Join_of_files(t *testing.T) {
 	done := make(chan error, 1)
 	var once sync.Once
 	go func() {
-		done <- r.Join(context.Background(), join.NewFilter(nil), func(*reconv1.JoinResponse) error {
+		done <- r.Classify(context.Background(), join.NewFilter(nil), func(*vennv1.ClassifyResponse) error {
 			once.Do(func() { close(stuck) })
 			<-release
 			return nil
@@ -546,28 +546,28 @@ func TestRun_Delete_during_a_Join_of_files(t *testing.T) {
 			t.Fatal(err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("Delete waits for a Join stuck in a send")
+		t.Fatal("Delete waits for a Classify stuck in a send")
 	}
 	if _, err := os.Stat(r.dir); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("run directory after Delete: %v", err)
 	}
 	close(release)
 	if err := <-done; !errors.Is(err, ErrAborted) {
-		t.Errorf("Join: %v, want ErrAborted", err)
+		t.Errorf("Classify: %v, want ErrAborted", err)
 	}
 	if e.inUse() != 0 || e.disk.Used() != 0 {
-		t.Errorf("after the Join ended: %d bytes reserved, %d on disk", e.inUse(), e.disk.Used())
+		t.Errorf("after the Classify ended: %d bytes reserved, %d on disk", e.inUse(), e.disk.Used())
 	}
 }
 
-// TestRun_Seal_merges_files_a_Join_couldnt_read_at_once ingests 20 times
+// TestRun_Seal_merges_files_a_Classify_couldnt_read_at_once ingests 20 times
 // a small budget, so that the run has more files than one worker reads
 // with read buffers of 16 KiB.
-func TestRun_Seal_merges_files_a_Join_couldnt_read_at_once(t *testing.T) {
+func TestRun_Seal_merges_files_a_Classify_couldnt_read_at_once(t *testing.T) {
 	e := newEnv(t, 512<<10)
 	logs := &recorder{}
 	e.m.log = slog.New(logs)
-	_, r := e.create(t, 4)
+	_, r := e.create(t)
 	msgs, records := messages(randomRecords(rand.New(rand.NewPCG(9, 9)), 100_000, 20_000, 200), 100)
 	if err := ingestStreams(r, 2, msgs); err != nil {
 		t.Fatal(err)
@@ -577,7 +577,7 @@ func TestRun_Seal_merges_files_a_Join_couldnt_read_at_once(t *testing.T) {
 		t.Fatal(err)
 	}
 	sealed := logs.find("run sealed")
-	if len(sealed) != 1 || sealed[0]["recon.merges"].Int64() == 0 || int(sealed[0]["recon.run_files"].Int64()) >= before {
+	if len(sealed) != 1 || sealed[0]["venn.merges"].Int64() == 0 || int(sealed[0]["venn.run_files"].Int64()) >= before {
 		t.Fatalf("run sealed record %v after %d spills, want merges down to fewer files", sealed, before)
 	}
 	if names := runFileNames(t, r.dir); len(names) != len(r.buf.Files()) {
@@ -590,20 +590,20 @@ func TestRun_Seal_merges_files_a_Join_couldnt_read_at_once(t *testing.T) {
 	if e.disk.Used() != size {
 		t.Errorf("%d bytes on disk, the run's files have %d", e.disk.Used(), size)
 	}
-	got, err := joinRun(r)
+	got, err := classifyRun(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := oracle.Diff(oracle.Join(records), got); d != "" {
+	if d := oracle.Diff(oracle.Classify(records), got); d != "" {
 		t.Error(d)
 	}
-	t.Logf("%d files merged to %d in %d merges", before, len(r.buf.Files()), sealed[0]["recon.merges"].Int64())
+	t.Logf("%d files merged to %d in %d merges", before, len(r.buf.Files()), sealed[0]["venn.merges"].Int64())
 }
 
 // TestRun_Delete_during_Seal cancels Seal's merge.
 func TestRun_Delete_during_Seal(t *testing.T) {
 	e := newEnv(t, 512<<10)
-	id, r := e.create(t, 4)
+	id, r := e.create(t)
 	msgs, _ := messages(randomRecords(rand.New(rand.NewPCG(10, 9)), 100_000, 20_000, 200), 100)
 	if err := ingestStreams(r, 2, msgs); err != nil {
 		t.Fatal(err)
@@ -626,7 +626,7 @@ func TestRun_Delete_during_Seal(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := <-sealed
-	if err != nil && reason(err) != reconv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND {
+	if err != nil && reason(err) != vennv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND {
 		t.Errorf("Seal of a deleted run: %v, want nil or RUN_NOT_FOUND", err)
 	}
 	if e.inUse() != 0 || e.disk.Used() != 0 {
@@ -663,8 +663,8 @@ func genRecords(t *rapid.T) []oracle.Record {
 
 // firstHotKey returns the Match of results larger than maxMatch that comes
 // first in the plan: the lowest hash, then key.
-func firstHotKey(results []*reconv1.JoinResult, maxMatch int64) *reconv1.Match {
-	var first *reconv1.Match
+func firstHotKey(results []*vennv1.ClassifyResult, maxMatch int64) *vennv1.Match {
+	var first *vennv1.Match
 	for _, r := range results {
 		m := r.GetBoth()
 		if m == nil || int64(proto.Size(m)) <= maxMatch {
@@ -697,7 +697,6 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 		m, err := NewManager(h.FS(), pool, disk, Config{
 			DataDir:          h.Path(fmt.Sprintf("data/%d", examples)),
 			MaxRuns:          1,
-			MaxBuckets:       64,
 			OutputBatchBytes: batch,
 			JoinParallelism:  parallelism,
 			SpillCodec:       testCodec,
@@ -705,7 +704,7 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 		if err != nil {
 			rt.Fatal(err)
 		}
-		id, err := m.Create(uint32(rapid.IntRange(1, 64).Draw(rt, "buckets")))
+		id, err := m.Create()
 		if err != nil {
 			rt.Fatal(err)
 		}
@@ -723,24 +722,24 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 		if got := sealed.GetLeft().GetRecords() + sealed.GetRight().GetRecords(); got != uint64(len(records)) {
 			rt.Fatalf("sealed %d records, ingested %d", got, len(records))
 		}
-		want := oracle.Join(records)
+		want := oracle.Classify(records)
 		maxMatch := join.MaxMatch(limit, r.joinOptions(join.Filter{}, [2]uint64{}))
-		got, err := joinRun(r)
+		got, err := classifyRun(r)
 		if hk := firstHotKey(want, maxMatch); hk != nil {
 			hot++
 			for range 2 {
 				he, ok := errors.AsType[*join.HotKeyError](err)
 				if !ok || !bytes.Equal(he.Key, hk.GetKey()) || he.Left != uint64(len(hk.GetLeft())) || he.Right != uint64(len(hk.GetRight())) {
-					rt.Fatalf("Join with a %d-byte budget: %v, want HOT_KEY for %q with %d and %d records", limit, err, hk.GetKey(), len(hk.GetLeft()), len(hk.GetRight()))
+					rt.Fatalf("Classify with a %d-byte budget: %v, want HOT_KEY for %q with %d and %d records", limit, err, hk.GetKey(), len(hk.GetLeft()), len(hk.GetRight()))
 				}
 				if again, err := r.Seal(); err != nil || again != sealed {
 					rt.Fatalf("Seal after HOT_KEY: %v, %v; want the run still SEALED", again, err)
 				}
-				_, err = joinRun(r)
+				_, err = classifyRun(r)
 			}
 		} else {
 			if err != nil {
-				rt.Fatalf("Join with a %d-byte budget: %v", limit, err)
+				rt.Fatalf("Classify with a %d-byte budget: %v", limit, err)
 			}
 			if d := oracle.Diff(want, got); d != "" {
 				rt.Fatal(d)
@@ -763,7 +762,7 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 }
 
 // TestRun_live_heap_stays_near_the_pool joins 64 MiB of records under an
-// 8 MiB budget and samples the live heap while it runs: what the Join
+// 8 MiB budget and samples the live heap while it runs: what the Classify
 // allocates is reserved, so the heap grows by about the budget, not the
 // data.
 func TestRun_live_heap_stays_near_the_pool(t *testing.T) {
@@ -771,7 +770,7 @@ func TestRun_live_heap_stays_near_the_pool(t *testing.T) {
 		t.Skip("joins 64 MiB")
 	}
 	e := newEnv(t, 8<<20)
-	_, r := e.create(t, 4)
+	_, r := e.create(t)
 	rng := rand.New(rand.NewPCG(11, 11))
 	in, err := r.BeginIngest()
 	if err != nil {
@@ -799,8 +798,8 @@ func TestRun_live_heap_stays_near_the_pool(t *testing.T) {
 	if _, err := r.Seal(); err != nil {
 		t.Fatal(err)
 	}
-	// Idle blocks are reserved, live memory, which the Join takes over:
-	// drop them, so that the heap grows by what the Join adds.
+	// Idle blocks are reserved, live memory, which the Classify takes over:
+	// drop them, so that the heap grows by what the Classify adds.
 	e.pool.DropIdle()
 	defer debug.SetGCPercent(debug.SetGCPercent(10))
 	runtime.GC()
@@ -823,7 +822,7 @@ func TestRun_live_heap_stays_near_the_pool(t *testing.T) {
 		}
 	}()
 	var results uint64
-	err = r.Join(t.Context(), join.NewFilter(nil), func(resp *reconv1.JoinResponse) error {
+	err = r.Classify(t.Context(), join.NewFilter(nil), func(resp *vennv1.ClassifyResponse) error {
 		results += uint64(len(resp.GetResults()))
 		return nil
 	})
@@ -832,9 +831,9 @@ func TestRun_live_heap_stays_near_the_pool(t *testing.T) {
 		t.Fatal(err)
 	}
 	growth := peak.Load() - base
-	t.Logf("live heap grew by %d MiB over %d MiB during the Join of %d records, %d results, pool peak %d MiB", growth>>20, base>>20, left+right, results, e.pool.Peak()>>20)
+	t.Logf("live heap grew by %d MiB over %d MiB during the Classify of %d records, %d results, pool peak %d MiB", growth>>20, base>>20, left+right, results, e.pool.Peak()>>20)
 	if growth > 2*e.pool.Limit() {
-		t.Errorf("the live heap grew by %d bytes during the Join, more than twice the %d-byte budget", growth, e.pool.Limit())
+		t.Errorf("the live heap grew by %d bytes during the Classify, more than twice the %d-byte budget", growth, e.pool.Limit())
 	}
 }
 

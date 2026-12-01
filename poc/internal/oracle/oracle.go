@@ -11,7 +11,7 @@ import (
 	"slices"
 	"strings"
 
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 )
 
 // Side is the side of a run a record belongs to.
@@ -28,17 +28,18 @@ type Record struct {
 	Key, Value []byte
 }
 
-// Join returns the full outer join of records: a both Match per key with
-// records on both sides, holding their values in input order, and a
-// one-sided result for every other record, including every empty-key one.
-func Join(records []Record) []*reconv1.JoinResult {
+// Classify returns what the Classify RPC must return for records, from
+// their full outer join: a both Match per key with records on both sides,
+// holding their values in input order, and a one-sided result for every
+// other record, including every empty-key one.
+func Classify(records []Record) []*vennv1.ClassifyResult {
 	type group struct {
 		key         []byte
 		left, right [][]byte
 	}
 	groups := map[string]*group{}
 	var order []string
-	var out []*reconv1.JoinResult
+	var out []*vennv1.ClassifyResult
 	for _, r := range records {
 		if len(r.Key) == 0 {
 			out = append(out, oneSided(r.Side, r.Key, r.Value))
@@ -60,7 +61,7 @@ func Join(records []Record) []*reconv1.JoinResult {
 		g := groups[k]
 		switch {
 		case len(g.left) > 0 && len(g.right) > 0:
-			out = append(out, &reconv1.JoinResult{Result: &reconv1.JoinResult_Both{Both: &reconv1.Match{Key: g.key, Left: g.left, Right: g.right}}})
+			out = append(out, &vennv1.ClassifyResult{Result: &vennv1.ClassifyResult_Both{Both: &vennv1.Match{Key: g.key, Left: g.left, Right: g.right}}})
 		default:
 			for _, v := range g.left {
 				out = append(out, oneSided(Left, g.key, v))
@@ -73,39 +74,39 @@ func Join(records []Record) []*reconv1.JoinResult {
 	return out
 }
 
-func oneSided(side Side, key, value []byte) *reconv1.JoinResult {
-	rec := &reconv1.Record{Key: key, Value: value}
+func oneSided(side Side, key, value []byte) *vennv1.ClassifyResult {
+	rec := &vennv1.Record{Key: key, Value: value}
 	if side == Left {
-		return &reconv1.JoinResult{Result: &reconv1.JoinResult_LeftOnly{LeftOnly: rec}}
+		return &vennv1.ClassifyResult{Result: &vennv1.ClassifyResult_LeftOnly{LeftOnly: rec}}
 	}
-	return &reconv1.JoinResult{Result: &reconv1.JoinResult_RightOnly{RightOnly: rec}}
+	return &vennv1.ClassifyResult{Result: &vennv1.ClassifyResult_RightOnly{RightOnly: rec}}
 }
 
-// State returns r's Venn state.
-func State(r *reconv1.JoinResult) reconv1.JoinState {
+// Region returns r's region.
+func Region(r *vennv1.ClassifyResult) vennv1.Region {
 	switch r.GetResult().(type) {
-	case *reconv1.JoinResult_LeftOnly:
-		return reconv1.JoinState_JOIN_STATE_LEFT_ONLY
-	case *reconv1.JoinResult_RightOnly:
-		return reconv1.JoinState_JOIN_STATE_RIGHT_ONLY
-	case *reconv1.JoinResult_Both:
-		return reconv1.JoinState_JOIN_STATE_BOTH
+	case *vennv1.ClassifyResult_LeftOnly:
+		return vennv1.Region_REGION_LEFT_ONLY
+	case *vennv1.ClassifyResult_RightOnly:
+		return vennv1.Region_REGION_RIGHT_ONLY
+	case *vennv1.ClassifyResult_Both:
+		return vennv1.Region_REGION_BOTH
 	}
-	return reconv1.JoinState_JOIN_STATE_UNSPECIFIED
+	return vennv1.Region_REGION_UNSPECIFIED
 }
 
 // Canonical encodes r so that two results are equal exactly when their
-// encodings are: its state, key and values, with the values of a Match
+// encodings are: its region, key and values, with the values of a Match
 // sorted, since their order follows ingest order (§8.3), which concurrent
 // streams interleave.
-func Canonical(r *reconv1.JoinResult) []byte { return canonical(r, true) }
+func Canonical(r *vennv1.ClassifyResult) []byte { return canonical(r, true) }
 
 // Ordered encodes r as Canonical does, but with the values of a Match in
 // their order: for runs ingested on one stream, whose order is defined.
-func Ordered(r *reconv1.JoinResult) []byte { return canonical(r, false) }
+func Ordered(r *vennv1.ClassifyResult) []byte { return canonical(r, false) }
 
-func canonical(r *reconv1.JoinResult, sorted bool) []byte {
-	b := []byte{byte(State(r))}
+func canonical(r *vennv1.ClassifyResult, sorted bool) []byte {
+	b := []byte{byte(Region(r))}
 	field := func(v []byte) {
 		b = binary.AppendUvarint(b, uint64(len(v)))
 		b = append(b, v...)
@@ -121,13 +122,13 @@ func canonical(r *reconv1.JoinResult, sorted bool) []byte {
 		}
 	}
 	switch res := r.GetResult().(type) {
-	case *reconv1.JoinResult_LeftOnly:
+	case *vennv1.ClassifyResult_LeftOnly:
 		field(res.LeftOnly.GetKey())
 		field(res.LeftOnly.GetValue())
-	case *reconv1.JoinResult_RightOnly:
+	case *vennv1.ClassifyResult_RightOnly:
 		field(res.RightOnly.GetKey())
 		field(res.RightOnly.GetValue())
-	case *reconv1.JoinResult_Both:
+	case *vennv1.ClassifyResult_Both:
 		field(res.Both.GetKey())
 		values(res.Both.GetLeft())
 		values(res.Both.GetRight())
@@ -135,15 +136,15 @@ func canonical(r *reconv1.JoinResult, sorted bool) []byte {
 	return b
 }
 
-// Filter returns the results in states, or all of them if states is
+// Filter returns the results in regions, or all of them if regions is
 // empty.
-func Filter(results []*reconv1.JoinResult, states ...reconv1.JoinState) []*reconv1.JoinResult {
-	if len(states) == 0 {
+func Filter(results []*vennv1.ClassifyResult, regions ...vennv1.Region) []*vennv1.ClassifyResult {
+	if len(regions) == 0 {
 		return results
 	}
-	var out []*reconv1.JoinResult
+	var out []*vennv1.ClassifyResult
 	for _, r := range results {
-		if slices.Contains(states, State(r)) {
+		if slices.Contains(regions, Region(r)) {
 			out = append(out, r)
 		}
 	}
@@ -152,13 +153,13 @@ func Filter(results []*reconv1.JoinResult, states ...reconv1.JoinState) []*recon
 
 // Diff compares want and got as multisets of canonical results, and
 // describes how they differ, or returns "" if they are equal.
-func Diff(want, got []*reconv1.JoinResult) string { return diff(want, got, Canonical) }
+func Diff(want, got []*vennv1.ClassifyResult) string { return diff(want, got, Canonical) }
 
 // DiffOrdered is Diff with the values of each Match in order, as Ordered
 // encodes them.
-func DiffOrdered(want, got []*reconv1.JoinResult) string { return diff(want, got, Ordered) }
+func DiffOrdered(want, got []*vennv1.ClassifyResult) string { return diff(want, got, Ordered) }
 
-func diff(want, got []*reconv1.JoinResult, enc func(*reconv1.JoinResult) []byte) string {
+func diff(want, got []*vennv1.ClassifyResult, enc func(*vennv1.ClassifyResult) []byte) string {
 	counts := map[string]int{}
 	for _, r := range want {
 		counts[string(enc(r))]++

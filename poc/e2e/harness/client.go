@@ -10,7 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 )
 
 // BatchBytes is the size Ingest aims for in each message (§6.1).
@@ -33,32 +33,32 @@ type Record struct {
 // Ingest uploads records over one Ingest stream for run, batching
 // consecutive records of the same side into messages of about BatchBytes.
 // It returns the stream's final status: nil means the records committed.
-func Ingest(ctx context.Context, c reconv1.ReconcilerClient, run *reconv1.RunId, records iter.Seq[Record]) error {
+func Ingest(ctx context.Context, c vennv1.VennClient, run *vennv1.RunId, records iter.Seq[Record]) error {
 	stream, err := c.Ingest(ctx)
 	if err != nil {
 		return err
 	}
 	var (
 		side  Side
-		batch []*reconv1.Record
+		batch []*vennv1.Record
 		size  int
 	)
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
 		}
-		req := &reconv1.IngestRequest{RunId: run}
-		rb := &reconv1.RecordBatch{Records: batch}
+		req := &vennv1.IngestRequest{RunId: run}
+		rb := &vennv1.RecordBatch{Records: batch}
 		if side == Left {
-			req.Batch = &reconv1.IngestRequest_Left{Left: rb}
+			req.Batch = &vennv1.IngestRequest_Left{Left: rb}
 		} else {
-			req.Batch = &reconv1.IngestRequest_Right{Right: rb}
+			req.Batch = &vennv1.IngestRequest_Right{Right: rb}
 		}
 		batch, size = nil, 0
 		return stream.Send(req)
 	}
 	for r := range records {
-		rec := &reconv1.Record{Key: r.Key, Value: r.Value}
+		rec := &vennv1.Record{Key: r.Key, Value: r.Value}
 		n := proto.Size(rec) + 4 // field tag and length prefix in the batch
 		if r.Side != side || size+n > BatchBytes {
 			if err := flush(); err != nil {
@@ -78,20 +78,20 @@ func Ingest(ctx context.Context, c reconv1.ReconcilerClient, run *reconv1.RunId,
 
 // sendErr returns the stream's status when Send failed with io.EOF, which
 // grpc-go returns when the server has already ended the stream.
-func sendErr(stream grpc.ClientStreamingClient[reconv1.IngestRequest, reconv1.IngestResponse], err error) error {
+func sendErr(stream grpc.ClientStreamingClient[vennv1.IngestRequest, vennv1.IngestResponse], err error) error {
 	if errors.Is(err, io.EOF) {
 		_, err = stream.CloseAndRecv()
 	}
 	return err
 }
 
-// Join streams the results of req to fn, one at a time. It returns the
-// stream's final status, nil when the join completed, or fn's error, which
-// cancels the stream.
-func Join(ctx context.Context, c reconv1.ReconcilerClient, req *reconv1.JoinRequest, fn func(*reconv1.JoinResult) error) error {
+// Classify streams the results of req to fn, one at a time. It returns the
+// stream's final status, nil when the classification completed, or fn's
+// error, which cancels the stream.
+func Classify(ctx context.Context, c vennv1.VennClient, req *vennv1.ClassifyRequest, fn func(*vennv1.ClassifyResult) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stream, err := c.Join(ctx, req)
+	stream, err := c.Classify(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -111,25 +111,25 @@ func Join(ctx context.Context, c reconv1.ReconcilerClient, req *reconv1.JoinRequ
 	}
 }
 
-// JoinAll collects every result of req. The results are complete only when
-// the error is nil.
-func JoinAll(ctx context.Context, c reconv1.ReconcilerClient, req *reconv1.JoinRequest) ([]*reconv1.JoinResult, error) {
-	var results []*reconv1.JoinResult
-	err := Join(ctx, c, req, func(r *reconv1.JoinResult) error {
+// ClassifyAll collects every result of req. The results are complete only
+// when the error is nil.
+func ClassifyAll(ctx context.Context, c vennv1.VennClient, req *vennv1.ClassifyRequest) ([]*vennv1.ClassifyResult, error) {
+	var results []*vennv1.ClassifyResult
+	err := Classify(ctx, c, req, func(r *vennv1.ClassifyResult) error {
 		results = append(results, r)
 		return nil
 	})
 	return results, err
 }
 
-// ReconError returns the ReconError attached to err's status, or nil.
-func ReconError(err error) *reconv1.ReconError {
+// ErrorDetail returns the ErrorDetail attached to err's status, or nil.
+func ErrorDetail(err error) *vennv1.ErrorDetail {
 	st, ok := status.FromError(err)
 	if !ok {
 		return nil
 	}
 	for _, d := range st.Details() {
-		if re, ok := d.(*reconv1.ReconError); ok {
+		if re, ok := d.(*vennv1.ErrorDetail); ok {
 			return re
 		}
 	}

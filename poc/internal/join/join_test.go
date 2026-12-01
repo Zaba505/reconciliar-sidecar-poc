@@ -19,7 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"pgregory.net/rapid"
 
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/buffer"
 	"poc/internal/mem"
 	"poc/internal/merge"
@@ -28,10 +28,10 @@ import (
 	"poc/internal/spill"
 )
 
-// testCodec is the codec env spills with: RECON_TEST_SPILL_CODEC's, so
+// testCodec is the codec env spills with: VENN_TEST_SPILL_CODEC's, so
 // that the package's tests can run on files of blocks, or none.
 var testCodec = func() spill.Codec {
-	c, err := spill.ParseCodec(cmp.Or(os.Getenv("RECON_TEST_SPILL_CODEC"), "none"))
+	c, err := spill.ParseCodec(cmp.Or(os.Getenv("VENN_TEST_SPILL_CODEC"), "none"))
 	if err != nil {
 		panic(err)
 	}
@@ -165,20 +165,20 @@ func (e *env) options(parallelism int, batch int64) Options {
 
 // join runs a Join and returns its batches, cloned: a batch is valid only
 // until send returns.
-func (e *env) join(ctx context.Context, opts Options) ([]*reconv1.JoinResponse, Stats, error) {
+func (e *env) join(ctx context.Context, opts Options) ([]*vennv1.ClassifyResponse, Stats, error) {
 	var mu sync.Mutex
-	var out []*reconv1.JoinResponse
-	st, err := Run(ctx, e.pool, e.fsys, e.buf, opts, func(r *reconv1.JoinResponse) error {
+	var out []*vennv1.ClassifyResponse
+	st, err := Run(ctx, e.pool, e.fsys, e.buf, opts, func(r *vennv1.ClassifyResponse) error {
 		mu.Lock()
 		defer mu.Unlock()
-		out = append(out, proto.Clone(r).(*reconv1.JoinResponse))
+		out = append(out, proto.Clone(r).(*vennv1.ClassifyResponse))
 		return nil
 	})
 	return out, st, err
 }
 
-func results(batches []*reconv1.JoinResponse) []*reconv1.JoinResult {
-	var out []*reconv1.JoinResult
+func results(batches []*vennv1.ClassifyResponse) []*vennv1.ClassifyResult {
+	var out []*vennv1.ClassifyResult
 	for _, b := range batches {
 		out = append(out, b.GetResults()...)
 	}
@@ -240,7 +240,7 @@ func TestRun_joins_like_the_oracle_from_memory_files_or_both(t *testing.T) {
 				t.Fatal(err)
 			}
 			// One stream: each Match's values are in ingest order.
-			if d := oracle.DiffOrdered(oracle.Join(recs), results(batches)); d != "" {
+			if d := oracle.DiffOrdered(oracle.Classify(recs), results(batches)); d != "" {
 				t.Fatal(d)
 			}
 			t.Logf("%d files, %d blocks, %d workers, %d tasks, %d batches, %d reads", st.Files, st.Blocks, st.Workers, st.Tasks, st.Batches, st.Reads)
@@ -297,7 +297,7 @@ func TestRun_property_matches_the_oracle_in_value_order(t *testing.T) {
 			rt.Fatal(err)
 		}
 		opts := e.options(rapid.IntRange(1, 4).Draw(rt, "parallelism"), rapid.Int64Range(64, 8192).Draw(rt, "batch"))
-		want := oracle.Join(recs)
+		want := oracle.Classify(recs)
 		hot := firstHotKey(want, MaxMatch(limit, opts))
 		batches, _, err := e.join(context.Background(), opts)
 		if hot != nil {
@@ -322,8 +322,8 @@ func TestRun_property_matches_the_oracle_in_value_order(t *testing.T) {
 // firstHotKey returns the Match of results larger than maxMatch that comes
 // first in the plan: the lowest hash, then key. A Match's size is that of
 // its encoding, since a non-empty key and each value are fields.
-func firstHotKey(results []*reconv1.JoinResult, maxMatch int64) *reconv1.Match {
-	var first *reconv1.Match
+func firstHotKey(results []*vennv1.ClassifyResult, maxMatch int64) *vennv1.Match {
+	var first *vennv1.Match
 	for _, r := range results {
 		m := r.GetBoth()
 		if m == nil || int64(proto.Size(m)) <= maxMatch {
@@ -343,10 +343,10 @@ func TestRun_states_filter_still_counts(t *testing.T) {
 	e.spillNow(t)
 	e.ingest(t, recs[1500:], 20)
 	e.seal(t)
-	all := oracle.Join(recs)
-	states := []reconv1.JoinState{reconv1.JoinState_JOIN_STATE_LEFT_ONLY, reconv1.JoinState_JOIN_STATE_RIGHT_ONLY, reconv1.JoinState_JOIN_STATE_BOTH}
+	all := oracle.Classify(recs)
+	states := []vennv1.Region{vennv1.Region_REGION_LEFT_ONLY, vennv1.Region_REGION_RIGHT_ONLY, vennv1.Region_REGION_BOTH}
 	for mask := 1; mask < 8; mask++ {
-		var want []reconv1.JoinState
+		var want []vennv1.Region
 		for i, s := range states {
 			if mask&(1<<i) != 0 {
 				want = append(want, s)
@@ -391,7 +391,7 @@ func TestRun_property_spilling_changes_no_batch(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		recs := randomRecords(rand.New(rand.NewPCG(rapid.Uint64().Draw(rt, "seed"), 0)), rapid.IntRange(0, 3000).Draw(rt, "records"), 200, 100)
 		batch := rapid.Int64Range(128, 4096).Draw(rt, "batch")
-		var first []*reconv1.JoinResponse
+		var first []*vennv1.ClassifyResponse
 		for _, spills := range [][]int{nil, {len(recs) / 2}, {len(recs) / 5, len(recs) / 3, len(recs) / 2}} {
 			n++
 			dir := h.Path(fmt.Sprintf("data/%d", n))
@@ -449,7 +449,7 @@ func TestRun_stops_when_its_context_ends(t *testing.T) {
 	cause := errors.New("the run was deleted")
 	ctx, cancel := context.WithCancelCause(t.Context())
 	sent := 0
-	_, err := Run(ctx, e.pool, e.fsys, e.buf, e.options(4, 1024), func(*reconv1.JoinResponse) error {
+	_, err := Run(ctx, e.pool, e.fsys, e.buf, e.options(4, 1024), func(*vennv1.ClassifyResponse) error {
 		if sent++; sent == 3 {
 			cancel(cause)
 		}
@@ -469,7 +469,7 @@ func TestRun_stops_when_its_context_ends(t *testing.T) {
 	ctx, cancel = context.WithCancelCause(t.Context())
 	cancel(cause)
 	opts := e.options(2, 1024)
-	opts.Filter = NewFilter([]reconv1.JoinState{reconv1.JoinState_JOIN_STATE_BOTH})
+	opts.Filter = NewFilter([]vennv1.Region{vennv1.Region_REGION_BOTH})
 	if _, _, err := e.join(ctx, opts); !errors.Is(err, cause) {
 		t.Errorf("a cancelled Join that sends nothing: %v, want its cause", err)
 	}
@@ -541,7 +541,7 @@ func hotRecords(key []byte, left, right, size int) []oracle.Record {
 }
 
 func TestRun_HOT_KEY_for_a_Match_above_the_maximum(t *testing.T) {
-	for _, filter := range [][]reconv1.JoinState{nil, {reconv1.JoinState_JOIN_STATE_LEFT_ONLY}} {
+	for _, filter := range [][]vennv1.Region{nil, {vennv1.Region_REGION_LEFT_ONLY}} {
 		t.Run(fmt.Sprint(filter), func(t *testing.T) {
 			e := newEnv(t, 8<<20)
 			key := []byte("hot")
@@ -561,7 +561,7 @@ func TestRun_HOT_KEY_for_a_Match_above_the_maximum(t *testing.T) {
 				if !ok {
 					t.Fatalf("Join: %v, want a HotKeyError", err)
 				}
-				size := proto.Size(&reconv1.Match{Key: key, Left: make([][]byte, 300), Right: make([][]byte, 200)}) + 500*1000 + 500*1 // each value's length takes one more byte
+				size := proto.Size(&vennv1.Match{Key: key, Left: make([][]byte, 300), Right: make([][]byte, 200)}) + 500*1000 + 500*1 // each value's length takes one more byte
 				if !bytes.Equal(hk.Key, key) || hk.Left != 300 || hk.Right != 200 || hk.Limit != 256<<10 || hk.Size < int64(size)-1000 || hk.Size > int64(size)+1000 {
 					t.Errorf("HotKeyError %+v, want the key's 300 and 200 records in a Match of about %d bytes", hk, size)
 				}
@@ -628,7 +628,7 @@ func TestRun_streams_a_one_sided_key_at_any_size(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if d := oracle.DiffOrdered(oracle.Join(e.recs), results(batches)); d != "" {
+				if d := oracle.DiffOrdered(oracle.Classify(e.recs), results(batches)); d != "" {
 					t.Fatal(d)
 				}
 				// The key's results keep their ingest order.
@@ -678,17 +678,17 @@ func TestRun_large_values_are_read_when_emitted(t *testing.T) {
 			opts := e.options(4, 1<<20)
 			opts.MaxMatchBytes = 12 << 20
 			var mu sync.Mutex
-			var got []*reconv1.JoinResult
-			st, err := Run(t.Context(), e.pool, e.fsys, e.buf, opts, func(r *reconv1.JoinResponse) error {
+			var got []*vennv1.ClassifyResult
+			st, err := Run(t.Context(), e.pool, e.fsys, e.buf, opts, func(r *vennv1.ClassifyResponse) error {
 				mu.Lock()
 				defer mu.Unlock()
-				got = append(got, proto.Clone(r).(*reconv1.JoinResponse).GetResults()...)
+				got = append(got, proto.Clone(r).(*vennv1.ClassifyResponse).GetResults()...)
 				return nil
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if d := oracle.DiffOrdered(oracle.Join(recs), got); d != "" {
+			if d := oracle.DiffOrdered(oracle.Classify(recs), got); d != "" {
 				t.Fatal(d)
 			}
 			t.Logf("%d files, %d workers, read buffers of %d bytes, pool peak %d MiB", st.Files, st.Workers, st.ReadBuffer, e.pool.Peak()>>20)
@@ -725,7 +725,7 @@ func TestRun_a_Match_needs_its_size_once(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Join of a %d-value Match under an 8 MiB budget: %v", tt.left+tt.right, err)
 			}
-			if d := oracle.DiffOrdered(oracle.Join(e.recs), results(batches)); d != "" {
+			if d := oracle.DiffOrdered(oracle.Classify(e.recs), results(batches)); d != "" {
 				t.Fatal(d)
 			}
 			if e.pool.Peak() > e.pool.Limit() {
@@ -750,7 +750,7 @@ func TestRun_runs_the_workers_a_tiny_budget_holds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := oracle.DiffOrdered(oracle.Join(recs), results(batches)); d != "" {
+	if d := oracle.DiffOrdered(oracle.Classify(recs), results(batches)); d != "" {
 		t.Fatal(d)
 	}
 	if st.Workers != 1 {
@@ -778,7 +778,7 @@ func TestRun_batches_of_small_results_fit_their_structs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := oracle.DiffOrdered(oracle.Join(recs), results(batches)); d != "" {
+	if d := oracle.DiffOrdered(oracle.Classify(recs), results(batches)); d != "" {
 		t.Fatal(d)
 	}
 	if e.pool.Peak() > e.pool.Limit() {
@@ -801,7 +801,7 @@ func TestRun_gives_up_workers_before_read_buffers_get_small(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := oracle.DiffOrdered(oracle.Join(recs), results(batches)); d != "" {
+	if d := oracle.DiffOrdered(oracle.Classify(recs), results(batches)); d != "" {
 		t.Fatal(d)
 	}
 	t.Logf("%d files, %d workers, read buffers of %d bytes", files, st.Workers, st.ReadBuffer)
@@ -864,7 +864,7 @@ func TestCompact_merges_files_until_one_worker_reads_them(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := oracle.DiffOrdered(oracle.Join(recs), results(batches)); d != "" {
+	if d := oracle.DiffOrdered(oracle.Classify(recs), results(batches)); d != "" {
 		t.Fatal(d)
 	}
 }

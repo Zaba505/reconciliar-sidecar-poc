@@ -66,7 +66,7 @@ func TestBtrfsCompresses(t *testing.T) {
 
 // TestDescribeFilesystem describes directories of the machine it runs on.
 // The checks of btrfs need /var/tmp on btrfs mounted with compress, and
-// /var/tmp/recon-e2e-nocomp made with chattr +m, and are skipped without
+// /var/tmp/venn-e2e-nocomp made with chattr +m, and are skipped without
 // them.
 func TestDescribeFilesystem(t *testing.T) {
 	tmp := t.TempDir()
@@ -90,7 +90,7 @@ func TestDescribeFilesystem(t *testing.T) {
 		t.Errorf("/var/tmp: %+v, want Compresses and not NoCompress", varTmp)
 	}
 
-	const nocomp = "/var/tmp/recon-e2e-nocomp"
+	const nocomp = "/var/tmp/venn-e2e-nocomp"
 	if _, err := os.Stat(nocomp); err != nil {
 		t.Skipf("no %s: %v", nocomp, err)
 	}

@@ -22,22 +22,22 @@ import (
 
 	"poc/e2e/gen"
 	"poc/e2e/harness"
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/oracle"
 )
 
 const (
-	reasonNone        = reconv1.ErrorReason_ERROR_REASON_UNSPECIFIED
-	reasonInvalid     = reconv1.ErrorReason_ERROR_REASON_INVALID_REQUEST
-	reasonNotFound    = reconv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND
-	reasonWrongState  = reconv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE
-	reasonFailed      = reconv1.ErrorReason_ERROR_REASON_RUN_FAILED
-	reasonIngesting   = reconv1.ErrorReason_ERROR_REASON_INGEST_IN_PROGRESS
-	reasonJoining     = reconv1.ErrorReason_ERROR_REASON_JOIN_IN_PROGRESS
-	reasonMemory      = reconv1.ErrorReason_ERROR_REASON_MEMORY_EXHAUSTED
-	reasonTooManyRuns = reconv1.ErrorReason_ERROR_REASON_TOO_MANY_RUNS
-	stateLeftOnly     = reconv1.JoinState_JOIN_STATE_LEFT_ONLY
-	stateRightOnly    = reconv1.JoinState_JOIN_STATE_RIGHT_ONLY
+	reasonNone        = vennv1.ErrorReason_ERROR_REASON_UNSPECIFIED
+	reasonInvalid     = vennv1.ErrorReason_ERROR_REASON_INVALID_REQUEST
+	reasonNotFound    = vennv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND
+	reasonWrongState  = vennv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE
+	reasonFailed      = vennv1.ErrorReason_ERROR_REASON_RUN_FAILED
+	reasonIngesting   = vennv1.ErrorReason_ERROR_REASON_INGEST_IN_PROGRESS
+	reasonClassifying = vennv1.ErrorReason_ERROR_REASON_CLASSIFY_IN_PROGRESS
+	reasonMemory      = vennv1.ErrorReason_ERROR_REASON_MEMORY_EXHAUSTED
+	reasonTooManyRuns = vennv1.ErrorReason_ERROR_REASON_TOO_MANY_RUNS
+	stateLeftOnly     = vennv1.Region_REGION_LEFT_ONLY
+	stateRightOnly    = vennv1.Region_REGION_RIGHT_ONLY
 	testTimeout       = 5 * time.Minute
 )
 
@@ -49,45 +49,45 @@ func testContext(t *testing.T) context.Context {
 }
 
 // wantErr checks err's code and, unless reason is reasonNone, its
-// ReconError reason.
-func wantErr(t *testing.T, what string, err error, code codes.Code, reason reconv1.ErrorReason) {
+// ErrorDetail reason.
+func wantErr(t *testing.T, what string, err error, code codes.Code, reason vennv1.ErrorReason) {
 	t.Helper()
-	got := harness.ReconError(err)
+	got := harness.ErrorDetail(err)
 	if status.Code(err) != code || got.GetReason() != reason {
 		t.Errorf("%s: %v with reason %v, want %v with %v", what, err, got.GetReason(), code, reason)
 	}
 }
 
-func create(ctx context.Context, t *testing.T, c *harness.Container, buckets uint32) *reconv1.RunId {
+func create(ctx context.Context, t *testing.T, c *harness.Container) *vennv1.RunId {
 	t.Helper()
-	resp, err := c.Client.CreateRun(ctx, &reconv1.CreateRunRequest{BucketCount: buckets})
+	resp, err := c.Client.CreateRun(ctx, &vennv1.CreateRunRequest{})
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
 	return resp.GetRunId()
 }
 
-func seal(ctx context.Context, t *testing.T, c *harness.Container, id *reconv1.RunId) *reconv1.SealRunResponse {
+func seal(ctx context.Context, t *testing.T, c *harness.Container, id *vennv1.RunId) *vennv1.SealRunResponse {
 	t.Helper()
-	resp, err := c.Client.SealRun(ctx, &reconv1.SealRunRequest{RunId: id})
+	resp, err := c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
 	if err != nil {
 		t.Fatalf("SealRun: %v", err)
 	}
 	return resp
 }
 
-func deleteRun(ctx context.Context, t *testing.T, c *harness.Container, id *reconv1.RunId) {
+func deleteRun(ctx context.Context, t *testing.T, c *harness.Container, id *vennv1.RunId) {
 	t.Helper()
-	if _, err := c.Client.DeleteRun(ctx, &reconv1.DeleteRunRequest{RunId: id}); err != nil {
+	if _, err := c.Client.DeleteRun(ctx, &vennv1.DeleteRunRequest{RunId: id}); err != nil {
 		t.Fatalf("DeleteRun: %v", err)
 	}
 }
 
-func runDir(c *harness.Container, id *reconv1.RunId) string {
+func runDir(c *harness.Container, id *vennv1.RunId) string {
 	return filepath.Join(c.DataDir, "runs", id.GetValue())
 }
 
-func wantNoRunDir(t *testing.T, c *harness.Container, id *reconv1.RunId) {
+func wantNoRunDir(t *testing.T, c *harness.Container, id *vennv1.RunId) {
 	t.Helper()
 	if _, err := os.Stat(runDir(c, id)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("runs/%s after DeleteRun: %v, want it gone", id.GetValue(), err)
@@ -147,8 +147,8 @@ func seq(records []oracle.Record) iter.Seq[harness.Record] {
 	}
 }
 
-func totals(records []oracle.Record) (left, right *reconv1.SideTotals) {
-	left, right = &reconv1.SideTotals{}, &reconv1.SideTotals{}
+func totals(records []oracle.Record) (left, right *vennv1.SideTotals) {
+	left, right = &vennv1.SideTotals{}, &vennv1.SideTotals{}
 	for _, r := range records {
 		t := left
 		if r.Side == oracle.Right {
@@ -162,7 +162,7 @@ func totals(records []oracle.Record) (left, right *reconv1.SideTotals) {
 	return left, right
 }
 
-func wantTotals(t *testing.T, got *reconv1.SealRunResponse, records []oracle.Record, streams uint32) {
+func wantTotals(t *testing.T, got *vennv1.SealRunResponse, records []oracle.Record, streams uint32) {
 	t.Helper()
 	left, right := totals(records)
 	if got.GetLeft().GetRecords() != left.Records || got.GetLeft().GetEmptyKeyRecords() != left.EmptyKeyRecords ||
@@ -173,7 +173,7 @@ func wantTotals(t *testing.T, got *reconv1.SealRunResponse, records []oracle.Rec
 }
 
 // ingestParallel ingests parts over one stream each, concurrently.
-func ingestParallel(ctx context.Context, t *testing.T, c *harness.Container, id *reconv1.RunId, parts [][]oracle.Record) {
+func ingestParallel(ctx context.Context, t *testing.T, c *harness.Container, id *vennv1.RunId, parts [][]oracle.Record) {
 	t.Helper()
 	var wg sync.WaitGroup
 	for i, part := range parts {
@@ -210,19 +210,19 @@ func split(records []oracle.Record, n int) [][]oracle.Record {
 // the run instead, so that run is deleted and the attempt made again with a
 // longer wait before the Seal, until ctx ends. Every attempt is decided by
 // the sidecar's answer; the wait only makes success likelier.
-func openStream(ctx context.Context, t *testing.T, c *harness.Container) (*reconv1.RunId, grpc.ClientStreamingClient[reconv1.IngestRequest, reconv1.IngestResponse], context.CancelFunc) {
+func openStream(ctx context.Context, t *testing.T, c *harness.Container) (*vennv1.RunId, grpc.ClientStreamingClient[vennv1.IngestRequest, vennv1.IngestResponse], context.CancelFunc) {
 	t.Helper()
 	const maxWait = 2 * time.Second
 	wait := 50 * time.Millisecond
 	for attempt := 1; ; attempt++ {
-		id := create(ctx, t, c, 4)
+		id := create(ctx, t, c)
 		sctx, cancel := context.WithCancel(ctx)
 		stream, err := c.Client.Ingest(sctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		batch := &reconv1.RecordBatch{Records: []*reconv1.Record{{Key: []byte("k"), Value: []byte("v")}}}
-		if err := stream.Send(&reconv1.IngestRequest{RunId: id, Batch: &reconv1.IngestRequest_Left{Left: batch}}); err != nil {
+		batch := &vennv1.RecordBatch{Records: []*vennv1.Record{{Key: []byte("k"), Value: []byte("v")}}}
+		if err := stream.Send(&vennv1.IngestRequest{RunId: id, Batch: &vennv1.IngestRequest_Left{Left: batch}}); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -230,8 +230,8 @@ func openStream(ctx context.Context, t *testing.T, c *harness.Container) (*recon
 			t.Fatalf("the sidecar never received an Ingest stream's first message (%d attempts): %v", attempt, context.Cause(ctx))
 		case <-time.After(wait):
 		}
-		_, err = c.Client.SealRun(ctx, &reconv1.SealRunRequest{RunId: id})
-		if harness.ReconError(err).GetReason() == reasonIngesting {
+		_, err = c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
+		if harness.ErrorDetail(err).GetReason() == reasonIngesting {
 			return id, stream, cancel
 		}
 		if err != nil {
@@ -249,7 +249,7 @@ func TestLifecycle(t *testing.T) {
 	c := harness.Start(t)
 	ctx := testContext(t)
 
-	id := create(ctx, t, c, 16)
+	id := create(ctx, t, c)
 	if _, err := os.Stat(runDir(c, id)); err != nil {
 		t.Fatalf("run directory: %v", err)
 	}
@@ -257,20 +257,20 @@ func TestLifecycle(t *testing.T) {
 	ingestParallel(ctx, t, c, id, split(records, 2))
 	wantTotals(t, seal(ctx, t, c, id), records, 2)
 
-	want := oracle.Join(records)
-	first, err := harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: id})
+	want := oracle.Classify(records)
+	first, err := harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id})
 	if err != nil {
-		t.Fatalf("Join: %v", err)
+		t.Fatalf("Classify: %v", err)
 	}
 	if d := oracle.Diff(want, first); d != "" {
-		t.Errorf("Join: %s", d)
+		t.Errorf("Classify: %s", d)
 	}
-	second, err := harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: id})
+	second, err := harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id})
 	if err != nil {
-		t.Fatalf("second Join: %v", err)
+		t.Fatalf("second Classify: %v", err)
 	}
 	if d := oracle.Diff(first, second); d != "" {
-		t.Errorf("second Join differs from the first: %s", d)
+		t.Errorf("second Classify differs from the first: %s", d)
 	}
 
 	deleteRun(ctx, t, c, id)
@@ -282,23 +282,23 @@ func TestStatesFilter(t *testing.T) {
 	c := harness.Start(t)
 	ctx := testContext(t)
 
-	id := create(ctx, t, c, 8)
+	id := create(ctx, t, c)
 	records := randomRecords(2, 20_000)
 	if err := harness.Ingest(ctx, c.Client, id, seq(records)); err != nil {
 		t.Fatal(err)
 	}
 	seal(ctx, t, c, id)
-	breaks := []reconv1.JoinState{stateLeftOnly, stateRightOnly}
-	got, err := harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: id, States: breaks})
+	breaks := []vennv1.Region{stateLeftOnly, stateRightOnly}
+	got, err := harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id, Regions: breaks})
 	if err != nil {
-		t.Fatalf("a breaks-only Join must still end OK, with the filtered results counted: %v", err)
+		t.Fatalf("a breaks-only Classify must still end OK, with the filtered results counted: %v", err)
 	}
 	for _, r := range got {
 		if r.GetBoth() != nil {
-			t.Fatal("a breaks-only Join returned a Match")
+			t.Fatal("a breaks-only Classify returned a Match")
 		}
 	}
-	if d := oracle.Diff(oracle.Filter(oracle.Join(records), breaks...), got); d != "" {
+	if d := oracle.Diff(oracle.Filter(oracle.Classify(records), breaks...), got); d != "" {
 		t.Error(d)
 	}
 }
@@ -310,7 +310,7 @@ func TestEmptyKeys(t *testing.T) {
 		opts []harness.Option
 	}{
 		{"defaults", nil},
-		{"16MiB budget", []harness.Option{harness.Env("RECON_MEMORY_LIMIT_BYTES", "16MiB")}},
+		{"16MiB budget", []harness.Option{harness.Env("VENN_MEMORY_LIMIT_BYTES", "16MiB")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -325,22 +325,22 @@ func TestEmptyKeys(t *testing.T) {
 				}
 				records = append(records, oracle.Record{Side: oracle.Side(i / 500 % 2), Key: key, Value: fmt.Appendf(nil, "v%d", i)})
 			}
-			id := create(ctx, t, c, 4)
+			id := create(ctx, t, c)
 			if err := harness.Ingest(ctx, c.Client, id, seq(records)); err != nil {
 				t.Fatal(err)
 			}
 			wantTotals(t, seal(ctx, t, c, id), records, 1)
 
-			got, err := harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: id})
+			got, err := harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id})
 			if err != nil {
-				t.Fatalf("Join: %v; empty keys must never cause HOT_KEY", err)
+				t.Fatalf("Classify: %v; empty keys must never cause HOT_KEY", err)
 			}
 			for _, r := range got {
 				if m := r.GetBoth(); m != nil && len(m.GetKey()) == 0 {
 					t.Fatal("empty-key records matched one another")
 				}
 			}
-			if d := oracle.Diff(oracle.Join(records), got); d != "" {
+			if d := oracle.Diff(oracle.Classify(records), got); d != "" {
 				t.Error(d)
 			}
 		})
@@ -349,50 +349,45 @@ func TestEmptyKeys(t *testing.T) {
 
 func TestErrors(t *testing.T) {
 	t.Parallel()
-	c := harness.Start(t, harness.Env("RECON_MAX_RUNS", "2"), harness.Env("RECON_MAX_BUCKETS", "64"))
+	c := harness.Start(t, harness.Env("VENN_MAX_RUNS", "2"))
 	ctx := testContext(t)
 	rec := []oracle.Record{{Key: []byte("k"), Value: []byte("v")}}
 
-	for _, n := range []uint32{0, 65} {
-		_, err := c.Client.CreateRun(ctx, &reconv1.CreateRunRequest{BucketCount: n})
-		wantErr(t, fmt.Sprintf("CreateRun(%d)", n), err, codes.InvalidArgument, reasonInvalid)
-	}
-
-	id := create(ctx, t, c, 64)
+	id := create(ctx, t, c)
 	for _, bad := range []string{"", "not-a-uuid", strings.ToUpper(id.GetValue())} {
-		badID := &reconv1.RunId{Value: bad}
-		_, err := c.Client.SealRun(ctx, &reconv1.SealRunRequest{RunId: badID})
+		badID := &vennv1.RunId{Value: bad}
+		_, err := c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: badID})
 		wantErr(t, fmt.Sprintf("SealRun(%q)", bad), err, codes.InvalidArgument, reasonInvalid)
-		_, err = c.Client.DeleteRun(ctx, &reconv1.DeleteRunRequest{RunId: badID})
+		_, err = c.Client.DeleteRun(ctx, &vennv1.DeleteRunRequest{RunId: badID})
 		wantErr(t, fmt.Sprintf("DeleteRun(%q)", bad), err, codes.InvalidArgument, reasonInvalid)
 		err = harness.Ingest(ctx, c.Client, badID, seq(rec))
 		wantErr(t, fmt.Sprintf("Ingest(%q)", bad), err, codes.InvalidArgument, reasonInvalid)
-		_, err = harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: badID})
-		wantErr(t, fmt.Sprintf("Join(%q)", bad), err, codes.InvalidArgument, reasonInvalid)
+		_, err = harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: badID})
+		wantErr(t, fmt.Sprintf("Classify(%q)", bad), err, codes.InvalidArgument, reasonInvalid)
 	}
 
-	unknown := &reconv1.RunId{Value: uuid.Must(uuid.NewV7()).String()}
-	_, err := c.Client.SealRun(ctx, &reconv1.SealRunRequest{RunId: unknown})
+	unknown := &vennv1.RunId{Value: uuid.Must(uuid.NewV7()).String()}
+	_, err := c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: unknown})
 	wantErr(t, "SealRun of an unknown run", err, codes.NotFound, reasonNotFound)
 	err = harness.Ingest(ctx, c.Client, unknown, seq(rec))
 	wantErr(t, "Ingest to an unknown run", err, codes.NotFound, reasonNotFound)
-	_, err = harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: unknown})
-	wantErr(t, "Join of an unknown run", err, codes.NotFound, reasonNotFound)
+	_, err = harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: unknown})
+	wantErr(t, "Classify of an unknown run", err, codes.NotFound, reasonNotFound)
 
 	stream, err := c.Client.Ingest(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := stream.Send(&reconv1.IngestRequest{RunId: id}); err != nil {
+	if err := stream.Send(&vennv1.IngestRequest{RunId: id}); err != nil {
 		t.Fatal(err)
 	}
 	_, err = stream.CloseAndRecv()
 	wantErr(t, "Ingest with no batch", err, codes.InvalidArgument, reasonInvalid)
 
-	_, err = harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: id})
-	wantErr(t, "Join before Seal", err, codes.FailedPrecondition, reasonWrongState)
+	_, err = harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id})
+	wantErr(t, "Classify before Seal", err, codes.FailedPrecondition, reasonWrongState)
 
-	// A Join that the client stops reading stays in progress.
+	// A Classify that the client stops reading stays in progress.
 	var big []oracle.Record
 	for i := range 40_000 {
 		big = append(big, oracle.Record{Side: oracle.Side(i / 1000 % 2), Key: fmt.Appendf(nil, "%d", i), Value: make([]byte, 1024)})
@@ -404,19 +399,19 @@ func TestErrors(t *testing.T) {
 	err = harness.Ingest(ctx, c.Client, id, seq(rec))
 	wantErr(t, "Ingest after Seal", err, codes.FailedPrecondition, reasonWrongState)
 	jctx, cancelJoin := context.WithCancel(ctx)
-	first, err := c.Client.Join(jctx, &reconv1.JoinRequest{RunId: id})
+	first, err := c.Client.Classify(jctx, &vennv1.ClassifyRequest{RunId: id})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := first.Recv(); err != nil {
 		t.Fatal(err)
 	}
-	_, err = harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: id})
-	wantErr(t, "a second Join", err, codes.FailedPrecondition, reasonJoining)
+	_, err = harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id})
+	wantErr(t, "a second Classify", err, codes.FailedPrecondition, reasonClassifying)
 	cancelJoin()
 
-	other := create(ctx, t, c, 1)
-	_, err = c.Client.CreateRun(ctx, &reconv1.CreateRunRequest{BucketCount: 1})
+	other := create(ctx, t, c)
+	_, err = c.Client.CreateRun(ctx, &vennv1.CreateRunRequest{})
 	wantErr(t, "a third CreateRun", err, codes.ResourceExhausted, reasonTooManyRuns)
 
 	err = harness.Ingest(ctx, c.Client, other, seq(rec))
@@ -427,22 +422,22 @@ func TestErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, runID := range []*reconv1.RunId{other, unknown} {
-		batch := &reconv1.RecordBatch{Records: []*reconv1.Record{{Key: []byte("k")}}}
-		if err := two.Send(&reconv1.IngestRequest{RunId: runID, Batch: &reconv1.IngestRequest_Right{Right: batch}}); err != nil {
+	for _, runID := range []*vennv1.RunId{other, unknown} {
+		batch := &vennv1.RecordBatch{Records: []*vennv1.Record{{Key: []byte("k")}}}
+		if err := two.Send(&vennv1.IngestRequest{RunId: runID, Batch: &vennv1.IngestRequest_Right{Right: batch}}); err != nil {
 			break
 		}
 	}
 	_, err = two.CloseAndRecv()
 	wantErr(t, "Ingest naming two runs", err, codes.InvalidArgument, reasonInvalid)
-	_, err = c.Client.SealRun(ctx, &reconv1.SealRunRequest{RunId: other})
+	_, err = c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: other})
 	wantErr(t, "SealRun of the run that stream failed", err, codes.FailedPrecondition, reasonFailed)
 	deleteRun(ctx, t, c, other)
 	deleteRun(ctx, t, c, id)
 
 	id, stream, cancel := openStream(ctx, t, c)
 	defer cancel()
-	_, err = c.Client.SealRun(ctx, &reconv1.SealRunRequest{RunId: id})
+	_, err = c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
 	wantErr(t, "SealRun with a stream open", err, codes.FailedPrecondition, reasonIngesting)
 	if _, err := stream.CloseAndRecv(); err != nil {
 		t.Fatal(err)
@@ -461,16 +456,16 @@ func TestIngestCancel(t *testing.T) {
 	cancel()
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		_, err := harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: id})
-		if harness.ReconError(err).GetReason() == reasonFailed {
+		_, err := harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id})
+		if harness.ErrorDetail(err).GetReason() == reasonFailed {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("Join after the cancelled stream: %v, want RUN_FAILED", err)
+			t.Fatalf("Classify after the cancelled stream: %v, want RUN_FAILED", err)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	_, err := c.Client.SealRun(ctx, &reconv1.SealRunRequest{RunId: id})
+	_, err := c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
 	wantErr(t, "SealRun of the failed run", err, codes.FailedPrecondition, reasonFailed)
 	err = harness.Ingest(ctx, c.Client, id, seq([]oracle.Record{{Key: []byte("k")}}))
 	wantErr(t, "Ingest to the failed run", err, codes.FailedPrecondition, reasonFailed)
@@ -478,12 +473,12 @@ func TestIngestCancel(t *testing.T) {
 	wantNoRunDir(t, c, id)
 
 	// A stream rejected before any record leaves the run OPEN.
-	id = create(ctx, t, c, 4)
+	id = create(ctx, t, c)
 	stream, err := c.Client.Ingest(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := stream.Send(&reconv1.IngestRequest{RunId: id}); err != nil {
+	if err := stream.Send(&vennv1.IngestRequest{RunId: id}); err != nil {
 		t.Fatal(err)
 	}
 	_, err = stream.CloseAndRecv()
@@ -498,15 +493,15 @@ func TestConcurrentIngest(t *testing.T) {
 	c := harness.Start(t)
 	ctx := testContext(t)
 
-	id := create(ctx, t, c, 32)
+	id := create(ctx, t, c)
 	records := randomRecords(3, 100_000)
 	ingestParallel(ctx, t, c, id, split(records, 16))
 	wantTotals(t, seal(ctx, t, c, id), records, 16)
-	got, err := harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: id})
+	got, err := harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := oracle.Diff(oracle.Join(records), got); d != "" {
+	if d := oracle.Diff(oracle.Classify(records), got); d != "" {
 		t.Error(d)
 	}
 }
@@ -525,35 +520,35 @@ func TestDeleteAbortsStreams(t *testing.T) {
 		wantNoRunDir(t, c, id)
 	})
 
-	t.Run("active Join", func(t *testing.T) {
-		id := create(ctx, t, c, 8)
+	t.Run("active Classify", func(t *testing.T) {
+		id := create(ctx, t, c)
 		cfg := gen.Config{Seed: 4, Keys: 40_000, ValueSize: 512}
 		if err := harness.Ingest(ctx, c.Client, id, cfg.Records(0, 1)); err != nil {
 			t.Fatal(err)
 		}
 		seal(ctx, t, c, id)
-		join, err := c.Client.Join(ctx, &reconv1.JoinRequest{RunId: id})
+		classify, err := c.Client.Classify(ctx, &vennv1.ClassifyRequest{RunId: id})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := join.Recv(); err != nil {
+		if _, err := classify.Recv(); err != nil {
 			t.Fatal(err)
 		}
 		deleteRun(ctx, t, c, id)
 		for err == nil {
-			_, err = join.Recv()
+			_, err = classify.Recv()
 		}
-		wantErr(t, "the active Join", err, codes.Aborted, reasonNone)
+		wantErr(t, "the active Classify", err, codes.Aborted, reasonNone)
 	})
 }
 
-func TestJoinRetry(t *testing.T) {
+func TestClassifyRetry(t *testing.T) {
 	t.Parallel()
 	c := harness.Start(t)
 	ctx := testContext(t)
 
 	cfg := gen.Config{Seed: 5, Keys: 100_000, ValueSize: 64}
-	id := create(ctx, t, c, 64)
+	id := create(ctx, t, c)
 	var wg sync.WaitGroup
 	for p := range 4 {
 		wg.Go(func() {
@@ -573,12 +568,12 @@ func TestJoinRetry(t *testing.T) {
 
 	var whole gen.Fingerprint
 	v := gen.NewVerifier(cfg)
-	err := harness.Join(ctx, c.Client, &reconv1.JoinRequest{RunId: id}, func(r *reconv1.JoinResult) error {
+	err := harness.Classify(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id}, func(r *vennv1.ClassifyResult) error {
 		whole.Add(r)
 		return v.Add(r)
 	})
 	if err != nil {
-		t.Fatalf("Join: %v", err)
+		t.Fatalf("Classify: %v", err)
 	}
 	if err := v.Finish(); err != nil {
 		t.Fatal(err)
@@ -586,33 +581,33 @@ func TestJoinRetry(t *testing.T) {
 
 	halfway := errors.New("halfway")
 	var n uint64
-	err = harness.Join(ctx, c.Client, &reconv1.JoinRequest{RunId: id}, func(*reconv1.JoinResult) error {
+	err = harness.Classify(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id}, func(*vennv1.ClassifyResult) error {
 		if n++; n == whole.Count/2 {
 			return halfway
 		}
 		return nil
 	})
 	if !errors.Is(err, halfway) {
-		t.Fatalf("the interrupted Join: %v", err)
+		t.Fatalf("the interrupted Classify: %v", err)
 	}
 
-	// The sidecar notices the cancelled Join a moment later, so the retry
+	// The sidecar notices the cancelled Classify a moment later, so the retry
 	// may first find it still in progress.
 	for {
 		var retry gen.Fingerprint
-		err = harness.Join(ctx, c.Client, &reconv1.JoinRequest{RunId: id}, func(r *reconv1.JoinResult) error {
+		err = harness.Classify(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id}, func(r *vennv1.ClassifyResult) error {
 			retry.Add(r)
 			return nil
 		})
-		if harness.ReconError(err).GetReason() == reasonJoining {
+		if harness.ErrorDetail(err).GetReason() == reasonClassifying {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
 		if err != nil {
-			t.Fatalf("the retried Join: %v", err)
+			t.Fatalf("the retried Classify: %v", err)
 		}
 		if retry != whole {
-			t.Errorf("the retried Join's fingerprint %+v differs from the uninterrupted one's %+v", retry, whole)
+			t.Errorf("the retried Classify's fingerprint %+v differs from the uninterrupted one's %+v", retry, whole)
 		}
 		break
 	}
@@ -620,10 +615,10 @@ func TestJoinRetry(t *testing.T) {
 
 func TestMemoryExhausted(t *testing.T) {
 	t.Parallel()
-	c := harness.Start(t, harness.Env("RECON_MEMORY_LIMIT_BYTES", "256KiB"))
+	c := harness.Start(t, harness.Env("VENN_MEMORY_LIMIT_BYTES", "256KiB"))
 	ctx := testContext(t)
 
-	id := create(ctx, t, c, 4)
+	id := create(ctx, t, c)
 	var records []oracle.Record
 	for i := range 2000 {
 		records = append(records, oracle.Record{Key: fmt.Appendf(nil, "%d", i), Value: make([]byte, 512)})

@@ -1,5 +1,7 @@
 # POC results
 
+> The API has since been renamed (`recon.v1` is now `venn.v1`, its `Join` RPC is `Classify`, and the sidecar is `venn-sidecar`); this report keeps the names it was written with.
+
 These are the measurements PLAN.md §8.5 asks for, of the POC as built since it adopted sorted runs and a streaming merge join ([BUCKET_ARCHITECTURE_EVALUATION.md](BUCKET_ARCHITECTURE_EVALUATION.md)). Every number below was measured by `TestMeasure` (`e2e/measure_test.go`), unless it says otherwise. The suite ran twice on 2026-11-18, one pass after the other. The tables come from the first pass.
 
 The second pass agreed with it, where a difference is the gap between the two passes over their mean. The pool peak, the disk peak and the number of run files were the same in every run. VmHWM was within 8%, the Go peak within 4%, ingest times within 3% and join times within 13%, except the old generator's join, which took 11.4 s in the first pass and 14.6 s in the second. Seal took the same time to within 31 ms. Both default-budget scenarios without `GOMEMLIMIT` were OOM-killed again, 1.6 s into ingest. So treat differences of a few percent in memory, and of up to about 25% in join times, as noise.

@@ -24,7 +24,7 @@ func spillSizes(cfg gen.Config) (bytes int64, largest int) {
 // TestRealisticSpill joins realistic records, of variable size, under a
 // tiny budget, and checks that the results are those of a sidecar with
 // memory to spare. The run spills several times its budget into run files,
-// which the Join reads with one worker, as many as the budget leaves read
+// which the Classify reads with one worker, as many as the budget leaves read
 // buffers for.
 func TestRealisticSpill(t *testing.T) {
 	t.Parallel()
@@ -32,7 +32,7 @@ func TestRealisticSpill(t *testing.T) {
 	// 4 MiB holds the two Ingest streams' messages of about 1 MiB each.
 	// The join parallelism asks for more workers than the budget holds.
 	const budget = 4 << 20
-	tiny := harness.Start(t, harness.Env("RECON_MEMORY_LIMIT_BYTES", "4MiB"), harness.Env("RECON_JOIN_PARALLELISM", "64"))
+	tiny := harness.Start(t, harness.Env("VENN_MEMORY_LIMIT_BYTES", "4MiB"), harness.Env("VENN_JOIN_PARALLELISM", "64"))
 	roomy := harness.Start(t)
 
 	payments := func(seed uint64, keys int, left, right gen.Encoding) gen.Config {
@@ -56,25 +56,25 @@ func TestRealisticSpill(t *testing.T) {
 			bytes, largest := spillSizes(tc.cfg)
 			t.Logf("%d keys, %d MiB of records, the largest of %d bytes", tc.cfg.Keys, bytes>>20, largest)
 
-			id := create(ctx, t, tiny, 1)
+			id := create(ctx, t, tiny)
 			ingestGen(ctx, t, tiny, id, tc.cfg, 2)
 			// A run that spilled keeps nothing in memory once sealed.
 			if files, spilled := spillFiles(t, tiny, id); files < 2 || spilled != bytes {
 				t.Fatalf("%d run files of %d bytes after Seal, want the run's %d bytes in several", files, spilled, bytes)
 			}
-			got := verifiedJoin(ctx, t, tiny, id, tc.cfg)
-			rec := joinFinished(t, tiny, id)
-			workers, _ := rec.Int("recon.join_workers")
-			files, _ := rec.Int("recon.join_files")
-			readBuf, _ := rec.Int("recon.join_read_buffer_bytes")
+			got := verifiedClassify(ctx, t, tiny, id, tc.cfg)
+			rec := classifyFinished(t, tiny, id)
+			workers, _ := rec.Int("venn.join_workers")
+			files, _ := rec.Int("venn.join_files")
+			readBuf, _ := rec.Int("venn.join_read_buffer_bytes")
 			t.Logf("joined %d files with %d workers and read buffers of %d bytes", files, workers, readBuf)
 			if workers < 1 || workers >= 64 {
 				t.Errorf("%d workers under a %d-byte budget, want fewer than the 64 asked for", workers, budget)
 			}
 
-			id2 := create(ctx, t, roomy, 64)
+			id2 := create(ctx, t, roomy)
 			ingestGen(ctx, t, roomy, id2, tc.cfg, 2)
-			if want := verifiedJoin(ctx, t, roomy, id2, tc.cfg); got != want {
+			if want := verifiedClassify(ctx, t, roomy, id2, tc.cfg); got != want {
 				t.Errorf("fingerprint under the tiny budget is %+v, with memory to spare %+v; want them equal", got, want)
 			}
 			deleteRun(ctx, t, tiny, id)

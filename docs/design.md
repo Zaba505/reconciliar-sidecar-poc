@@ -1,6 +1,6 @@
 # Design
 
-The sidecar runs next to your application, in the same pod. Your application streams records for a left and a right side into a **run**, seals it, then streams back the reconciled results. The sidecar never holds more than its memory budget. When the budget is full it sorts what it holds and writes it as one run file, and the join merges a run's files, holding one key at a time.
+The sidecar runs next to your application, in the same pod. Your application streams records for a left and a right side into a **run**, seals it, then streams back every key classified as left only, right only or both. The sidecar never holds more than its memory budget. When the budget is full it sorts what it holds and writes it as one run file, and the join merges a run's files, holding one key at a time.
 
 ## Components
 
@@ -8,7 +8,7 @@ The sidecar runs next to your application, in the same pod. Your application str
 flowchart TB
   App(["Your application"])
 
-  subgraph Sidecar["recon-sidecar container"]
+  subgraph Sidecar["venn-sidecar container"]
     API["gRPC API<br/>TLS :7443"]
     Runs["Run manager"]
     Blocks["Blocks<br/>records + sort entries"]
@@ -17,10 +17,10 @@ flowchart TB
     Disk[("Sorted run files")]
   end
 
-  App -- "CreateRun · Ingest<br/>SealRun · Join · DeleteRun" --> API
+  App -- "CreateRun · Ingest<br/>SealRun · Classify · DeleteRun" --> API
   API --> Runs
   Runs -- "Ingest" --> Blocks
-  Runs -- "Join" --> Join
+  Runs -- "Classify" --> Join
   Blocks -- "reserve" --> Pool
   Join -- "reserve" --> Pool
   Pool -. "spill when full:<br/>all of a run's blocks, one file" .-> Disk
@@ -29,7 +29,7 @@ flowchart TB
   Join == "results" ==> App
 ```
 
-Inside the join engine (step by step in [How a Join runs](#how-a-join-runs-step-by-step)):
+Inside the join engine (step by step in [How a Classify runs](#how-a-classify-runs-step-by-step)):
 
 ```mermaid
 flowchart LR
@@ -38,13 +38,13 @@ flowchart LR
 
 | Component | Code | Job |
 |---|---|---|
-| gRPC API | `internal/api` | Validates every request, checks the run's state, and maps every failure to a gRPC code plus a `ReconError` detail |
-| Run manager | `internal/run` | Creates runs with UUIDv7 IDs, enforces `RECON_MAX_RUNS`, tracks each run's state and its per-side record totals, cancels a run's streams and Join on DeleteRun, and owns the one aligned write buffer every spill goes through |
+| gRPC API | `internal/api` | Validates every request, checks the run's state, and maps every failure to a gRPC code plus a `ErrorDetail` detail |
+| Run manager | `internal/run` | Creates runs with UUIDv7 IDs, enforces `VENN_MAX_RUNS`, tracks each run's state and its per-side record totals, cancels a run's streams and Classify on DeleteRun, and owns the one aligned write buffer every spill goes through |
 | Records | `internal/record` | The one encoding of a record, in memory and on disk: hash, key and side, value. A key's hash is XXH3, its top byte the record's fence |
 | Block memtable | `internal/buffer` | Copies each record once into a 1 MiB block: records from the front, a 16-byte sort entry (hash, offset, ingest ticket) from the back. The goroutine that fills a block sorts its entries. A spill merges every block of the run into one file |
 | Merge | `internal/merge` | A loser tree over sorted sources, in (hash, key, side, ingest) order |
 | Memory pool | `internal/mem` | Holds the single memory budget. Every block, decoded message, read buffer, arena and output batch reserves before it allocates. Blocks a spill empties stay reserved as idle buffers for the next records, until a reservation needs the room. When a reservation doesn't fit, the goroutine asking for memory drops idle buffers, then spills the largest unpinned runs to 80% of the budget, and retries once. There is no background work |
-| Run files | `internal/spill` | Writes sorted run files with direct I/O through an aligned buffer, optionally in compressed blocks, keeps each file's table of fences, reads segments of them with `pread` through cursors that leave large values on disk until they are emitted, tracks them against `RECON_DISK_LIMIT_BYTES`, and empties the data directory at startup |
+| Run files | `internal/spill` | Writes sorted run files with direct I/O through an aligned buffer, optionally in compressed blocks, keeps each file's table of fences, reads segments of them with `pread` through cursors that leave large values on disk until they are emitted, tracks them against `VENN_DISK_LIMIT_BYTES`, and empties the data directory at startup |
 | Join engine | `internal/join` | Plans fences into tasks, merges each task's segment of every file and block on a worker, emits results through an arena of chunks and a single sender, checks control totals, and merges files at Seal when there are too many |
 | Health | `grpchealth` (humus) | Serves `grpc.health.v1` in plaintext on `:8081` for the startup and readiness probes |
 
@@ -59,7 +59,7 @@ sequenceDiagram
   participant Disk as Run files
   participant Join as Join engine
 
-  App->>API: CreateRun(bucket_count, accepted and ignored)
+  App->>API: CreateRun()
   API-->>App: run_id (OPEN)
 
   par one or more Ingest streams, both sides mixed
@@ -81,18 +81,18 @@ sequenceDiagram
   end
   API-->>App: per-side totals (SEALED, now read-only)
 
-  App->>API: Join(run_id, states filter)
+  App->>API: Classify(run_id, regions filter)
   API->>Join: plan fences into tasks of equal bytes
-  loop each task, up to RECON_JOIN_PARALLELISM at once
+  loop each task, up to VENN_JOIN_PARALLELISM at once
     Join->>Disk: pread the task's segment of every file
     Note over Join: loser-tree merge in (hash, key, side, ingest) order,<br/>one key at a time: left_only / right_only / both
-    Join-->>App: JoinResponse batches (single sender)
+    Join-->>App: ClassifyResponse batches (single sender)
   end
   Note over Join: joined counts must equal Seal totals
   API-->>App: stream ends OK (or INTERNAL on a mismatch)
 
-  opt Join again
-    App->>API: Join(run_id) gives the same results
+  opt Classify again
+    App->>API: Classify(run_id) gives the same results
   end
 
   App->>API: DeleteRun(run_id)
@@ -108,30 +108,30 @@ stateDiagram-v2
   OPEN --> OPEN: Ingest stream commits, or SealRun fails writing
   OPEN --> SEALED: SealRun (no stream open)
   OPEN --> FAILED: stream ends uncommitted after records were accepted, or DISK_EXHAUSTED during Ingest
-  SEALED --> SEALED: Join (repeatable, read-only)
+  SEALED --> SEALED: Classify (repeatable, read-only)
   OPEN --> [*]: DeleteRun
   SEALED --> [*]: DeleteRun
   FAILED --> [*]: DeleteRun
 ```
 
-A Join that fails, for example with `HOT_KEY` or a cancelled client, leaves the run `SEALED`, so it can be retried. A `FAILED` run can only be deleted. SealRun of a run that spilled writes a file, and if that fails, with `DISK_EXHAUSTED` say, the run stays `OPEN` with every record it had: SealRun can be retried once there is room.
+A Classify that fails, for example with `HOT_KEY` or a cancelled client, leaves the run `SEALED`, so it can be retried. A `FAILED` run can only be deleted. SealRun of a run that spilled writes a file, and if that fails, with `DISK_EXHAUSTED` say, the run stays `OPEN` with every record it had: SealRun can be retried once there is room.
 
 ## How the join works
 
-- **Ingest.** A record is hashed and copied once into a block of the run. Nothing is partitioned: `bucket_count` is checked against `RECON_MAX_BUCKETS` and then ignored. Each Append section takes an ingest ticket, so a stream's records keep their order.
+- **Ingest.** A record is hashed and copied once into a block of the run. Nothing is partitioned. Each Append section takes an ingest ticket, so a stream's records keep their order.
 - **Spill.** When a reservation doesn't fit, the pool spills the largest run: every one of its blocks is merged by its sorted entries into one new file, `runs/<id>/<seq>.run`, in sequential writes of the 1 MiB write buffer. Ingest streams of that run wait while it is written. A run is a few large sorted files, about one per budget of data, whatever its keys.
-- **Seal.** A run that spilled writes what it still holds as its last file, so a sealed run holds only its files' fence tables (about 2 KiB each) in memory. If a Join couldn't read all the files with one worker and read buffers of 16 KiB, Seal merges neighbouring files first, unless the pool has no memory for the merge, in which case the Join reads more files. A run that never spilled stays in memory, sorted, and is joined from there.
-- **Planning.** The hash's top byte is its fence: 256 equal ranges, which every file records the offsets of. The Join cuts the fences into tasks of about equal bytes, eight per worker, and gives each worker one read buffer per file, as large as the budget allows. It runs fewer workers rather than shrink buffers below 32 KiB, or let their largest Matches take more than three quarters of the budget. The plan depends only on the data, so the batches do too.
+- **Seal.** A run that spilled writes what it still holds as its last file, so a sealed run holds only its files' fence tables (about 2 KiB each) in memory. If a Classify couldn't read all the files with one worker and read buffers of 16 KiB, Seal merges neighbouring files first, unless the pool has no memory for the merge, in which case the Classify reads more files. A run that never spilled stays in memory, sorted, and is joined from there.
+- **Planning.** The hash's top byte is its fence: 256 equal ranges, which every file records the offsets of. A Classify cuts the fences into tasks of about equal bytes, eight per worker, and gives each worker one read buffer per file, as large as the budget allows. It runs fewer workers rather than shrink buffers below 32 KiB, or let their largest Matches take more than three quarters of the budget. The plan depends only on the data, so the batches do too.
 - **Merging.** A worker merges its task's segment of every file and block with a loser tree, in (hash, key, side, ingest) order, so each key's left records come before its right ones, each side in ingest order. It holds a key's left records until its first right record, or the next key, shows whether they are a `Match` or `left_only` results. A right record with no left ones before it is `right_only` at once. Nothing is loaded: each byte of a file is read once, sequentially.
-- **Hot keys.** A `Match` is held in its worker's arena, a list of chunks that never move, so it needs its size once. A `Match` larger than `RECON_MAX_MATCH_BYTES` fails the Join with `HOT_KEY`, naming the key and its per-side counts. A key on one side only needs no `Match`: once its held records reach the limit, the worker scans the rest of the key without keeping it, finds no right record, emits what it held, goes back, and streams the rest as one-sided results, however many.
-- **Large values.** A record larger than its cursor's read buffer is not read whole: the cursor holds its key, and the value is read straight into the arena when its result is emitted. A result larger than `RECON_OUTPUT_BATCH_BYTES` is sent in a batch of its own, so a client whose Matches can exceed 4 MiB must raise its gRPC receive limit (grpc-go's default).
+- **Hot keys.** A `Match` is held in its worker's arena, a list of chunks that never move, so it needs its size once. A `Match` larger than `VENN_MAX_MATCH_BYTES` fails the Classify with `HOT_KEY`, naming the key and its per-side counts. A key on one side only needs no `Match`: once its held records reach the limit, the worker scans the rest of the key without keeping it, finds no right record, emits what it held, goes back, and streams the rest as one-sided results, however many.
+- **Large values.** A record larger than its cursor's read buffer is not read whole: the cursor holds its key, and the value is read straight into the arena when its result is emitted. A result larger than `VENN_OUTPUT_BATCH_BYTES` is sent in a batch of its own, so a client whose Matches can exceed 4 MiB must raise its gRPC receive limit (grpc-go's default).
 - **Empty keys** hash to 0, sort first and never match one another. Each is a one-sided result.
 - **Output and backpressure.** Workers hand finished batches to a single sender, because gRPC allows one send at a time per stream. When your application reads slowly, gRPC flow control blocks the sender, which blocks the workers, so memory stays within budget. A batch's arena and structs are used again once it is sent.
-- **Control totals.** The engine counts every record it joined on each side, including results removed by the `states` filter. The stream ends `OK` only if those counts equal the totals returned by SealRun.
+- **Control totals.** The engine counts every record it joined on each side, including results removed by the `regions` filter. The stream ends `OK` only if those counts equal the totals returned by SealRun.
 
 ## How records are laid out in memory and on disk
 
-Blocks exist only in memory. A spill doesn't write blocks out: it merges all of a run's blocks into one new run file, in the order a Join reads. A record is the same bytes in both places:
+Blocks exist only in memory. A spill doesn't write blocks out: it merges all of a run's blocks into one new run file, in the order a Classify reads. A record is the same bytes in both places:
 
 ```
 ┌─────────┬───────────────────────┬──────────────┬───────┬─────────┐
@@ -142,7 +142,7 @@ Blocks exist only in memory. A spill doesn't write blocks out: it merges all of 
             under 64 bytes          is under 128 bytes
 ```
 
-The hash is the key's XXH3, or 0 for an empty key. Its top byte is the record's **fence**, one of 256 equal ranges of the hash, which is how a Join divides its work.
+The hash is the key's XXH3, or 0 for an empty key. Its top byte is the record's **fence**, one of 256 equal ranges of the hash, which is how a Classify divides its work.
 
 A block is one allocation of 1 MiB, or a 32nd of a small budget. Records fill it from the front, and a 16-byte sort entry per record fills it from the back, until the next record and its entry don't fit:
 
@@ -175,9 +175,9 @@ flowchart LR
 - A run file is written once, front to back, through the one aligned write buffer every spill shares. Every write but the last is the whole buffer. With `O_DIRECT` the last is padded to a 4 KiB page and the file cut back. Where the filesystem refuses `O_DIRECT`, the file is written through the page cache.
 - As records go by, the writer notes the offset at which each fence starts. That table of 257 offsets, the last of them the file's size, stays in memory with the run, and is the file's only index.
 - The emptied blocks go to the pool's idle list, still reserved, to take the next records.
-- With `RECON_SPILL_CODEC` set to `s2` or `zstd`, the writer puts the records in blocks of up to 32 KiB, each compressed on its own, and a fence starts a block. A record larger than a block is stored as it is, in a block of its own. The fence table then holds block offsets, so a Join still finds its segments, and a large value is still read with one `pread`. A cursor decodes a block at a time into its read buffer. See [SPILL_COMPRESSION.md](SPILL_COMPRESSION.md) for the format and what it costs.
+- With `VENN_SPILL_CODEC` set to `s2` or `zstd`, the writer puts the records in blocks of up to 32 KiB, each compressed on its own, and a fence starts a block. A record larger than a block is stored as it is, in a block of its own. The fence table then holds block offsets, so a Classify still finds its segments, and a large value is still read with one `pread`. A cursor decodes a block at a time into its read buffer. See [SPILL_COMPRESSION.md](SPILL_COMPRESSION.md) for the format and what it costs.
 
-A Join's task is a range of fences, which it reads from every file. The fence tables give the range's bytes in each file, at its own offset in each:
+A Classify's task is a range of fences, which it reads from every file. The fence tables give the range's bytes in each file, at its own offset in each:
 
 ```
 task 3 is fences 64–95, a segment of every file:
@@ -196,16 +196,16 @@ file 2, Fences[64] to Fences[96]  ── pread ──►  read buffer 2  ──�
 ```
 
 - Each worker has its own cursor and read buffer for each file. The files are opened once and shared, because `pread` doesn't move a file's offset.
-- A cursor reads its segment front to back, a buffer at a time, ending each read on a 4 KiB page where it can, so that no page is read twice. The kernel's readahead is off (`FADV_RANDOM`), since the buffers ask for exactly what the merge needs. Each byte of a file is read once per Join.
-- Read buffers are as large as the budget allows, up to 256 KiB, in 4 KiB steps. Below 32 KiB the Join runs fewer workers instead.
+- A cursor reads its segment front to back, a buffer at a time, ending each read on a 4 KiB page where it can, so that no page is read twice. The kernel's readahead is off (`FADV_RANDOM`), since the buffers ask for exactly what the merge needs. Each byte of a file is read once per Classify.
+- Read buffers are as large as the budget allows, up to 256 KiB, in 4 KiB steps. Below 32 KiB the Classify runs fewer workers instead.
 - A record larger than its cursor's read buffer is not read whole. The cursor holds its header and key, and its value stays on disk until the worker needs it for a result, when one `pread` reads it straight into the worker's arena.
 - A run that never spilled is joined from its sorted blocks instead. A binary search of a block's entries finds the task's fences, and the merge reads the records where they lie.
 
-## How a Join runs, step by step
+## How a Classify runs, step by step
 
 ### Planning the tasks
 
-A Join first cuts the run's 256 fences into tasks, each a range of fences in hash order. All of a key's records share its hash, so they lie in one fence and so in one task: a task is a full outer join of its own keys, and needs nothing from any other task.
+A Classify first cuts the run's 256 fences into tasks, each a range of fences in hash order. All of a key's records share its hash, so they lie in one fence and so in one task: a task is a full outer join of its own keys, and needs nothing from any other task.
 
 The plan takes the bytes each fence holds, and cuts the fences in order wherever the running total first reaches the next equal share of the whole. Here 16 fences are cut into 4 tasks, where a real plan cuts 256 fences into 8 tasks per worker:
 
@@ -227,7 +227,7 @@ How many tasks and workers there are, and how large their read buffers, comes fr
 flowchart TB
   FT["Each file's fence table:<br/>the bytes of each fence"] --> Sum["Bytes per fence:<br/>256 numbers"]
   BL["Blocks still in memory:<br/>record sizes by fence"] --> Sum
-  P["RECON_JOIN_PARALLELISM"] --> Want["Workers wanted:<br/>fewer if their batches<br/>and largest Matches would<br/>take over ¾ of the budget"]
+  P["VENN_JOIN_PARALLELISM"] --> Want["Workers wanted:<br/>fewer if their batches<br/>and largest Matches would<br/>take over ¾ of the budget"]
   Sum --> Cut["Cut the fences in order<br/>into tasks of about<br/>equal bytes, 8 per<br/>worker wanted"]
   Want --> Cut
   Cut --> W["Workers: as many<br/>as wanted, at most<br/>one per task"]
@@ -239,7 +239,7 @@ flowchart TB
   Ok -- no --> Fail(["MEMORY_EXHAUSTED"])
 ```
 
-- The read budget is what the pool has free, less an allowance per worker and an eighth of the budget, but never less than a quarter of the budget or more than half. A worker's allowance is room for its largest `Match`, twice `RECON_MAX_MATCH_BYTES`, and for its output batch, twice `RECON_OUTPUT_BATCH_BYTES`: about 8 MiB at the defaults. The pool counts as free what it could reclaim by dropping idle blocks or spilling runs no Join has pinned, so other runs' records in memory don't shrink the read budget: they are spilled to make room for the read buffers.
+- The read budget is what the pool has free, less an allowance per worker and an eighth of the budget, but never less than a quarter of the budget or more than half. A worker's allowance is room for its largest `Match`, twice `VENN_MAX_MATCH_BYTES`, and for its output batch, twice `VENN_OUTPUT_BATCH_BYTES`: about 8 MiB at the defaults. The pool counts as free what it could reclaim by dropping idle blocks or spilling runs no Classify has pinned, so other runs' records in memory don't shrink the read budget: they are spilled to make room for the read buffers.
 - A run that never spilled has no files, so its workers need no read buffers.
 - The plan depends only on the bytes per fence and the workers wanted, so the same run under the same settings always gets the same tasks. Fewer workers may run them, when other runs hold memory, but the tasks stay the same.
 
@@ -287,11 +287,11 @@ flowchart TB
   Fin --> R{"A right record?"}
   R -- "yes: the key has<br/>no left records" --> One
   R -- no --> Start["Start a group for the key,<br/>and hold the value"]
-  S -- yes --> L{"Would the group pass<br/>RECON_MAX_MATCH_BYTES,<br/>or take twice that in memory?"}
+  S -- yes --> L{"Would the group pass<br/>VENN_MAX_MATCH_BYTES,<br/>or take twice that in memory?"}
   L -- no --> Hold["Hold the value"]
   L -- yes --> Scan["Scan to the end of the key without holding it,<br/>counting each side, then rewind the cursors"]
   Scan --> Any{"Any right<br/>records?"}
-  Any -- "yes, and the Match is<br/>over the limit" --> Hot(["HOT_KEY: the Join fails"])
+  Any -- "yes, and the Match is<br/>over the limit" --> Hot(["HOT_KEY: the Classify fails"])
   Any -- "yes, within the limit:<br/>many tiny values" --> Hold
   Any -- no --> Stream["Emit the values held as left_only,<br/>then stream the rest of the key,<br/>a left_only result per record"]
 ```
@@ -302,7 +302,7 @@ flowchart TB
 flowchart LR
   Plan["Plan<br/>256 fences → tasks<br/>of about equal bytes,<br/>8 per worker"] --> Sched["Schedule<br/>hands out tasks<br/>in plan order"]
   Files[("Run files<br/>opened once, shared")]
-  subgraph Workers["Worker goroutines, running at once, at most RECON_JOIN_PARALLELISM"]
+  subgraph Workers["Worker goroutines, running at once, at most VENN_JOIN_PARALLELISM"]
     direction TB
     W1["Worker 1<br/>a cursor per file → loser tree → emitter"]
     W2["Worker 2<br/>the same, on its own task"]
@@ -311,8 +311,8 @@ flowchart LR
   Sched -- "next task" --> Workers
   Files -- "pread: the task's<br/>segment of every file" --> Workers
   Workers -- "a batch" --> Ch{{"Unbuffered<br/>channel"}}
-  Ch --> Sender["Sender<br/>the Join's goroutine,<br/>one SendMsg at a time"]
-  Sender -- "JoinResponse" --> App(["Your application"])
+  Ch --> Sender["Sender<br/>the Classify's goroutine,<br/>one SendMsg at a time"]
+  Sender -- "ClassifyResponse" --> App(["Your application"])
   Sender -. "sent: the worker reuses<br/>the batch's memory" .-> Workers
 ```
 
@@ -320,9 +320,9 @@ flowchart LR
 - Each worker merges with its own cursors, loser tree and emitter. What the workers share, the open files and the pinned run, they only read.
 - A worker sends a batch when it fills, and at the end of every task. So a task's batches depend only on the data and the plan, not on which worker took it, though batches of different tasks interleave on the stream.
 - A worker hands a batch to the sender over an unbuffered channel, and waits for the send before it reuses the batch's memory. So each worker has at most one batch in flight, and a client that reads slowly stops the workers instead of letting batches pile up.
-- When a task fails, with `HOT_KEY` say, no further task starts and the tasks after it in the plan are cancelled, while those before it run on. The Join returns the error of the first failed task in plan order, so the error doesn't depend on which worker got there first.
+- When a task fails, with `HOT_KEY` say, no further task starts and the tasks after it in the plan are cancelled, while those before it run on. The Classify returns the error of the first failed task in plan order, so the error doesn't depend on which worker got there first.
 
-### A Join over time
+### A Classify over time
 
 Each worker is its own goroutine, and the workers merge at the same time. A worker's merge reads its own cursors and builds results in its own arena. It touches nothing another worker writes, apart from an occasional reservation from the pool. Workers wait on each other in only two places: taking the next task, a moment under the schedule's mutex, and handing a batch to the sender, which sends one at a time.
 
@@ -348,24 +348,24 @@ gantt
   send worker 1's batch     : active, c3, after a3, 2s
 ```
 
-- The workers merge at the same time for most of the Join. Worker 2 ends task 1 while the sender is still sending worker 1's batch, so it waits for that send to finish, then for its own.
+- The workers merge at the same time for most of the Classify. Worker 2 ends task 1 while the sender is still sending worker 1's batch, so it waits for that send to finish, then for its own.
 - After its send, worker 1 goes on with task 0. Worker 2's send ended task 1, so it takes the next task in the plan, task 2, and worker 1 takes task 3 once task 0 is done.
-- A client that reads slowly makes every send longer. The red bars grow until the workers spend most of their time waiting, which is the backpressure that keeps a Join within its memory.
-- Once every worker has ended, the Join checks each side's count against its Seal total and ends the stream.
+- A client that reads slowly makes every send longer. The red bars grow until the workers spend most of their time waiting, which is the backpressure that keeps a Classify within its memory.
+- Once every worker has ended, the Classify checks each side's count against its Seal total and ends the stream.
 
 ## Memory and spilling
 
-The sidecar has one memory pool with one budget (`RECON_MEMORY_LIMIT_BYTES`), shared by every run. Everything that takes real memory reserves from the pool before it allocates, and releases afterwards:
+The sidecar has one memory pool with one budget (`VENN_MEMORY_LIMIT_BYTES`), shared by every run. Everything that takes real memory reserves from the pool before it allocates, and releases afterwards:
 
 | What reserves | Released | Can the pool reclaim it? |
 |---|---|---|
 | The spill write buffer: 1 MiB, or a 32nd of a small budget | When the sidecar stops | No |
 | An Ingest message, once decoded | As soon as its records are copied into blocks | No, but it lasts one message |
-| A run's blocks (its records in memory) | When the run is spilled, or on DeleteRun | **Yes**, by spilling the run, unless a running Join is reading it |
+| A run's blocks (its records in memory) | When the run is spilled, or on DeleteRun | **Yes**, by spilling the run, unless a running Classify is reading it |
 | Idle blocks, emptied by a spill | When a block is taken for new records, of any run | **Yes**, by dropping them |
 | A run file's fence table, about 2 KiB | On DeleteRun, or when Seal merges the file | No |
-| A Join's read buffers, one per file per worker | When the Join ends | No |
-| A Join worker's arena, output batch structs and the key it holds | When the batch is sent, or the Join ends | No |
+| A Classify's read buffers, one per file per worker | When the Classify ends | No |
+| A join worker's arena, output batch structs and the key it holds | When the batch is sent, or the Classify ends | No |
 
 When a reservation doesn't fit, the goroutine that asked for it frees memory itself. There is no background spiller:
 
@@ -385,13 +385,13 @@ flowchart TB
 
 **At Seal,** a run that spilled writes its last file. A run that didn't keeps its blocks in memory, and stays spillable: if another run needs the room, the sealed run is spilled like any other.
 
-**At Join time,** the workers reserve their memory before the run is pinned, so if a run still in memory doesn't fit next to it, the reservation spills it and the Join reads the file instead. Once pinned, a run's blocks can't be spilled from under the Join. Then the Join holds one key at a time per worker, plus read buffers: 63 MiB of them for the 92 files of a 10 GiB run under a 128 MiB budget (see [Performance](performance.md)).
+**At Classify time,** the workers reserve their memory before the run is pinned, so if a run still in memory doesn't fit next to it, the reservation spills it and the Classify reads the file instead. Once pinned, a run's blocks can't be spilled from under the Classify. Then the Classify holds one key at a time per worker, plus read buffers: 63 MiB of them for the 92 files of a 10 GiB run under a 128 MiB budget (see [Performance](performance.md)).
 
-**The pool runs out** only when what it can't reclaim leaves no room: in-flight messages, read buffers, arenas, fence tables and pinned runs. In practice that means several Joins at once under a small budget, a `Match` within the limit whose many tiny values take more than twice the limit to hold, or an Ingest message larger than the budget. The request then fails with `MEMORY_EXHAUSTED` instead of the container being OOM-killed.
+**The pool runs out** only when what it can't reclaim leaves no room: in-flight messages, read buffers, arenas, fence tables and pinned runs. In practice that means several Classify calls at once under a small budget, a `Match` within the limit whose many tiny values take more than twice the limit to hold, or an Ingest message larger than the budget. The request then fails with `MEMORY_EXHAUSTED` instead of the container being OOM-killed.
 
 ### Sizing: the budget a join runs at full speed in
 
-Join read memory is files × workers × read buffer, and the number of files grows with data over budget. A join runs at full speed while:
+The join's read memory is files × workers × read buffer, and the number of files grows with data over budget. A join runs at full speed while:
 
 ```
 budget ≥ sqrt(0.3 MiB × workers × data)
@@ -402,7 +402,7 @@ That is about 110 MiB for 10 GiB with 4 workers. Below it, read buffers shrink f
 - **Raise three things together:** the container's memory limit, the budget (by default 70% of that limit) and `GOMEMLIMIT` (about 90% of it). Raising the budget without `GOMEMLIMIT` gets the container OOM-killed. Raising the container limit alone does nothing unless the budget follows it, which it does by default.
 - **Several runs share the pool.** Eight runs in a 128 MiB pool leave each about 16 MiB, which is the regime where the join slows.
 - **Files are few and large,** so network volumes see sequential writes of the 1 MiB buffer and one file per spill, about 92 for 10 GiB at a 128 MiB budget. See [SPILL_STORAGE_RESEARCH.md](SPILL_STORAGE_RESEARCH.md) for the storage classes they suit.
-- **Below about 128 KiB** the fence tables of many small spills, and the read buffers of a Join, leave too little of the budget, and runs fail with `MEMORY_EXHAUSTED`.
+- **Below about 128 KiB** the fence tables of many small spills, and the read buffers of a Classify, leave too little of the budget, and runs fail with `MEMORY_EXHAUSTED`.
 
 ## Sorted runs and the conditions for adoption
 
@@ -414,8 +414,8 @@ The evaluation made adoption depend on six conditions. Each is built and tested 
 | 2. Large values read at emit time | A cursor holds only the header and key of a record larger than its read buffer; the value is read with one `pread` into the arena when its result is emitted, and copied through the cursor when Seal merges files | `internal/join`: `TestRun_large_values_are_read_when_emitted`; `internal/spill`: `TestCursor_*`, `TestCopy_copies_large_values_through_the_cursor`; e2e `TestLargeValues` |
 | 3. A chunked arena | A worker's arena is a list of chunks that never move, so a `Match` needs its size once. A group that would outgrow the limit, or twice it in memory, is scanned without being held: `HOT_KEY` if it is a `Match` over the limit, streamed if it is one-sided | `internal/join`: `TestRun_a_Match_needs_its_size_once`, `TestRun_streams_a_one_sided_key_at_any_size`; e2e `TestOneSidedHotKey`, `TestHotKey` |
 | 4. A pool-owned free list | Blocks a spill empties go to the pool's idle list, still reserved, and are dropped as soon as any reservation needs the room, so several runs share them exactly | `internal/mem`: `TestPool_idle_buffers_*`, `TestPool_spilling_doesnt_count_idle_buffers`; `internal/buffer`: `TestBuffer_reuses_idle_blocks` |
-| 5. Close cancels a Join | DeleteRun cancels the Join's context and doesn't wait for it; the Join frees the run's memory when it ends, and sends nothing more once cancelled | `internal/run`: `TestRun_Delete_during_a_Join_of_files`, `TestDelete_aborts_a_Join`, `TestRun_Delete_during_Seal` |
-| 6. A wider conformance suite | The oracle compares value order (`oracle.DiffOrdered`); property tests cover tiny budgets from 128 KiB, hot keys, large values, cancellation, the states filter, spilling at any point, and the live heap during a Join | `internal/join`, `internal/run` property tests; e2e `TestValueOrder` |
+| 5. Close cancels a Classify | DeleteRun cancels the Classify's context and doesn't wait for it; the Classify frees the run's memory when it ends, and sends nothing more once cancelled | `internal/run`: `TestRun_Delete_during_a_Classify_of_files`, `TestDelete_aborts_a_Classify`, `TestRun_Delete_during_Seal` |
+| 6. A wider conformance suite | The oracle compares value order (`oracle.DiffOrdered`); property tests cover tiny budgets from 128 KiB, hot keys, large values, cancellation, the regions filter, spilling at any point, and the live heap during a Classify | `internal/join`, `internal/run` property tests; e2e `TestValueOrder` |
 
 ## Deviations from the proposal
 

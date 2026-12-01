@@ -1,17 +1,17 @@
 ENGINE ?= $(shell command -v podman || command -v docker)
-IMAGE ?= recon-sidecar:dev
+IMAGE ?= venn-sidecar:dev
 GOBIN ?= $(shell go env GOPATH)/bin
 
 PROTO_DIR := ../proto
-PROTO_FILE := recon/v1/reconciler.proto
-PROTO_MAP := M$(PROTO_FILE)=poc/gen/recon/v1;reconv1
+PROTO_FILE := venn/v1/venn.proto
+PROTO_MAP := M$(PROTO_FILE)=poc/gen/venn/v1;vennv1
 
 # Rootless podman needs --userns=keep-id so that files the container writes
 # to a bind mount belong to the host user.
 ROOTLESS = $(shell $(ENGINE) info --format '{{.Host.Security.Rootless}}' 2>/dev/null)
 USERNS = $(if $(filter true,$(ROOTLESS)),--userns=keep-id)
 
-E2E_ENV := RECON_E2E_IMAGE=$(IMAGE) RECON_E2E_ENGINE=$(ENGINE)
+E2E_ENV := VENN_E2E_IMAGE=$(IMAGE) VENN_E2E_ENGINE=$(ENGINE)
 E2E_FLAGS := -tags e2e -count=1 -timeout 45m
 
 RUN_MEMORY ?= 1g
@@ -79,8 +79,8 @@ run: image
 	mkdir -p .local/data
 	$(ENGINE) run --rm $(USERNS) --user "$$(id -u):$$(id -g)" --memory=$(RUN_MEMORY) \
 		-p 127.0.0.1:7443:7443 -p 127.0.0.1:8081:8081 \
-		-v "$(CURDIR)/.local/tls:/etc/recon/tls:ro,z" \
-		-v "$(CURDIR)/.local/data:/var/lib/recon:Z" \
-		-e RECON_TLS_CERT_FILE=/etc/recon/tls/server.pem \
-		-e RECON_TLS_KEY_FILE=/etc/recon/tls/server-key.pem \
+		-v "$(CURDIR)/.local/tls:/etc/venn/tls:ro,z" \
+		-v "$(CURDIR)/.local/data:/var/lib/venn:Z" \
+		-e VENN_TLS_CERT_FILE=/etc/venn/tls/server.pem \
+		-e VENN_TLS_KEY_FILE=/etc/venn/tls/server-key.pem \
 		$(IMAGE)
