@@ -88,7 +88,7 @@ func readMetrics(ctx context.Context, src *Source, o Options) (*metrics, error) 
 		use func([]sample) error
 	}{
 		{
-			fmt.Sprintf(`max by (venn_setting) (max_over_time(%s[%s]))`, selector(metricConfig, `venn_setting=~"memory_budget|join_parallelism"`), w),
+			fmt.Sprintf(`max by (venn_setting) (max_over_time(%s[%s]))`, selector(metricConfig, job, `venn_setting=~"memory_budget|join_parallelism"`), w),
 			func(ss []sample) error {
 				for _, s := range ss {
 					switch s.labels["venn_setting"] {
@@ -110,7 +110,7 @@ func readMetrics(ctx context.Context, src *Source, o Options) (*metrics, error) 
 			func(ss []sample) error { m.goMemLimit = first(ss); return nil },
 		},
 		{
-			fmt.Sprintf(`sum by (le) (%s)`, growth(selector(metricRunData, wl), w)),
+			fmt.Sprintf(`sum by (le) (%s)`, growth(selector(metricRunData, job, wl), w)),
 			func(ss []sample) error {
 				for _, s := range ss {
 					le, err := strconv.ParseFloat(s.labels["le"], 64)
@@ -127,7 +127,7 @@ func readMetrics(ctx context.Context, src *Source, o Options) (*metrics, error) 
 			},
 		},
 		{
-			fmt.Sprintf(`sum by (venn_phase, venn_activity) (%s)`, growth(selector(metricTime, wl), w)),
+			fmt.Sprintf(`sum by (venn_phase, venn_activity) (%s)`, growth(selector(metricTime, job, wl), w)),
 			func(ss []sample) error {
 				for _, s := range ss {
 					m.time[[2]string{s.labels["venn_phase"], s.labels["venn_activity"]}] += s.value
@@ -136,7 +136,7 @@ func readMetrics(ctx context.Context, src *Source, o Options) (*metrics, error) 
 			},
 		},
 		{
-			fmt.Sprintf(`sum by (venn_phase) (%s)`, growth(selector(metricDuration, wl), w)),
+			fmt.Sprintf(`sum by (venn_phase) (%s)`, growth(selector(metricDuration, job, wl), w)),
 			func(ss []sample) error {
 				for _, s := range ss {
 					m.durations[s.labels["venn_phase"]] += s.value
@@ -145,7 +145,7 @@ func readMetrics(ctx context.Context, src *Source, o Options) (*metrics, error) 
 			},
 		},
 		{
-			fmt.Sprintf(`sum by (venn_limit_reason) (%s)`, growth(selector(metricJoinWorkers, wl), w)),
+			fmt.Sprintf(`sum by (venn_limit_reason) (%s)`, growth(selector(metricJoinWorkers, job, wl), w)),
 			func(ss []sample) error {
 				for _, s := range ss {
 					m.limits[s.labels["venn_limit_reason"]] += s.value
@@ -154,7 +154,7 @@ func readMetrics(ctx context.Context, src *Source, o Options) (*metrics, error) 
 			},
 		},
 		{
-			fmt.Sprintf(`sum by (venn_spill_codec, venn_codec_trial, venn_codec_stage) (%s)`, growth(selector(metricCodecBytes, wl), w)),
+			fmt.Sprintf(`sum by (venn_spill_codec, venn_codec_trial, venn_codec_stage) (%s)`, growth(selector(metricCodecBytes, job, wl), w)),
 			func(ss []sample) error {
 				for _, s := range ss {
 					m.codec[[3]string{s.labels["venn_spill_codec"], s.labels["venn_codec_trial"], s.labels["venn_codec_stage"]}] += s.value
@@ -269,36 +269,63 @@ func memoryRule(m *metrics, minRuns int) Recommendation {
 		r.Reason = "no sidecar reported venn.config, which holds the budget and the join parallelism"
 		return r
 	}
+	unbounded := math.IsInf(hi, 1)
 	need := math.Sqrt(sizingPerWorker * m.workers * p95)
 	r.Evidence = append(r.Evidence,
 		ev("run_bytes_p95", "95th percentile of run size", p95, "By"),
 		ev("run_bytes_p95_bucket_low", "its histogram bucket's lower bound", lo, "By"),
-		ev("run_bytes_p95_bucket_high", "its histogram bucket's upper bound", hi, "By"),
+	)
+	if !unbounded {
+		r.Evidence = append(r.Evidence, ev("run_bytes_p95_bucket_high", "its histogram bucket's upper bound", hi, "By"))
+	}
+	r.Evidence = append(r.Evidence,
 		ev("join_parallelism", "VENN_JOIN_PARALLELISM", m.workers, "{worker}"),
 		ev("budget_needed", "the budget sqrt(0.3 MiB × workers × data) asks", need, "By"),
 		ev("budget", "VENN_MEMORY_LIMIT_BYTES now", m.budget, "By"),
 	)
-	var limit, budget float64
+	goMemSet := m.goMemLimit > 0 && m.goMemLimit < 1<<62
+	current := "unset"
+	if goMemSet {
+		current = bytesSetting(m.goMemLimit)
+	}
 	if need <= m.budget {
-		budget = m.budget
-		limit = math.Ceil(budget/budgetShare/MiB) * MiB
-		r.Reason = fmt.Sprintf("the budget, %s, already holds what the sizing rule asks at the 95th percentile of run size, %s: keep it, and the container's limit and GOMEMLIMIT with it",
+		// Keep: nothing changes, and the container's limit, which Mimir
+		// doesn't hold, isn't advised at all.
+		goMem := current
+		if !goMemSet {
+			goMem = bytesSetting(math.Floor(m.budget/budgetShare*goMemLimitShare/MiB) * MiB)
+		}
+		r.Settings = []Setting{
+			{Name: "VENN_MEMORY_LIMIT_BYTES", Value: bytesSetting(m.budget), Current: bytesSetting(m.budget)},
+			{Name: "GOMEMLIMIT", Value: goMem, Current: current},
+		}
+		r.Reason = fmt.Sprintf("the budget, %s, already holds what the sizing rule asks at the 95th percentile of run size, %s: keep it, the container's limit and GOMEMLIMIT",
 			mib(m.budget), mib(need))
 	} else {
-		limit = math.Ceil(need/budgetShare/limitStep) * limitStep
-		budget = math.Floor(limit*budgetShare/MiB) * MiB
+		// The container's limit isn't in Mimir: it is at least what the
+		// budget needs over its 70% share, and at least what GOMEMLIMIT
+		// already implies, so that nothing is lowered.
+		limit := math.Ceil(need/budgetShare/limitStep) * limitStep
+		if goMemSet {
+			limit = max(limit, math.Ceil(m.goMemLimit/goMemLimitShare/limitStep)*limitStep)
+		}
+		budget := math.Ceil(max(need, limit*budgetShare)/MiB) * MiB
+		goMem := math.Floor(limit*goMemLimitShare/MiB) * MiB
+		if goMemSet {
+			goMem = max(goMem, m.goMemLimit)
+		}
+		r.Settings = []Setting{
+			{Name: "container memory limit, at least", Value: bytesSetting(limit)},
+			{Name: "VENN_MEMORY_LIMIT_BYTES", Value: bytesSetting(budget), Current: bytesSetting(m.budget)},
+			{Name: "GOMEMLIMIT", Value: bytesSetting(goMem), Current: current},
+		}
 		r.Reason = fmt.Sprintf("the sizing rule asks a budget of %s at the 95th percentile of run size, more than the %s it has: raise the container's limit, the budget and GOMEMLIMIT together",
 			mib(need), mib(m.budget))
 	}
-	goMem := math.Floor(limit*goMemLimitShare/MiB) * MiB
-	current := "unset"
-	if m.goMemLimit > 0 && m.goMemLimit < 1<<62 {
-		current = bytesSetting(m.goMemLimit)
-	}
-	r.Settings = []Setting{
-		{Name: "container memory limit", Value: bytesSetting(limit)},
-		{Name: "VENN_MEMORY_LIMIT_BYTES", Value: bytesSetting(budget), Current: bytesSetting(m.budget)},
-		{Name: "GOMEMLIMIT", Value: bytesSetting(goMem), Current: current},
+	if unbounded {
+		// The percentile is past the last bucket: it is only a lower bound.
+		r.Confidence = Low
+		r.Reason += fmt.Sprintf("; but the 95th percentile is past the histogram's last bucket, so it is at least %s, and the need may be more", mib(lo))
 	}
 	return r
 }
@@ -342,6 +369,9 @@ func codecRule(m *metrics, minRuns int) Recommendation {
 	}
 	value := "none"
 	switch {
+	case share > 0.5 && current != "none" && current != "s2":
+		value = current
+		r.Reason = fmt.Sprintf("reading and writing run files take %s of the runs' time, and the files are written with %s already: keep it, since there is no trial of s2 to compare it with", percent(share), current)
 	case share <= 0.5:
 		r.Reason = fmt.Sprintf("reading and writing run files take %s of the runs' time, not most of it: a codec's CPU would cost more than its IO saves", percent(share))
 	case ratio > 0.9:
@@ -436,7 +466,9 @@ func parallelismRule(m *metrics, minRuns int) Recommendation {
 	switch {
 	case share <= 0.5:
 		r.Reason = fmt.Sprintf("joining takes %s of the runs' time, not most of it: more workers wouldn't shorten the runs much", percent(share))
-	case calls == 0 || full < 0.5:
+	case calls == 0:
+		r.Reason = "no Classify recorded how many workers it ran: venn.sort_merge.join.workers is recorded by sort_merge's joins only, so whether more would run is unknown"
+	case full < 0.5:
 		r.Reason = fmt.Sprintf("only %s of Classify calls ran every worker allowed: the budget, the tasks or the matches limited the rest, so more wouldn't run", percent(full))
 	case clientShare >= 0.5:
 		r.Reason = fmt.Sprintf("Classify waits on the client %s of its time: the client is the limit, not the workers", percent(clientShare))

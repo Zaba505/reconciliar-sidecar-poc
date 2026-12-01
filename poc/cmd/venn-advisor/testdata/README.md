@@ -14,3 +14,8 @@ The responses were recorded from the local stack (`make stack-up`, docs/operatio
 | `busy-joins` | Derived from `mixed`: Classify's `venn_run_duration_seconds_sum`, and its `venn_time_seconds_total` but for `client`, 3 times as long, as joins three times as costly would make them | Parallelism raised |
 
 `TestCoverage` checks that the cases, between them, still take every rule each way after a case is re-recorded.
+
+Two later changes to the recordings, neither of which changes a response:
+
+- When every query gained the `job="venn-sidecar"` matcher, the recorded keys were rewritten to add it. Every series in the recordings carries that job, so the responses are what Mimir would return to the new queries.
+- The recordings were made before the stack ran its sidecars without swap (`memswap_limit`). The 32 MiB sidecars of `small-budget` may have swapped, which would lengthen their times. The goldens test the advisor's reading of the figures, not the figures themselves.

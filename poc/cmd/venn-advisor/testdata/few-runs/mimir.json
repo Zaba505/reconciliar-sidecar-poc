@@ -1,5 +1,5 @@
 {
-  "/prometheus/api/v1/query?query=max%28max_over_time%28go_memory_limit_bytes%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29%29\u0026time=1796136062": {
+  "/prometheus/api/v1/query?query=max%28max_over_time%28go_memory_limit_bytes%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29%29&time=1796136062": {
     "status": "success",
     "data": {
       "resultType": "vector",
@@ -14,7 +14,7 @@
       ]
     }
   },
-  "/prometheus/api/v1/query?query=max%28max_over_time%28go_processor_limit%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29%29\u0026time=1796136062": {
+  "/prometheus/api/v1/query?query=max%28max_over_time%28go_processor_limit%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29%29&time=1796136062": {
     "status": "success",
     "data": {
       "resultType": "vector",
@@ -29,7 +29,7 @@
       ]
     }
   },
-  "/prometheus/api/v1/query?query=max+by+%28venn_setting%29+%28max_over_time%28venn_config_ratio%7Bvenn_setting%3D~%22memory_budget%7Cjoin_parallelism%22%7D%5B3600s%5D%29%29\u0026time=1796136062": {
+  "/prometheus/api/v1/query?query=max+by+%28venn_setting%29+%28max_over_time%28venn_config_ratio%7Bjob%3D%22venn-sidecar%22%2Cvenn_setting%3D~%22memory_budget%7Cjoin_parallelism%22%7D%5B3600s%5D%29%29&time=1796136062": {
     "status": "success",
     "data": {
       "resultType": "vector",
@@ -55,7 +55,7 @@
       ]
     }
   },
-  "/prometheus/api/v1/query?query=sum+by+%28le%29+%28%28last_over_time%28venn_run_data_bytes_bucket%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_run_data_bytes_bucket%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_run_data_bytes_bucket%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_run_data_bytes_bucket%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29%29\u0026time=1796136062": {
+  "/prometheus/api/v1/query?query=sum+by+%28le%29+%28%28last_over_time%28venn_run_data_bytes_bucket%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_run_data_bytes_bucket%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_run_data_bytes_bucket%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_run_data_bytes_bucket%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29%29&time=1796136062": {
     "status": "success",
     "data": {
       "resultType": "vector",
@@ -216,7 +216,7 @@
       ]
     }
   },
-  "/prometheus/api/v1/query?query=sum+by+%28venn_limit_reason%29+%28%28last_over_time%28venn_sort_merge_join_workers_count%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_sort_merge_join_workers_count%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_sort_merge_join_workers_count%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_sort_merge_join_workers_count%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29%29\u0026time=1796136062": {
+  "/prometheus/api/v1/query?query=sum+by+%28venn_limit_reason%29+%28%28last_over_time%28venn_sort_merge_join_workers_count%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_sort_merge_join_workers_count%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_sort_merge_join_workers_count%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_sort_merge_join_workers_count%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29%29&time=1796136062": {
     "status": "success",
     "data": {
       "resultType": "vector",
@@ -233,7 +233,7 @@
       ]
     }
   },
-  "/prometheus/api/v1/query?query=sum+by+%28venn_phase%29+%28%28last_over_time%28venn_run_duration_seconds_sum%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_run_duration_seconds_sum%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_run_duration_seconds_sum%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_run_duration_seconds_sum%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29%29\u0026time=1796136062": {
+  "/prometheus/api/v1/query?query=sum+by+%28venn_phase%29+%28%28last_over_time%28venn_run_duration_seconds_sum%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_run_duration_seconds_sum%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_run_duration_seconds_sum%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_run_duration_seconds_sum%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29%29&time=1796136062": {
     "status": "success",
     "data": {
       "resultType": "vector",
@@ -268,7 +268,7 @@
       ]
     }
   },
-  "/prometheus/api/v1/query?query=sum+by+%28venn_phase%2C+venn_activity%29+%28%28last_over_time%28venn_time_seconds_total%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_time_seconds_total%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_time_seconds_total%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_time_seconds_total%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29%29\u0026time=1796136062": {
+  "/prometheus/api/v1/query?query=sum+by+%28venn_phase%2C+venn_activity%29+%28%28last_over_time%28venn_time_seconds_total%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_time_seconds_total%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_time_seconds_total%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_time_seconds_total%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29%29&time=1796136062": {
     "status": "success",
     "data": {
       "resultType": "vector",
@@ -326,7 +326,7 @@
       ]
     }
   },
-  "/prometheus/api/v1/query?query=sum+by+%28venn_spill_codec%2C+venn_codec_trial%2C+venn_codec_stage%29+%28%28last_over_time%28venn_codec_bytes_total%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_codec_bytes_total%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_codec_bytes_total%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_codec_bytes_total%7Bvenn_workload%3D%22payments%22%7D%5B3600s%5D%29%29\u0026time=1796136062": {
+  "/prometheus/api/v1/query?query=sum+by+%28venn_spill_codec%2C+venn_codec_trial%2C+venn_codec_stage%29+%28%28last_over_time%28venn_codec_bytes_total%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_codec_bytes_total%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_codec_bytes_total%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_codec_bytes_total%7Bjob%3D%22venn-sidecar%22%2Cvenn_workload%3D%22payments%22%7D%5B3600s%5D%29%29&time=1796136062": {
     "status": "success",
     "data": {
       "resultType": "vector",

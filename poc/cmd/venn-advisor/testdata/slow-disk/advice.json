@@ -12,12 +12,12 @@
       "rule": "memory",
       "settings": [
         {
-          "name": "container memory limit",
+          "name": "container memory limit, at least",
           "value": "64MiB"
         },
         {
           "name": "VENN_MEMORY_LIMIT_BYTES",
-          "value": "44MiB",
+          "value": "45MiB",
           "current": "23488102"
         },
         {

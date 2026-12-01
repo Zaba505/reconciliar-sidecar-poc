@@ -17,7 +17,8 @@ import (
 type run struct {
 	id, workload, sidecar string
 	// algorithm is the one CreateRun named; arm is that algorithm with its
-	// settings, as "run created" logged them.
+	// settings, as "run created" logged them, or empty if the run was
+	// created before the window, so that its settings are unknown.
 	algorithm, arm string
 	fallback       bool
 	// data is both sides' key and value bytes, larger the larger side's,
@@ -102,7 +103,6 @@ func readReports(ctx context.Context, src *Source, o Options) ([]*run, error) {
 			ingestSort:    num(l, "venn_report_diagnostics_sort_merge_sort_seconds") - num(l, "venn_report_diagnostics_sort_merge_seal_sort_seconds"),
 			ingestCompute: num(l, "venn_report_ingest_seconds_compute"),
 		}
-		r.arm = r.algorithm
 		runs[id] = r
 	}
 	for _, e := range created {
@@ -175,8 +175,21 @@ func algorithmRules(runs []*run, minRuns int) []Recommendation {
 			}
 		}
 		for _, ratio := range ratioOrder {
-			if rs := byRatio[ratio]; len(rs) > 0 {
-				out = append(out, armRule(w, ratio, rs, minRuns))
+			// A run created before the window has no "run created" in it,
+			// so its settings, and its arm, are unknown: it is left out
+			// rather than taken for the algorithm's defaults.
+			var known []*run
+			for _, r := range byRatio[ratio] {
+				if r.arm != "" {
+					known = append(known, r)
+				}
+			}
+			if len(byRatio[ratio]) > 0 {
+				rec := armRule(w, ratio, known, minRuns)
+				if n := len(byRatio[ratio]) - len(known); n > 0 {
+					rec.Evidence = append(rec.Evidence, ev("runs_without_settings", "runs left out, created before the window, so their settings are unknown", float64(n), "{run}"))
+				}
+				out = append(out, rec)
 			}
 		}
 		out = append(out, hashFitRule(w, byWorkload[w], minRuns))

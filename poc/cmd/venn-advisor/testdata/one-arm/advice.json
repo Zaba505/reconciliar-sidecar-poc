@@ -13,22 +13,18 @@
       "rule": "memory",
       "settings": [
         {
-          "name": "container memory limit",
-          "value": "1024MiB"
-        },
-        {
           "name": "VENN_MEMORY_LIMIT_BYTES",
           "value": "751619276",
           "current": "751619276"
         },
         {
           "name": "GOMEMLIMIT",
-          "value": "921MiB",
+          "value": "900MiB",
           "current": "900MiB"
         }
       ],
       "confidence": "low",
-      "reason": "the budget, 716.8 MiB, already holds what the sizing rule asks at the 95th percentile of run size, 8.3 MiB: keep it, and the container's limit and GOMEMLIMIT with it",
+      "reason": "the budget, 716.8 MiB, already holds what the sizing rule asks at the 95th percentile of run size, 8.3 MiB: keep it, the container's limit and GOMEMLIMIT",
       "evidence": [
         {
           "name": "runs",

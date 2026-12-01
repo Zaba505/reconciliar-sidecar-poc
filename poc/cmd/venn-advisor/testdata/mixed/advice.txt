@@ -2,10 +2,9 @@ Advice from 2026-12-01T13:35:00Z to 2026-12-01T14:35:00Z (1h0m0s), every workloa
 Mimir counted 80 runs. Loki holds 80 run reports, from 2 sidecars: venn-sidecar-0, venn-sidecar-1.
 
 Memory: medium
-  container memory limit   1024MiB
   VENN_MEMORY_LIMIT_BYTES  751619276  (now 751619276)
-  GOMEMLIMIT               921MiB     (now 900MiB)
-  The budget, 716.8 MiB, already holds what the sizing rule asks at the 95th percentile of run size, 13.9 MiB: keep it, and the container's limit and GOMEMLIMIT with it.
+  GOMEMLIMIT               900MiB     (now 900MiB)
+  The budget, 716.8 MiB, already holds what the sizing rule asks at the 95th percentile of run size, 13.9 MiB: keep it, the container's limit and GOMEMLIMIT.
   - runs that ended in the window: 80
   - 95th percentile of run size: 160.0 MiB
   - its histogram bucket's lower bound: 64.0 MiB

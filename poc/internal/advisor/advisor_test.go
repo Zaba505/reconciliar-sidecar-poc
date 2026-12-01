@@ -200,3 +200,149 @@ func TestGrowth(t *testing.T) {
 		t.Errorf("growth = %s\nwant %s", got, want)
 	}
 }
+
+// setting returns the value r advises for name.
+func setting(r Recommendation, name string) string {
+	for _, s := range r.Settings {
+		if s.Name == name {
+			return s.Value
+		}
+	}
+	return ""
+}
+
+func TestMemoryRule(t *testing.T) {
+	inf := math.Inf(1)
+	base := func() *metrics {
+		return &metrics{budget: 40 * MiB, workers: 4, goMemLimit: 50 * MiB, runs: 100,
+			sizes: []bucket{{256 * MiB, 0}, {1024 * MiB, 100}, {inf, 100}}}
+	}
+	// A need of about 33 MiB rounds the limit up to 64 MiB, whose 70% is
+	// 44.8 MiB: the budget is rounded up, never below the need.
+	m := base()
+	m.budget = 20 * MiB
+	r := memoryRule(m, 10)
+	if got := setting(r, "VENN_MEMORY_LIMIT_BYTES"); got != "45MiB" {
+		t.Errorf("raised budget %s, want 45MiB, 70%% of 64 MiB rounded up", got)
+	}
+	// GOMEMLIMIT is never lowered: the limit holds it at 90%, and it is
+	// raised with the limit.
+	m.goMemLimit = 100 * MiB
+	r = memoryRule(m, 10)
+	if got := setting(r, "GOMEMLIMIT"); got != "115MiB" {
+		t.Errorf("GOMEMLIMIT %s, want 115MiB, 90%% of the 128 MiB limit, above the 100 MiB it was", got)
+	}
+	if got := setting(r, "container memory limit, at least"); got != "128MiB" {
+		t.Errorf("limit %s, want 128MiB, the 64 MiB step holding 100 MiB at 90%%", got)
+	}
+	// Kept: every value is what it was.
+	m = base()
+	m.budget = 700 * MiB
+	r = memoryRule(m, 10)
+	for _, s := range r.Settings {
+		if s.Value != s.Current {
+			t.Errorf("kept, but %s advised %s, now %s", s.Name, s.Value, s.Current)
+		}
+	}
+	// The percentile past the last bucket: a lower bound, low confidence,
+	// and the advice still encodes as JSON.
+	m = base()
+	m.sizes = []bucket{{256 * MiB, 0}, {1024 * MiB, 10}, {inf, 100}}
+	r = memoryRule(m, 10)
+	if r.Confidence != Low || !strings.Contains(r.Reason, "at least") {
+		t.Errorf("unbounded percentile: %s, %q; want low, a lower bound", r.Confidence, r.Reason)
+	}
+	if _, err := json.Marshal(r); err != nil {
+		t.Errorf("unbounded percentile: %v", err)
+	}
+}
+
+func TestCodecRule(t *testing.T) {
+	disk := func(codec map[[3]string]float64) *metrics {
+		return &metrics{runs: 100, codec: codec, time: map[[2]string]float64{
+			{"ingest", "compute"}: 10, {"ingest", "disk_write"}: 30, {"ingest", "client"}: 100}}
+	}
+	for _, c := range []struct {
+		name  string
+		codec map[[3]string]float64
+		want  string
+	}{
+		{"compresses well", map[[3]string]float64{{"s2", "true", "in"}: 100, {"s2", "true", "out"}: 60}, "s2"},
+		{"barely compresses", map[[3]string]float64{{"s2", "true", "in"}: 100, {"s2", "true", "out"}: 95}, "none"},
+		{"zstd already", map[[3]string]float64{{"zstd", "false", "in"}: 100, {"zstd", "false", "out"}: 50}, "zstd"},
+	} {
+		if got := setting(codecRule(disk(c.codec), 10), "VENN_SPILL_CODEC"); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
+	}
+}
+
+func TestParallelismRule(t *testing.T) {
+	joins := func() *metrics {
+		return &metrics{runs: 100, workers: 4, procs: 16,
+			durations: map[string]float64{"ingest": 10, "classify": 30},
+			time:      map[[2]string]float64{{"classify", "compute"}: 100, {"classify", "client"}: 10},
+			limits:    map[string]float64{"none": 10}}
+	}
+	if got := setting(parallelismRule(joins(), 10), "VENN_JOIN_PARALLELISM"); got != "8" {
+		t.Errorf("joins dominate, workers saturated, cores idle: %s, want 8", got)
+	}
+	for name, edit := range map[string]func(*metrics){
+		"client-bound":     func(m *metrics) { m.time[[2]string{"classify", "client"}] = 200 },
+		"no idle cores":    func(m *metrics) { m.procs = 4 },
+		"limited":          func(m *metrics) { m.limits = map[string]float64{"read_buffer": 10} },
+		"no worker data":   func(m *metrics) { m.limits = map[string]float64{} },
+		"ingest dominates": func(m *metrics) { m.durations["ingest"] = 100 },
+	} {
+		m := joins()
+		edit(m)
+		if r := parallelismRule(m, 10); setting(r, "VENN_JOIN_PARALLELISM") != "4" {
+			t.Errorf("%s: %s (%s), want 4 kept", name, setting(r, "VENN_JOIN_PARALLELISM"), r.Reason)
+		}
+	}
+}
+
+func TestArmRule_confidence(t *testing.T) {
+	runs := func(arm string, wall float64, sidecars, n int) []*run {
+		var rs []*run
+		for i := range n {
+			rs = append(rs, &run{id: fmt.Sprintf("%s%d", arm, i), arm: arm, algorithm: arm, sidecar: fmt.Sprintf("s%d", i%sidecars),
+				data: 1 << 30, wall: wall + float64(i%2)*0.1, classified: true})
+		}
+		return rs
+	}
+	// Clearly cheaper on 3 sidecars: medium with 10 runs each, high with 30.
+	for n, want := range map[int]Confidence{10: Medium, 30: High} {
+		r := armRule("w", "under_1", append(runs("a", 10, 3, n), runs("b", 20, 3, n)...), 10)
+		if setting(r, "join_algorithm") != "a" || r.Confidence != want {
+			t.Errorf("%d runs an arm: %s, %s (%s); want a, %s", n, setting(r, "join_algorithm"), r.Confidence, r.Reason, want)
+		}
+	}
+	// On one sidecar there are no intervals.
+	r := armRule("w", "under_1", append(runs("a", 10, 1, 10), runs("b", 20, 1, 10)...), 10)
+	if r.Confidence != Low || !strings.Contains(r.Reason, "2 sidecars") {
+		t.Errorf("one sidecar: %s (%s), want low for want of intervals", r.Confidence, r.Reason)
+	}
+}
+
+func TestAlgorithmRules_leave_out_runs_of_unknown_settings(t *testing.T) {
+	var rs []*run
+	for i := range 12 {
+		rs = append(rs, &run{id: fmt.Sprint(i), arm: `{"sort_merge":{"max_join_files":4}}`, algorithm: "sort_merge", sidecar: "s", data: 1 << 20, budget: 1 << 30, wall: 1, classified: true})
+	}
+	// Created before the window: its settings are unknown.
+	rs = append(rs, &run{id: "x", algorithm: "sort_merge", sidecar: "s", data: 1 << 20, budget: 1 << 30, wall: 1, classified: true})
+	r := algorithmRules(rs, 10)[0]
+	var out float64
+	for _, e := range r.Evidence {
+		if e.Arm == "sort_merge" {
+			t.Errorf("a run of unknown settings counted as an arm of its own: %+v", e)
+		}
+		if e.Name == "runs_without_settings" {
+			out = e.Value
+		}
+	}
+	if out != 1 {
+		t.Errorf("runs left out = %v, want 1", out)
+	}
+}

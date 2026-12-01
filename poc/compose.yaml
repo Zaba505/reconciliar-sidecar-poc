@@ -12,6 +12,9 @@ x-sidecar: &sidecar
   image: ${VENN_IMAGE:-venn-sidecar:dev}
   pull_policy: never
   mem_limit: ${VENN_STACK_MEMORY:-1g}
+  # No swap, as the e2e tests run it, so that an OOM kill can't be hidden
+  # by swapping.
+  memswap_limit: ${VENN_STACK_MEMORY:-1g}
   environment:
     VENN_TLS_CERT_FILE: /etc/venn/tls/server.pem
     VENN_TLS_KEY_FILE: /etc/venn/tls/server-key.pem

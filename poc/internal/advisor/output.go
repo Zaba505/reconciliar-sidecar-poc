@@ -66,7 +66,9 @@ func WriteText(w io.Writer, a *Advice) error {
 		for _, e := range r.Evidence {
 			if e.Arm != arm {
 				arm = e.Arm
-				fmt.Fprintf(&b, "  %s:\n", arm)
+				if arm != "" {
+					fmt.Fprintf(&b, "  %s:\n", arm)
+				}
 			}
 			indent := "  - "
 			if e.Arm != "" {
