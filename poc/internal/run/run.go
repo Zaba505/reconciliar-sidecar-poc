@@ -338,8 +338,13 @@ func (m *Manager) Create(settings *vennv1.JoinAlgorithm, label string) (string, 
 	if !r.deleted { // else Close deleted it already, and it is gone
 		r.uncounted = false
 		m.inst.RunCreated(context.Background(), r.Attrs())
-		m.log.Info("run created", "venn.run_id", id, "venn.join.algorithm", r.Attrs().Algorithm,
-			"venn.workload", r.Attrs().Workload, settingsAttr(resolved))
+		args := []any{"venn.run_id", id, "venn.join.algorithm", r.Attrs().Algorithm, "venn.workload", r.Attrs().Workload}
+		if r.Attrs().Workload != label {
+			// Recorded as other: the client's label, which logs can carry,
+			// so that the run can still be found by it.
+			args = append(args, workload.LabelKey, label)
+		}
+		m.log.Info("run created", append(args, settingsAttr(resolved))...)
 	}
 	r.mu.Unlock()
 	return id, resolved, nil

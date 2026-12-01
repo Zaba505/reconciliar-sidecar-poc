@@ -94,6 +94,14 @@ func TestCreate_records_the_listed_workloads(t *testing.T) {
 				if v, ok := rec["venn.workload"]; !ok || v.String() != want {
 					t.Errorf("%s of a run recorded as %q: venn.workload %v, want %q", msg, want, v, want)
 				}
+				// "run created" of a run recorded as other also carries
+				// the client's label; no record of any other run does.
+				label, ok := rec[workload.LabelKey]
+				if wantLabel := msg == "run created" && want == workload.Other; ok != wantLabel {
+					t.Errorf("%s of a run recorded as %q: %s %v, want it only on run created of a run recorded as other", msg, want, workload.LabelKey, label)
+				} else if ok && label.String() != "refunds" && label.String() != "chargebacks" {
+					t.Errorf("%s: %s = %q, want the client's label", msg, workload.LabelKey, label)
+				}
 			}
 			if !found {
 				t.Errorf("no %s record for run %s", msg, id)

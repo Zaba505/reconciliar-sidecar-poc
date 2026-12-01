@@ -105,9 +105,11 @@ func NewRecorder(listed []string, log *slog.Logger) *Recorder {
 
 // Record returns what label, which Check accepted, is recorded as: label
 // itself, or Other. The empty label, a run without one, is recorded as
-// itself, and takes none of the FirstSeen places.
+// itself, and takes none of the FirstSeen places. So does Other: a client's
+// label "other" is the overflow's series whatever VENN_WORKLOADS says, so it
+// spends no place and is not logged.
 func (r *Recorder) Record(label string) string {
-	if label == "" || r.listed[label] {
+	if label == "" || label == Other || r.listed[label] {
 		return label
 	}
 	r.mu.Lock()

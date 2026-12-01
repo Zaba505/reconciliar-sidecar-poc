@@ -159,6 +159,29 @@ func TestRecorder_unset_records_the_first_8(t *testing.T) {
 	}
 }
 
+func TestRecorder_other_takes_no_place(t *testing.T) {
+	// A client's "other" is the overflow's series: with VENN_WORKLOADS
+	// unset it takes none of the 8 places, and it is never logged.
+	logs := &logs{}
+	r := NewRecorder(nil, slog.New(logs))
+	if got := r.Record(Other); got != Other {
+		t.Errorf("Record(other) = %q, want %q", got, Other)
+	}
+	for i := range FirstSeen {
+		label := fmt.Sprintf("w%d", i)
+		if got := r.Record(label); got != label {
+			t.Errorf("label %d after other: Record(%q) = %q, want itself", i+1, label, got)
+		}
+	}
+	listed := NewRecorder([]string{"payments"}, slog.New(logs))
+	if got := listed.Record(Other); got != Other {
+		t.Errorf("listed: Record(other) = %q, want %q", got, Other)
+	}
+	if got := logs.labels(); len(got) != 0 {
+		t.Errorf("logged %q, want nothing", got)
+	}
+}
+
 func TestRecorder_concurrent_first_labels(t *testing.T) {
 	// Sixteen labels at once: exactly 8 are recorded as themselves, and
 	// each keeps what it was first recorded as.
