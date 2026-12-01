@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 
+	"google.golang.org/protobuf/proto"
+
 	vennv1 "poc/gen/venn/v1"
 )
 
@@ -149,6 +151,36 @@ func Filter(results []*vennv1.ClassifyResult, regions ...vennv1.Region) []*vennv
 		}
 	}
 	return out
+}
+
+// Totals returns the totals a ClassifyReport must carry for results, all
+// of a run's, unfiltered: the records and value bytes of each region and
+// side, the Matches, and the largest Match's encoded size.
+func Totals(results []*vennv1.ClassifyResult) *vennv1.ResultTotals {
+	t := &vennv1.ResultTotals{
+		LeftOnly: &vennv1.RegionTotals{}, RightOnly: &vennv1.RegionTotals{},
+		BothLeft: &vennv1.RegionTotals{}, BothRight: &vennv1.RegionTotals{},
+	}
+	add := func(r *vennv1.RegionTotals, values ...[]byte) {
+		for _, v := range values {
+			r.Records++
+			r.ValueBytes += uint64(len(v))
+		}
+	}
+	for _, r := range results {
+		switch r := r.GetResult().(type) {
+		case *vennv1.ClassifyResult_LeftOnly:
+			add(t.LeftOnly, r.LeftOnly.GetValue())
+		case *vennv1.ClassifyResult_RightOnly:
+			add(t.RightOnly, r.RightOnly.GetValue())
+		case *vennv1.ClassifyResult_Both:
+			t.Matches++
+			t.LargestMatchBytes = max(t.LargestMatchBytes, uint64(proto.Size(r.Both)))
+			add(t.BothLeft, r.Both.GetLeft()...)
+			add(t.BothRight, r.Both.GetRight()...)
+		}
+	}
+	return t
 }
 
 // Diff compares want and got as multisets of canonical results, and

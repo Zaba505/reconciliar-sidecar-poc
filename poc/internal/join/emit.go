@@ -8,6 +8,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 
 	vennv1 "poc/gen/venn/v1"
+	"poc/internal/measure"
 	"poc/internal/mem"
 	"poc/internal/merge"
 	"poc/internal/record"
@@ -103,10 +104,14 @@ type emitter struct {
 	chunks    []*chunk // the batch's, then the group's from gfirst
 	spare     []*chunk // emptied chunks of chunkSize
 
-	results []*vennv1.ClassifyResult
-	wire    int64 // the batch's encoded size
-	structs int64 // the memory of the batch's structs
-	batches int64
+	results   []*vennv1.ClassifyResult
+	wire      int64 // the batch's encoded size
+	structs   int64 // the memory of the batch's structs
+	batches   int64
+	sentBytes int64 // of the batches sent, encoded, until takeSent
+
+	// The results' totals, counted before the filter, until takeResults.
+	res measure.Results
 
 	jr      slab[vennv1.ClassifyResult]
 	both    slab[vennv1.ClassifyResult_Both]
@@ -124,8 +129,9 @@ type emitter struct {
 	gvals  [][]byte
 	gfirst int // the chunk its key is in
 	nl, nr uint64
-	gsize  int64 // the encoded size of its Match
-	garena int64 // the arena bytes it took, the tails of chunks it left included
+	gbytes [2]uint64 // its value bytes per side
+	gsize  int64     // the encoded size of its Match
+	garena int64     // the arena bytes it took, the tails of chunks it left included
 }
 
 // newEmitter returns an emitter that starts with prepaid bytes, which the
@@ -238,6 +244,7 @@ func (e *emitter) start(hash uint64, key []byte, hold bool) error {
 	e.active, e.hold, e.ghash, e.gkey = true, hold, hash, k
 	e.gfirst = max(e.lastChunk(), 0)
 	e.gvals, e.nl, e.nr = e.gvals[:0], 0, 0
+	e.gbytes = [2]uint64{}
 	e.gsize = bytesField(len(key))
 	e.garena = int64(len(key))
 	return nil
@@ -272,6 +279,7 @@ func (e *emitter) add(side record.Side, n int, src merge.Source) error {
 			e.gvals = e.gvals[:0]
 		}
 	}
+	e.gbytes[side] += uint64(n)
 	e.gsize += bytesField(n)
 	if !e.hold {
 		return nil
@@ -323,15 +331,18 @@ func (e *emitter) emitGroup(maxMatch int64) error {
 		if e.gsize > maxMatch {
 			return hotKey(e.gkey, e.nl, e.nr, e.gsize, maxMatch)
 		}
+		e.res.Match(measure.Totals{Records: e.nl, ValueBytes: e.gbytes[record.Left]},
+			measure.Totals{Records: e.nr, ValueBytes: e.gbytes[record.Right]}, uint64(e.gsize))
 		if !e.hold {
 			return nil
 		}
 		return e.emitMatch()
 	}
-	side := record.Left
+	side, n := record.Left, e.nl
 	if e.nr > 0 {
-		side = record.Right
+		side, n = record.Right, e.nr
 	}
+	e.res.OneSided(side, n, e.gbytes[side])
 	if !e.hold || !e.f.oneSided(side) {
 		// Held in case it was a Match, which the filter wants, and it
 		// isn't.
@@ -476,6 +487,26 @@ func (e *emitter) emitRecord(side record.Side, i int) error {
 	})
 }
 
+// skip counts a one-sided result of side, of a value of n bytes, which the
+// filter leaves out, so that it is never emitted.
+func (e *emitter) skip(side record.Side, n int) { e.res.OneSided(side, 1, uint64(n)) }
+
+// takeResults returns the results' totals counted since the last call, and
+// starts counting anew.
+func (e *emitter) takeResults() measure.Results {
+	r := e.res
+	e.res = measure.Results{}
+	return r
+}
+
+// takeSent returns the encoded bytes of the batches sent since the last
+// call.
+func (e *emitter) takeSent() int64 {
+	n := e.sentBytes
+	e.sentBytes = 0
+	return n
+}
+
 // flush sends the batch, if it holds results, once ctx is checked, and
 // waits until it is sent: its memory is then free to be used again, all
 // but the chunks of the group in progress.
@@ -496,6 +527,7 @@ func (e *emitter) flush() error {
 		return err
 	}
 	e.batches++
+	e.sentBytes += e.wire
 	e.wire, e.structs = 0, 0
 	clear(e.results)
 	e.results = e.results[:0]

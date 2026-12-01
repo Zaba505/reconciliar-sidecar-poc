@@ -1061,11 +1061,12 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 	opts.Planned = func(ctx context.Context, workers int, limit join.Limit) {
 		r.rec.SortMerge().JoinPlanned(ctx, workers, string(limit))
 	}
+	opts.Sent = r.rec.Sent
 	stats, err := join.Run(ctx, r.m.pool, r.m.fsys, r.buf, opts, send)
 	if err != nil {
 		return err
 	}
-	measured := measure.Classify{Wall: time.Since(start), Workers: stats.Workers, Diagnostics: stats.Diagnostics()}
+	measured := measure.Classify{Wall: time.Since(start), Workers: stats.Workers, Diagnostics: stats.Diagnostics(), Results: stats.Results}
 	report := r.rec.Classified(measured)
 	if err := send(&vennv1.ClassifyResponse{Report: report}); err != nil {
 		return err

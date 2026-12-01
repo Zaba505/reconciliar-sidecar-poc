@@ -3,6 +3,8 @@ package oracle
 import (
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	vennv1 "poc/gen/venn/v1"
 )
 
@@ -78,5 +80,26 @@ func TestDiffOrdered_sees_value_order(t *testing.T) {
 	}
 	if d := DiffOrdered(ab, ba); d == "" {
 		t.Error("DiffOrdered doesn't see value order")
+	}
+}
+
+func TestTotals(t *testing.T) {
+	all := []*vennv1.ClassifyResult{
+		left("a", "12"), left("", "3"), right("b", "456"),
+		both("c", []string{"7", "89"}, []string{""}),
+		both("dd", []string{"0"}, []string{"1"}),
+	}
+	want := &vennv1.ResultTotals{
+		Matches: 2,
+		// "c": the key's field, 3 bytes, two values', 3 and 4, and an empty
+		// one's, 2.
+		LargestMatchBytes: 12,
+		LeftOnly:          &vennv1.RegionTotals{Records: 2, ValueBytes: 3},
+		RightOnly:         &vennv1.RegionTotals{Records: 1, ValueBytes: 3},
+		BothLeft:          &vennv1.RegionTotals{Records: 3, ValueBytes: 4},
+		BothRight:         &vennv1.RegionTotals{Records: 2, ValueBytes: 1},
+	}
+	if got := Totals(all); !proto.Equal(got, want) {
+		t.Errorf("Totals = %v, want %v", got, want)
 	}
 }
