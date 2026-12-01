@@ -62,6 +62,7 @@ func initWith(ctx context.Context, s *humus.Setup, cgroupFile string) ([]humus.S
 		MaxMatchBytes:    cfg.MaxMatchBytes,
 		SpillCodec:       cfg.SpillCodec,
 		InstanceID:       instanceID(s.Process.Environment),
+		Dir:              cfg.DataDirInfo,
 		Logger:           log,
 		Metrics:          inst,
 	})
@@ -98,6 +99,8 @@ func initWith(ctx context.Context, s *humus.Setup, cgroupFile string) ([]humus.S
 		"venn.output_batch_bytes", cfg.OutputBatchBytes,
 		"venn.max_match_bytes", cfg.MaxMatchBytes,
 		"venn.spill_codec", cfg.SpillCodec.String(),
+		"venn.data_dir.fs_type", cfg.DataDirInfo.FSType,
+		"venn.data_dir.direct_io", cfg.DataDirInfo.DirectIO,
 	)
 	return []humus.Service{svc, probes}, nil
 }

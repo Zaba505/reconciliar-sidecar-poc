@@ -3,6 +3,7 @@ package spill
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"poc/internal/record"
 )
@@ -39,6 +40,8 @@ type Cursor struct {
 	reads int64
 	read  int64   // bytes
 	b     *blocks // of a file of blocks
+	io    *IO     // where the preads are counted, if anywhere
+	last  int64   // the file offset where the last pread ended
 }
 
 // blocks is the state of a cursor of a file of blocks. Its head is in dec,
@@ -85,6 +88,25 @@ func NewFileCursor(f *os.File, file *File, ord uint64, buf []byte, grow func(n i
 		c.b.area = area
 	}
 	return c
+}
+
+// CountTo makes the cursor count its preads in io, which its owner
+// flushes once per task. A pread is sequential if it begins where the
+// cursor's last one ended, or, its first, at the start of the file.
+func (c *Cursor) CountTo(io *IO) { c.io = io }
+
+// pread reads len(p) bytes of the file at off, and counts the call.
+func (c *Cursor) pread(p []byte, off int64) error {
+	c.reads++
+	c.read += int64(len(p))
+	start := time.Now()
+	_, err := c.f.ReadAt(p, off)
+	c.io.call(Read, len(p), off == c.last, time.Since(start))
+	c.last = off + int64(len(p))
+	if err != nil {
+		return fmt.Errorf("read run file %s: %w", c.f.Name(), err)
+	}
+	return nil
 }
 
 // Reads returns the number of preads so far.
@@ -168,12 +190,7 @@ func (c *Cursor) ReadValue(dst []byte) error {
 		copy(dst, c.cur[c.hdr.Len+c.hdr.KeyLen:])
 		return nil
 	}
-	c.reads++
-	c.read += int64(len(dst))
-	if _, err := c.f.ReadAt(dst, c.skip-int64(len(dst))); err != nil {
-		return fmt.Errorf("read run file %s: %w", c.f.Name(), err)
-	}
-	return nil
+	return c.pread(dst, c.skip-int64(len(dst)))
 }
 
 // CopyValue writes the value of a head that doesn't hold it to w, through
@@ -183,10 +200,8 @@ func (c *Cursor) CopyValue(w *Writer) error {
 	at := c.skip - int64(c.hdr.ValLen)
 	for at < c.skip {
 		n := int(min(int64(len(c.buf)), c.skip-at))
-		c.reads++
-		c.read += int64(n)
-		if _, err := c.f.ReadAt(c.buf[:n], at); err != nil {
-			return fmt.Errorf("read run file %s: %w", c.f.Name(), err)
+		if err := c.pread(c.buf[:n], at); err != nil {
+			return err
 		}
 		w.Write(c.buf[:n])
 		at += int64(n)
@@ -245,24 +260,12 @@ func (c *Cursor) load() error {
 		if tail := int((c.off + int64(m)) & (Align - 1)); tail < m && c.off+int64(m) < c.end && (!ok || c.w+m-tail >= need) {
 			m -= tail
 		}
-		c.reads++
-		c.read += int64(m)
-		if _, err := c.f.ReadAt(c.buf[c.w:c.w+m], c.off); err != nil {
-			return fmt.Errorf("read run file %s: %w", c.f.Name(), err)
+		if err := c.pread(c.buf[c.w:c.w+m], c.off); err != nil {
+			return err
 		}
 		c.off += int64(m)
 		c.w += m
 	}
-}
-
-// readAt reads len(p) bytes of the file at off.
-func (c *Cursor) readAt(p []byte, off int64) error {
-	c.reads++
-	c.read += int64(len(p))
-	if _, err := c.f.ReadAt(p, off); err != nil {
-		return fmt.Errorf("read run file %s: %w", c.f.Name(), err)
-	}
-	return nil
 }
 
 func (c *Cursor) corrupt(at int64, what string) error {
@@ -386,7 +389,7 @@ func (c *Cursor) loadBlock(at int64) error {
 				return err
 			}
 			copy(b.dec, p[blockHeader:])
-		} else if err := c.readAt(b.dec[:need], at+blockHeader); err != nil {
+		} else if err := c.pread(b.dec[:need], at+blockHeader); err != nil {
 			return err
 		}
 		c.hdr, c.cur, c.lazy, c.skip = h, b.dec[:need:need], true, end
@@ -419,7 +422,7 @@ func (c *Cursor) fetch(off int64, n, want int) ([]byte, error) {
 			return d.scratch[i : i+n], nil
 		}
 		m := int(min(int64(min(max(n, want), len(d.scratch))), c.end-off))
-		if err := c.readAt(d.scratch[:m], off); err != nil {
+		if err := c.pread(d.scratch[:m], off); err != nil {
 			d.owner = nil
 			return nil, err
 		}
@@ -442,7 +445,7 @@ func (c *Cursor) fetch(off int64, n, want int) ([]byte, error) {
 	if tail := int((b.aoff + int64(m)) & (Align - 1)); tail < m && b.aoff+int64(m) < c.end && b.aw+m-tail >= n {
 		m -= tail
 	}
-	if err := c.readAt(b.area[b.aw:b.aw+m], b.aoff); err != nil {
+	if err := c.pread(b.area[b.aw:b.aw+m], b.aoff); err != nil {
 		b.aw = 0
 		return nil, err
 	}

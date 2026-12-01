@@ -141,6 +141,14 @@ type Options struct {
 	// Each worker calls it on its own goroutine, so it must be safe for
 	// concurrent use.
 	Sent func(ctx context.Context, bytes int64)
+	// IO, if not nil, takes the counts of the run files' reads and file
+	// operations: once a Run has opened its files, at the end of each of
+	// its tasks, and once per merge of Compact, whose Files count their
+	// writes themselves.
+	IO spill.IOSink
+	// ReadStreams, if not nil, is told once Run has planned its workers
+	// the files it reads at once: its files times its workers.
+	ReadStreams func(ctx context.Context, streams int)
 }
 
 // Limit is what kept a Join's workers below the parallelism it wanted: the
@@ -353,6 +361,8 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 			_ = f.Close()
 		}
 	}()
+	var opens spill.IO
+	defer opens.Flush(opts.IO)
 	if len(files) > 0 && workers > 0 {
 		least := max(minReadBuf, spill.MinBuffer(files))
 		dec := spill.DecoderBytes(files)
@@ -370,7 +380,7 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 			return st, err
 		}
 		for _, f := range files {
-			r, err := spill.Open(fsys, f)
+			r, err := spill.Open(fsys, f, &opens)
 			if err != nil {
 				if ctx.Err() != nil { // the run was deleted, its files with it
 					return st, context.Cause(ctx)
@@ -389,6 +399,10 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 	if opts.Planned != nil {
 		opts.Planned(ctx, workers, limit)
 	}
+	if opts.ReadStreams != nil {
+		opts.ReadStreams(ctx, len(files)*workers)
+	}
+	opens.Flush(opts.IO)
 	fan := len(files) + snap.Blocks()
 	if err := reserve(int64(workers)*(merge.Bytes(fan)+int64(fan)*sourceBytes) + int64(len(tasks))*16); err != nil {
 		return st, err
@@ -424,6 +438,7 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 			for r := range files {
 				rb := slab[r*st.ReadBuffer : (r+1)*st.ReadBuffer : (r+1)*st.ReadBuffer]
 				c := spill.NewFileCursor(opened[r], files[r], uint64(r), rb, w.grow, w.dec)
+				c.CountTo(&w.io)
 				w.cursors = append(w.cursors, c)
 				srcs[r] = c
 			}
@@ -445,6 +460,7 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 				if err != nil && tctx.Err() != nil {
 					err = context.Cause(tctx)
 				}
+				w.io.Flush(opts.IO)
 				if n := w.e.takeSent(); n > 0 && opts.Sent != nil {
 					opts.Sent(ctx, n)
 				}
@@ -569,6 +585,7 @@ type worker struct {
 	save     []int64      // the sources' positions, for a rewind
 	extra    int64        // reserved for read buffers that grew
 	drop     *atomic.Bool // shared by the Join's workers
+	io       spill.IO     // its cursors' preads, flushed per task
 
 	// A key with more left records than a Match may hold, and no right
 	// ones, is streamed: its records are left_only results one by one.

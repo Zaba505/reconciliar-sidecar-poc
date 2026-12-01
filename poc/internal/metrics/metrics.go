@@ -52,6 +52,34 @@ const (
 	EstimateKey   = attribute.Key("venn.estimate.algorithm")
 	LimitKey      = attribute.Key("venn.limit.reason")
 	MergeKey      = attribute.Key("venn.outcome")
+	DirectionKey  = attribute.Key("disk.io.direction")
+	IOSizeKey     = attribute.Key("venn.io.size")
+	PatternKey    = attribute.Key("venn.io.pattern")
+	FSOpKey       = attribute.Key("venn.fs.operation")
+)
+
+// The values of disk.io.direction, venn.io.pattern and venn.fs.operation.
+const (
+	DirectionRead     = "read"
+	DirectionWrite    = "write"
+	PatternRandom     = "random"
+	PatternSequential = "sequential"
+	FSCreate          = "create"
+	FSOpen            = "open"
+	FSRemove          = "remove"
+	FSTruncate        = "truncate"
+)
+
+// IOSizes are the values of venn.io.size: log2 classes of a read or write
+// call, each named by its smallest size, from 4 KiB, which holds every
+// call below 8 KiB, to 1 MiB, which holds every call of 1 MiB and more.
+var IOSizes = [...]string{"4KiB", "8KiB", "16KiB", "32KiB", "64KiB", "128KiB", "256KiB", "512KiB", "1MiB"}
+
+// directions and fsOps are the values of disk.io.direction and
+// venn.fs.operation, in the order of IO's arrays.
+var (
+	directions = [2]string{DirectionRead, DirectionWrite}
+	fsOps      = [4]string{FSCreate, FSOpen, FSRemove, FSTruncate}
 )
 
 // The values of venn.data.part, venn.scope and venn.stat.
@@ -130,6 +158,24 @@ type RunEnd struct {
 	// the last stream, the SealRun that sealed the run, and its first
 	// Classify that ended OK.
 	Ingest, Seal, Classify time.Duration
+	// The bytes the run's files were read and written, by direction, and
+	// the files it created, in every phase.
+	IO    [2]uint64
+	Files uint64
+}
+
+// IO is what a run's calls to its files did in one phase since the last
+// time it was recorded: once a file was closed, or a task done.
+type IO struct {
+	Bytes [2]uint64 // by direction: read, write
+	// Calls by direction, size class (IOSizes), and pattern: random,
+	// sequential; and the time inside them by direction and size class.
+	Ops  [2][len(IOSizes)][2]uint64
+	Time [2][len(IOSizes)]time.Duration
+	// File operations, and the time they took: create, open, remove,
+	// truncate.
+	FS     [4]uint64
+	FSTime [4]time.Duration
 }
 
 // Outcome is how a run ended, for venn.run.ended.
@@ -215,13 +261,23 @@ type Instruments struct {
 	spillMergeTime metric.Float64Counter
 	sealMerges     metric.Int64Counter
 	joinWorkers    metric.Int64Histogram
+
+	// Disk and IO.
+	diskIO      metric.Int64Counter
+	diskOps     metric.Int64Counter
+	diskOpTime  metric.Float64Counter
+	fsOps       metric.Int64Counter
+	fsOpTime    metric.Float64Counter
+	readStreams metric.Int64Histogram
+	runIO       metric.Int64Histogram
+	runFiles    metric.Int64Histogram
 }
 
 // New creates the sidecar's synchronous instruments on a meter of mp.
 // Observe adds the observable ones once their sources exist.
 func New(mp metric.MeterProvider) (*Instruments, error) {
 	in := &Instruments{meter: mp.Meter(ScopeName)}
-	var errs [28]error
+	var errs [36]error
 	in.runCreated, errs[0] = in.meter.Int64Counter("venn.run.created",
 		metric.WithUnit("{run}"), metric.WithDescription("Runs created."))
 	in.runEnded, errs[1] = in.meter.Int64Counter("venn.run.ended",
@@ -278,6 +334,22 @@ func New(mp metric.MeterProvider) (*Instruments, error) {
 		"The largest Match of each run with any, as HOT_KEY measures it, at the run's end.")
 	in.classifySent, errs[27] = in.meter.Int64Counter("venn.classify.sent",
 		metric.WithUnit("By"), metric.WithDescription("The encoded bytes of the batches of results every Classify sent, filtered or not, once per join task."))
+	in.diskIO, errs[28] = in.meter.Int64Counter("venn.disk.io",
+		metric.WithUnit("By"), metric.WithDescription("Bytes the run files' read and write calls asked for, by phase and direction, counted when a file is closed and at the end of each task. Reads go through the page cache, so the device may have served fewer."))
+	in.diskOps, errs[29] = in.meter.Int64Counter("venn.disk.operations",
+		metric.WithUnit("{operation}"), metric.WithDescription("Read and write calls to the run files, by phase, direction, log2 size class and pattern."))
+	in.diskOpTime, errs[30] = in.meter.Float64Counter("venn.disk.operation_time",
+		metric.WithUnit("s"), metric.WithDescription("Time inside the run files' read and write calls, by phase, direction and log2 size class."))
+	in.fsOps, errs[31] = in.meter.Int64Counter("venn.fs.operations",
+		metric.WithUnit("{operation}"), metric.WithDescription("Run files created, opened, removed and truncated, by phase."))
+	in.fsOpTime, errs[32] = in.meter.Float64Counter("venn.fs.operation_time",
+		metric.WithUnit("s"), metric.WithDescription("Time creating, opening, removing and truncating run files, by phase."))
+	in.readStreams, errs[33] = Int64Histogram(in.meter, "venn.disk.read_streams", "{stream}",
+		"The run files each Seal's merges and each Classify read at once, when planned: files times workers.")
+	in.runIO, errs[34] = Int64Histogram(in.meter, "venn.run.io", "By",
+		"Bytes each run read from and wrote to its files in every phase, at its end.")
+	in.runFiles, errs[35] = Int64Histogram(in.meter, "venn.run.files", "{file}",
+		"The files each run created, at its end.")
 	if err := errors.Join(errs[:]...); err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}
@@ -403,6 +475,52 @@ func (in *Instruments) RecordRunEnd(ctx context.Context, f Final, e RunEnd) {
 	}{{PhaseIngest, e.Ingest}, {PhaseSeal, e.Seal}, {PhaseClassify, e.Classify}} {
 		in.runDuration.Record(ctx, p.d.Seconds(), f.attrs(PhaseKey.String(p.phase)))
 	}
+	for dir, n := range e.IO {
+		in.runIO.Record(ctx, clamp(n), f.attrs(DirectionKey.String(directions[dir])))
+	}
+	in.runFiles.Record(ctx, clamp(e.Files), f.attrs())
+}
+
+// RecordIO adds what a run's calls to its files did in phase to venn.disk.io,
+// venn.disk.operations, venn.disk.operation_time, venn.fs.operations and
+// venn.fs.operation_time. It is called once a file is closed, or a task
+// done, with the calls since: a few calls of the instruments, and none per
+// read or write.
+func (in *Instruments) RecordIO(ctx context.Context, r Run, phase string, c *IO) {
+	p := PhaseKey.String(phase)
+	for dir, n := range c.Bytes {
+		d := DirectionKey.String(directions[dir])
+		if n > 0 {
+			in.diskIO.Add(ctx, clamp(n), r.attrs(p, d))
+		}
+		for size, name := range IOSizes {
+			ops := c.Ops[dir][size]
+			if ops[0]+ops[1] == 0 {
+				continue
+			}
+			s := IOSizeKey.String(name)
+			for pattern, name := range [2]string{PatternRandom, PatternSequential} {
+				if ops[pattern] > 0 {
+					in.diskOps.Add(ctx, clamp(ops[pattern]), r.attrs(p, d, s, PatternKey.String(name)))
+				}
+			}
+			in.diskOpTime.Add(ctx, c.Time[dir][size].Seconds(), r.attrs(p, d, s))
+		}
+	}
+	for op, n := range c.FS {
+		if n > 0 {
+			o := FSOpKey.String(fsOps[op])
+			in.fsOps.Add(ctx, clamp(n), r.attrs(p, o))
+			in.fsOpTime.Add(ctx, c.FSTime[op].Seconds(), r.attrs(p, o))
+		}
+	}
+}
+
+// ReadStreams records the run files a Seal's merges or a Classify read at
+// once in venn.disk.read_streams: files times workers. It is called once
+// per Seal that merged and per Classify, when planned.
+func (in *Instruments) ReadStreams(ctx context.Context, r Run, phase string, streams int) {
+	in.readStreams.Record(ctx, int64(max(streams, 0)), r.attrs(PhaseKey.String(phase)))
 }
 
 // StreamSide is what one committed Ingest stream gathered of one side.

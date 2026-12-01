@@ -79,6 +79,7 @@ type Config struct {
 	MaxMatchBytes    int64                // 0 means a worker's share of the budget
 	SpillCodec       spill.Codec          // of run files' blocks; None writes no blocks
 	InstanceID       string               // the sidecar's service.instance.id, for run reports
+	Dir              spill.Dir            // the data directory, as spill.ProbeDir described it, for run reports
 	Logger           *slog.Logger         // nil discards
 	Metrics          *metrics.Instruments // nil records nothing
 }
@@ -143,6 +144,8 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 		JoinParallelism:   uint32(cfg.JoinParallelism),
 		MaxRuns:           uint32(cfg.MaxRuns),
 		SpillCodec:        format.Codec.String(),
+		DataDirFsType:     cfg.Dir.FSType,
+		DataDirDirectIo:   cfg.Dir.DirectIO,
 	}
 	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, inst: inst, sidecar: sidecar, hash: record.Hash, wbuf: spill.AlignedBuffer(size),
 		format: format, enc: spill.NewEncoder(format), reserved: reserved, runs: map[string]*Run{}}
@@ -338,6 +341,9 @@ type Run struct {
 	keys        *measure.Keys
 	sealed      *vennv1.SealRunResponse
 	classifying bool
+	// classifyIO counts the calls to the run's files of the Classify in
+	// progress, if any.
+	classifyIO *measure.ClassifyIO
 	// For venn.run.ended: a Classify ended OK, a Classify began, and the
 	// run is not counted in venn.run.created (yet), so its end isn't
 	// either.
@@ -454,10 +460,28 @@ func (r *Run) SpillSize() int64 { return r.buf.SpillSize() }
 func (r *Run) Spill() error {
 	r.files.RLock()
 	defer r.files.RUnlock()
-	if r.isDeleted() {
+	r.mu.Lock()
+	deleted, sink := r.deleted, r.ioSink()
+	r.mu.Unlock()
+	if deleted {
 		return nil
 	}
-	return r.buf.Spill(r.write)
+	return r.buf.Spill(func(bytes int64, m *merge.Merger) (*spill.File, error) { return r.write(bytes, m, sink) })
+}
+
+// ioSink returns where the calls to the run's files are counted now: in
+// the phase the run is in, and in the Classify in progress, if any. r.mu
+// must be held.
+func (r *Run) ioSink() spill.IOSink {
+	switch {
+	case r.classifyIO != nil:
+		return r.classifyIO
+	case r.state == Sealed:
+		return r.rec.IO(metrics.PhaseClassify)
+	case r.sealing:
+		return r.rec.IO(metrics.PhaseSeal)
+	}
+	return r.rec.IO(metrics.PhaseIngest)
 }
 
 // path returns the path of the run's next file.
@@ -466,9 +490,10 @@ func (r *Run) path() string {
 }
 
 // write writes a spill of bytes bytes, the records of m, through the
-// Manager's write buffer. It reserves the most the file may take on disk,
-// and keeps what it takes. r.files is held for reading.
-func (r *Run) write(bytes int64, m *merge.Merger) (*spill.File, error) {
+// Manager's write buffer, and counts its calls in sink. It reserves the
+// most the file may take on disk, and keeps what it takes. r.files is held
+// for reading.
+func (r *Run) write(bytes int64, m *merge.Merger, sink spill.IOSink) (*spill.File, error) {
 	disk := r.m.disk
 	most := r.m.format.MaxBytes(bytes)
 	if err := disk.Reserve(most); err != nil {
@@ -483,6 +508,7 @@ func (r *Run) write(bytes int64, m *merge.Merger) (*spill.File, error) {
 		disk.Release(most)
 		return nil, err
 	}
+	w.CountTo(sink)
 	if err := spill.Copy(context.Background(), w, m); err != nil {
 		w.Abort()
 		disk.Release(most)
@@ -501,9 +527,12 @@ func (r *Run) write(bytes int64, m *merge.Merger) (*spill.File, error) {
 	return f, nil
 }
 
-// runFiles is where Compact writes the run's merged files. r.files is held
-// for reading while it is used.
-type runFiles struct{ r *Run }
+// runFiles is where Compact writes the run's merged files, counting their
+// calls in sink. r.files is held for reading while it is used.
+type runFiles struct {
+	r    *Run
+	sink spill.IOSink
+}
 
 func (f runFiles) Format() spill.Format { return f.r.m.format }
 
@@ -517,6 +546,7 @@ func (f runFiles) Create(bytes int64, buf []byte, enc *spill.Encoder) (*spill.Wr
 		r.m.disk.Release(bytes)
 		return nil, err
 	}
+	w.CountTo(f.sink)
 	r.diskBytes.Add(bytes)
 	return w, nil
 }
@@ -530,12 +560,14 @@ func (f runFiles) Unreserve(bytes int64) {
 // bytes once it removes them.
 func (f runFiles) Remove(files []*spill.File) {
 	r := f.r
+	var io spill.IO
 	for _, file := range files {
-		if err := r.m.fsys.Remove(file.Path); err == nil {
+		if err := spill.Remove(r.m.fsys, file.Path, &io); err == nil {
 			r.diskBytes.Add(-file.Bytes)
 			r.m.disk.Release(file.Bytes)
 		}
 	}
+	io.Flush(f.sink)
 }
 
 // Ingest is one open ingest stream of a run. It gathers the stream's data
@@ -941,6 +973,9 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 	merged, err := r.seal()
 	// Every merge Seal considered, whether or not the run sealed.
 	r.rec.SortMerge().SealMerges(context.Background(), merged.Merges, merged.Skipped)
+	if merged.Streams > 0 {
+		r.rec.ReadStreams(context.Background(), metrics.PhaseSeal, merged.Streams)
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1004,7 +1039,10 @@ func (r *Run) seal() (join.MergeStats, error) {
 	if r.isDeleted() {
 		return join.MergeStats{}, ErrAborted
 	}
-	return join.Compact(ctx, r.m.pool, r.m.fsys, r.buf, runFiles{r}, r.joinOptions(join.Filter{}, [2]uint64{}))
+	sink := r.rec.IO(metrics.PhaseSeal)
+	opts := r.joinOptions(join.Filter{}, [2]uint64{})
+	opts.IO = sink
+	return join.Compact(ctx, r.m.pool, r.m.fsys, r.buf, runFiles{r, sink}, opts)
 }
 
 // joinOptions returns the options of the join of a Classify of the run,
@@ -1037,11 +1075,14 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 	}
 	r.classifying = true
 	r.classifyBegan = true
+	cio := r.rec.ClassifyIO()
+	r.classifyIO = cio
 	totals := [2]uint64{r.totals[record.Left].Records, r.totals[record.Right].Records}
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
 		r.classifying = false
+		r.classifyIO = nil
 		r.classified = r.classified || err == nil
 		deleted := r.deleted
 		if deleted {
@@ -1062,11 +1103,16 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 		r.rec.SortMerge().JoinPlanned(ctx, workers, string(limit))
 	}
 	opts.Sent = r.rec.Sent
+	opts.IO = cio
+	opts.ReadStreams = func(ctx context.Context, streams int) {
+		r.rec.ReadStreams(ctx, metrics.PhaseClassify, streams)
+	}
 	stats, err := join.Run(ctx, r.m.pool, r.m.fsys, r.buf, opts, send)
 	if err != nil {
 		return err
 	}
-	measured := measure.Classify{Wall: time.Since(start), Workers: stats.Workers, Diagnostics: stats.Diagnostics(), Results: stats.Results}
+	io := cio.Totals()
+	measured := measure.Classify{Wall: time.Since(start), Workers: stats.Workers, Diagnostics: stats.Diagnostics(), Results: stats.Results, IO: &io}
 	report := r.rec.Classified(measured)
 	if err := send(&vennv1.ClassifyResponse{Report: report}); err != nil {
 		return err
