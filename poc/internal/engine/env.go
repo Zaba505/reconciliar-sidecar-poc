@@ -11,6 +11,7 @@ import (
 
 	"poc/internal/measure"
 	"poc/internal/mem"
+	"poc/internal/record"
 	"poc/internal/spill"
 )
 
@@ -183,6 +184,51 @@ func (b *SpillBuffer) Lock() { b.mu.Lock() }
 
 // Unlock undoes a Lock.
 func (b *SpillBuffer) Unlock() { b.mu.Unlock() }
+
+// WriteUnsorted writes an unsorted file of side, of blocks blocks holding
+// raw bytes of records in stretches stretches, as the next file of the
+// run's directory dir, through the buffer, which fill fills, and counts its
+// calls in sink. It reserves through disk the most the file may take, and
+// keeps what it takes, which dir counts. It returns the file, how long it
+// waited for the buffer, and how long it held it. If fill or the write
+// fails, the file is removed.
+func (b *SpillBuffer) WriteUnsorted(dir *Dir, disk *spill.DiskAccount, side record.Side, raw int64, blocks, stretches int, sink spill.IOSink,
+	fill func(w *spill.UnsortedWriter) error) (f *spill.Unsorted, queued, held time.Duration, err error) {
+	most := b.format.UnsortedMaxBytes(raw, blocks, stretches)
+	if err := disk.Reserve(most); err != nil {
+		return nil, 0, 0, err
+	}
+	dir.Hold()
+	defer dir.Release()
+	waiting := time.Now()
+	b.mu.Lock()
+	start := time.Now()
+	queued = start.Sub(waiting)
+	w, err := spill.CreateUnsorted(dir.FS(), dir.Next(), side, b.buf, b.enc)
+	if err == nil {
+		w.CountTo(sink)
+		if b.trial != nil {
+			w.Try(b.trial)
+		}
+		if err = fill(w); err == nil {
+			err = w.Err()
+		}
+		if err != nil {
+			w.Abort()
+		} else {
+			f, err = w.Finish()
+		}
+	}
+	b.mu.Unlock()
+	held = time.Since(start)
+	if err != nil {
+		disk.Release(most)
+		return nil, queued, held, err
+	}
+	disk.Release(most - f.Bytes)
+	dir.Add(f.Bytes)
+	return f, queued, held, nil
+}
 
 // Write creates the file at path through the buffer, holding it until
 // write returns, and tries the file's blocks with the codec trial, if
