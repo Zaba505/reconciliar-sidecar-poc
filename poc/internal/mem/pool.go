@@ -46,11 +46,14 @@ type Pool struct {
 	limit  int64
 	source func() []Spillable
 
-	mu    sync.Mutex // guards the accounting; never held during I/O
-	used  int64
-	peak  int64
-	idle  []idleBuf
-	idled int64 // reserved by idle
+	mu   sync.Mutex // guards the accounting; never held during I/O
+	used int64
+	peak int64
+	// window is the most reserved since the last TakePeak. It is never
+	// below used.
+	window int64
+	idle   []idleBuf
+	idled  int64 // reserved by idle
 
 	// spillMu serializes spilling, so that goroutines that fail to reserve
 	// together don't each spill down to the low-water mark.
@@ -143,6 +146,18 @@ func (p *Pool) Peak() int64 {
 	return p.peak
 }
 
+// TakePeak returns the most bytes reserved at once since the last
+// TakePeak, or since the pool was made, and starts a new window from what
+// is reserved now. venn.memory.peak reads it at each export, which a value
+// read at export would miss.
+func (p *Pool) TakePeak() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := p.window
+	p.window = p.used
+	return n
+}
+
 // Reserve reserves n bytes. If they don't fit, it drops idle buffers, and
 // then spills the largest spillable buffers until usage is below the
 // low-water mark, or low enough for n to fit, and retries once. It fails with an error wrapping
@@ -192,6 +207,7 @@ func (p *Pool) tryReserve(n int64) bool {
 	}
 	p.used += n
 	p.peak = max(p.peak, p.used)
+	p.window = max(p.window, p.used)
 	return true
 }
 

@@ -2,11 +2,27 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
 
 	"github.com/z5labs/bedrock"
 	"github.com/z5labs/bedrock/config"
 	"github.com/z5labs/humus/telemetry"
+	"go.opentelemetry.io/contrib/instrumentation/runtime"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+	"go.opentelemetry.io/otel/exporters/stdout/stdoutmetric"
 	"go.opentelemetry.io/otel/log"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/resource"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // serviceName is the service.name of the sidecar's telemetry.
@@ -28,7 +44,133 @@ func Telemetry(ctx context.Context, p bedrock.Process, dial telemetry.Dialer) (t
 	if err != nil {
 		return telemetry.SDK{}, err
 	}
-	return telemetry.New(ctx, s, dial, p.Stdout)
+	return newTelemetry(ctx, s, dial, p.Stdout)
+}
+
+// The periodic metric reader's settings, as humus's telemetry.New sets
+// them.
+const (
+	metricExportInterval   = time.Minute
+	metricExportTimeout    = 30 * time.Second
+	metricCardinalityLimit = 2000
+)
+
+// newTelemetry builds the SDK telemetry.New builds from s, but for its
+// MeterProvider. The Go runtime's go.schedule.duration comes only from a
+// metric producer (runtime.NewProducer), which is added to a reader, and
+// humus v0.16.0 has no way to add one to the reader it builds. So humus
+// builds the traces and logs, and newTelemetry the metrics, as humus
+// would, with the producer. The runtime's other metrics are instruments,
+// which Init starts.
+func newTelemetry(ctx context.Context, s telemetry.Settings, dial telemetry.Dialer, stdout io.Writer) (telemetry.SDK, error) {
+	exporter := s.Metrics
+	s.Metrics = telemetry.ExporterNone
+	// Metrics and logs both write to stdout, so their writes are
+	// serialized here: humus serializes its own only among themselves.
+	out := stdout
+	if stdout != nil {
+		out = &syncWriter{w: stdout}
+	}
+	sdk, err := telemetry.New(ctx, s, dial, out)
+	if err != nil || exporter == telemetry.ExporterNone {
+		return sdk, err
+	}
+
+	exp, closeExp, err := metricExporter(exporter, s.OTLP, dial, out)
+	if err != nil {
+		_ = sdk.Shutdown(ctx)
+		return telemetry.SDK{}, fmt.Errorf("telemetry: building metrics: %w", err)
+	}
+	res := resource.NewSchemaless(semconv.ServiceName(s.ServiceName))
+	mp := sdkmetric.NewMeterProvider(
+		sdkmetric.WithResource(res),
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(
+			resourceExporter{Exporter: exp, res: res},
+			sdkmetric.WithInterval(metricExportInterval),
+			sdkmetric.WithTimeout(metricExportTimeout),
+			sdkmetric.WithProducer(runtime.NewProducer()),
+		)),
+		sdkmetric.WithCardinalityLimit(metricCardinalityLimit),
+	)
+	shutdown := sdk.Shutdown
+	sdk.MeterProvider = mp
+	sdk.Shutdown = func(ctx context.Context) error {
+		mctx, cancel := context.WithTimeout(ctx, s.ShutdownTimeout)
+		defer cancel()
+		return errors.Join(mp.Shutdown(mctx), closeExp(), shutdown(ctx))
+	}
+	return sdk, nil
+}
+
+// metricExporter returns the exporter of e, and what releases its
+// connection once the exporter is shut down. Over OTLP it is gRPC, the
+// protocol the sidecar's settings always have, dialled through dial.
+func metricExporter(e telemetry.Exporter, s telemetry.OTLPSettings, dial telemetry.Dialer, stdout io.Writer) (sdkmetric.Exporter, func() error, error) {
+	none := func() error { return nil }
+	switch e {
+	case telemetry.ExporterConsole:
+		exp, err := stdoutmetric.New(stdoutmetric.WithWriter(stdout))
+		return exp, none, err
+	case telemetry.ExporterOTLP:
+		if s.Protocol != telemetry.ProtocolGRPC {
+			return nil, none, fmt.Errorf("OTLP protocol %q: the sidecar exports metrics over grpc only", s.Protocol)
+		}
+		creds := insecure.NewCredentials()
+		if s.TLS != nil {
+			creds = credentials.NewTLS(s.TLS)
+		}
+		// The passthrough resolver hands the endpoint to dial as it is, as
+		// humus does, so that the Host resolves it.
+		conn, err := grpc.NewClient("passthrough:///"+s.Endpoint,
+			grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+				return dial(ctx, "tcp", addr)
+			}),
+			grpc.WithTransportCredentials(creds),
+			grpc.WithNoProxy(),
+		)
+		if err != nil {
+			return nil, none, err
+		}
+		exp, err := otlpmetricgrpc.New(context.Background(),
+			otlpmetricgrpc.WithGRPCConn(conn),
+			otlpmetricgrpc.WithHeaders(s.Headers),
+			otlpmetricgrpc.WithTimeout(s.Timeout),
+		)
+		if err != nil {
+			_ = conn.Close()
+			return nil, none, err
+		}
+		return exp, conn.Close, nil
+	default:
+		return nil, none, fmt.Errorf("unknown metrics exporter %q", e)
+	}
+}
+
+// resourceExporter exports every collection with res as its resource.
+// WithResource merges OTEL_RESOURCE_ATTRIBUTES into the resource it is
+// given, and humus's telemetry reads no variables, so neither do the
+// sidecar's metrics.
+type resourceExporter struct {
+	sdkmetric.Exporter
+	res *resource.Resource
+}
+
+func (e resourceExporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) error {
+	out := *rm
+	out.Resource = e.res
+	return e.Exporter.Export(ctx, &out)
+}
+
+// syncWriter serializes writes to w.
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.w.Write(p)
 }
 
 // telemetrySettings reads the telemetry variables over telemetry's defaults.

@@ -56,7 +56,7 @@ This builds the `venn-sidecar:dev` image and runs it with a 1 GiB memory limit. 
 | Doc | What it holds |
 |---|---|
 | [design.md](docs/design.md) | How the sidecar works: the lifecycle of a run, how records are laid out, how a Classify runs, memory and spilling, sizing the budget, and the deviations from the proposal |
-| [operations.md](docs/operations.md) | Running the container, calling the API by hand, configuration and `GOMEMLIMIT` |
+| [operations.md](docs/operations.md) | Running the container, calling the API by hand, configuration, `GOMEMLIMIT` and metrics |
 | [development.md](docs/development.md) | Requirements, tests and make targets, the repository layout, and how to reproduce the measurements |
 | [performance.md](docs/performance.md) | Throughput and memory as measured, with and without `GOMEMLIMIT` |
 | [POC-RESULTS.md](docs/POC-RESULTS.md) | The full measurement report |

@@ -20,6 +20,9 @@ type Disk struct {
 	limit int64
 	used  atomic.Int64
 	peak  atomic.Int64
+	// window is the most reserved since the last TakePeak. It is never
+	// below used.
+	window atomic.Int64
 }
 
 // NewDisk returns a Disk on fsys that holds at most limit bytes of run
@@ -49,17 +52,33 @@ func (d *Disk) Reserve(n int64) error {
 			return fmt.Errorf("%w: spilling %d bytes with %d of %d in use", ErrDiskExhausted, n, used, d.limit)
 		}
 		if d.used.CompareAndSwap(used, used+n) {
-			d.raisePeak(used + n)
+			raise(&d.peak, used+n)
+			raise(&d.window, used+n)
 			return nil
 		}
 	}
 }
 
-func (d *Disk) raisePeak(used int64) {
+// raise raises peak to used, unless it is already higher.
+func raise(peak *atomic.Int64, used int64) {
 	for {
-		p := d.peak.Load()
-		if used <= p || d.peak.CompareAndSwap(p, used) {
+		p := peak.Load()
+		if used <= p || peak.CompareAndSwap(p, used) {
 			return
+		}
+	}
+}
+
+// TakePeak returns the most bytes of run files reserved at once since the
+// last TakePeak, or since the Disk was made, and starts a new window from
+// what is reserved now. venn.disk.peak reads it at each export.
+func (d *Disk) TakePeak() int64 {
+	for {
+		p := d.window.Load()
+		// A Reserve that lands after this Load raises the window again
+		// once the swap is done, or makes the swap fail and go round.
+		if d.window.CompareAndSwap(p, d.used.Load()) {
+			return p
 		}
 	}
 }

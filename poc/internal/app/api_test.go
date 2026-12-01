@@ -29,6 +29,7 @@ import (
 // calling test's synctest bubble.
 type testApp struct {
 	env    *testEnv
+	tel    *humustest.Telemetry
 	client vennv1.VennClient
 	stop   func(t *testing.T)
 }
@@ -38,13 +39,15 @@ func startApp(t *testing.T, changes map[string]string) *testApp {
 	e := newTestEnv(t)
 	env := map[string]string{"VENN_LISTEN": ":7443"}
 	maps.Copy(env, changes)
+	tel := humustest.NewTelemetry()
 	p, exit := humustest.Start(t, initForTest(e.cgroup),
-		humustest.WithApp(humus.WithHost(e.host.Host()), humus.WithTelemetry(humustest.NewTelemetry().Builder())),
+		humustest.WithApp(humus.WithHost(e.host.Host()), humus.WithTelemetry(tel.Builder())),
 		humustest.WithEnv(e.with(env)),
 	)
 	synctest.Wait()
 	return &testApp{
 		env:    e,
+		tel:    tel,
 		client: vennv1.NewVennClient(grpcservertest.NewClient(t, e.host, "localhost:7443", e.ca.Pool())),
 		stop: func(t *testing.T) {
 			t.Helper()

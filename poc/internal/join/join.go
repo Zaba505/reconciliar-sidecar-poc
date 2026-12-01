@@ -129,6 +129,9 @@ type Options struct {
 	// MaxMatchBytes is the largest Match a Join may send; 0 means a
 	// worker's share of the budget, a quarter of it.
 	MaxMatchBytes int64
+	// Workers, if not nil, is told each time one of Run's workers starts,
+	// with 1, and stops, with -1.
+	Workers func(ctx context.Context, delta int64)
 }
 
 // MaxMatch returns the largest Match a Join may send under a budget of
@@ -359,6 +362,10 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 		w.m = merge.New(srcs)
 		ws[i] = w
 		wg.Go(func() {
+			if opts.Workers != nil {
+				opts.Workers(ctx, 1)
+				defer opts.Workers(ctx, -1)
+			}
 			for {
 				t, tctx, ok := sched.take()
 				if !ok {
