@@ -13,9 +13,14 @@
 // the garbage collector doesn't trace them and Size is exactly what the
 // table reserved:
 //
-//   - EntryBytes per slot of the entries' arrays, which are kept at most
-//     three quarters full: about 53 bytes per distinct key of the build
-//     side;
+//   - EntryBytes per slot of the entries' arrays. A part's slots are a
+//     power of two, at least minPart once it holds a key, doubled when they
+//     would pass three quarters full, so they are between three eighths
+//     and three quarters full: between about 53 and 107 bytes per distinct
+//     key of the build side, and at least minPart slots for each part that
+//     holds a key. Size gives the exact figure once Insert is done. A part
+//     growing holds its old and new slots at once, for a moment: 1.5 times
+//     the new slots;
 //   - LinkBytes per record of the build side, whose records stay where
 //     they are, in the build side's blocks: the table reads their keys and
 //     their places in ingest order through Build;

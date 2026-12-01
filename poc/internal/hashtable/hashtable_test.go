@@ -62,11 +62,12 @@ func build(t testing.TB, r mem.Reserver, s *side, order []uint32) *Table {
 
 // emitted is a key as Emit gave it.
 type emitted struct {
-	hash  uint64
-	key   string
-	build []uint32
-	held  []Held
-	size  int64
+	hash   uint64
+	key    string
+	build  []uint32
+	held   []Held
+	size   int64
+	probed uint64
 }
 
 // emitAll emits every part of tab, in fence order.
@@ -75,7 +76,7 @@ func emitAll(t testing.TB, tab *Table) []emitted {
 	var out []emitted
 	for f := range record.Fences {
 		err := tab.Emit(f, func(g Group) error {
-			e := emitted{hash: g.Hash(), key: string(g.Key()), build: slices.Collect(g.Build()), size: g.Size()}
+			e := emitted{hash: g.Hash(), key: string(g.Key()), build: slices.Collect(g.Build()), size: g.Size(), probed: g.Probed()}
 			for h := range g.Held() {
 				h.Value = bytes.Clone(h.Value)
 				e.held = append(e.held, h)
@@ -284,6 +285,61 @@ func TestTable_concurrent_holds_lose_no_value_and_emit_in_ingest_order(t *testin
 	}
 }
 
+func TestTable_concurrent_measures_beside_holds_count_every_value(t *testing.T) {
+	r := rand.New(rand.NewPCG(13, 14))
+	s := keys(r, 500)
+	ps := probes(r, s, 20000)
+	tab := build(t, mem.NewPool(1<<30), s, nil)
+	defer tab.Free()
+
+	// What each key's Match measures before the probe pass: its key and
+	// its build records.
+	size := map[string]int64{}
+	for i, k := range s.keys {
+		if _, ok := size[string(k)]; !ok {
+			size[string(k)] = MatchBytes(len(k))
+		}
+		size[string(k)] += MatchBytes(s.vals[i])
+	}
+	probed := map[string]uint64{}
+	for _, p := range ps {
+		if p.in {
+			probed[string(p.key)]++
+			size[string(p.key)] += MatchBytes(len(p.value()))
+		}
+	}
+
+	const measurers = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, measurers)
+	for g := range measurers {
+		wg.Go(func() {
+			for j := g; j < len(ps); j += measurers {
+				p := ps[j]
+				if ok := tab.Measure(p.hash, p.key, len(p.value())); ok != p.in {
+					errs <- fmt.Errorf("Measure of %q: %v, want %v", p.key, ok, p.in)
+					return
+				}
+			}
+		})
+	}
+	hold(t, tab, ps, r.Perm(len(ps)), 4)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	for _, e := range emitAll(t, tab) {
+		if e.size != size[e.key] {
+			t.Errorf("%q: size %d, want %d", e.key, e.size, size[e.key])
+		}
+		if e.probed != probed[e.key] || len(e.held) != int(probed[e.key]) {
+			t.Errorf("%q: measured %d values and held %d, want %d", e.key, e.probed, len(e.held), probed[e.key])
+		}
+	}
+}
+
 func TestTable_emits_in_hash_and_key_order_whatever_the_push_order(t *testing.T) {
 	r := rand.New(rand.NewPCG(3, 4))
 	s := keys(r, 400)
@@ -356,6 +412,7 @@ func TestTable_size_is_what_it_reserved_and_the_formula(t *testing.T) {
 	if got, want := tab.Size(), entries+LinkBytes*records; got != want || acct.Used() != got {
 		t.Fatalf("built: size %d, reserved %d; want %d", got, acct.Used(), want)
 	}
+	// Three quarters full, the best case: 53 bytes per distinct key.
 	if per := float64(entries) / float64(distinct); per < 50 || per > 56 {
 		t.Errorf("%.1f bytes per distinct key, want about 53", per)
 	}
@@ -382,6 +439,41 @@ func TestTable_size_is_what_it_reserved_and_the_formula(t *testing.T) {
 	tab.Free()
 	if acct.Used() != 0 || pool.Used() != 0 {
 		t.Errorf("freed: the account holds %d, the pool %d; want 0", acct.Used(), pool.Used())
+	}
+}
+
+func TestTable_entries_take_their_slots_between_three_eighths_and_three_quarters_full(t *testing.T) {
+	for perPart := 1; perPart <= 25; perPart++ {
+		s := &side{}
+		for f := range record.Fences {
+			for i := range perPart {
+				s.add(fenced(f, uint64(i)), fmt.Appendf(nil, "k-%03d-%d", f, i), 8)
+			}
+		}
+		pool := mem.NewPool(1 << 30)
+		tab := build(t, pool, s, nil)
+		slots := minPart
+		for perPart*4 > slots*3 {
+			slots *= 2
+		}
+		var got int
+		for f := range tab.parts {
+			if n := len(tab.parts[f].slots); n != slots {
+				t.Errorf("%d keys a part: part %d has %d slots, want %d", perPart, f, n, slots)
+			}
+			got += len(tab.parts[f].slots)
+		}
+		entries := int64(got) * EntryBytes
+		if want := entries + LinkBytes*int64(len(s.keys)); tab.Size() != want || pool.Used() != want {
+			t.Errorf("%d keys a part: size %d, reserved %d; want %d", perPart, tab.Size(), pool.Used(), want)
+		}
+		// Past minPart's floor, between three eighths and three quarters
+		// full: about 53 to 107 bytes per distinct key.
+		if per := float64(entries) / float64(record.Fences*perPart); perPart >= minPart*3/4 &&
+			(per < float64(EntryBytes)*4/3 || per > float64(EntryBytes)*8/3) {
+			t.Errorf("%d keys a part: %.1f bytes per distinct key, want 53 to 107", perPart, per)
+		}
+		tab.Free()
 	}
 }
 
@@ -448,13 +540,41 @@ func TestTable_out_of_memory_is_an_error_and_free_releases_everything(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
+		failed := -1
 		for i := range s.keys {
 			if err = tab.Insert(uint32(i), s.hashes[i], s.keys[i], s.vals[i]); err != nil {
+				failed = i
 				break
 			}
 		}
 		if !errors.Is(err, mem.ErrExhausted) {
-			t.Errorf("Insert: %v, want mem.ErrExhausted", err)
+			t.Fatalf("Insert: %v, want mem.ErrExhausted", err)
+		}
+		// The table is as it was: every key before holds its records, and
+		// the key that failed isn't in it.
+		inserted := map[string]int{}
+		for i := range failed {
+			inserted[string(s.keys[i])]++
+			if !tab.Contains(s.hashes[i], s.keys[i]) {
+				t.Errorf("after the failure, the table doesn't hold %q, inserted before", s.keys[i])
+			}
+		}
+		if _, ok := inserted[string(s.keys[failed])]; !ok && tab.Contains(s.hashes[failed], s.keys[failed]) {
+			t.Errorf("after the failure, the table holds %q, which failed", s.keys[failed])
+		}
+		if tab.links[failed] != 0 {
+			t.Errorf("the failed record's link is %d, want it untouched", tab.links[failed])
+		}
+		for f := range tab.parts {
+			p := &tab.parts[f]
+			for i := range p.slots {
+				if e := p.slots[i]; e.key != 0 {
+					g := Group{t: tab, e: &e}
+					if n := g.BuildCount(); n != inserted[string(g.Key())] {
+						t.Errorf("after the failure, %q has %d build records, want %d", g.Key(), n, inserted[string(g.Key())])
+					}
+				}
+			}
 		}
 		if tab.Size() != pool.Used() {
 			t.Errorf("size %d, reserved %d", tab.Size(), pool.Used())
