@@ -106,9 +106,8 @@ type Manager struct {
 
 	// wbuf is the write buffer of every spill, and enc its encoder, or,
 	// without a codec, trial its codec trial, reserved for the Manager's
-	// life. The pool spills one run at a time,
-	// and Seal spills through it too, so wmu is rarely waited for. Nothing
-	// reserves while holding it.
+	// life. The pool spills one run at a time, and Seal spills through it
+	// too, so wmu is rarely waited for. Nothing reserves while holding it.
 	wmu      sync.Mutex
 	wbuf     []byte
 	format   spill.Format
@@ -136,8 +135,11 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 	size := buffer.BlockSize(pool.Limit()) &^ (spill.Align - 1)
 	format := spill.FormatFor(cfg.SpillCodec, pool.Limit())
 	reserved := int64(size) + spill.Align + format.EncoderBytes()
-	if !format.Blocked() {
-		// The codec trial (docs/proposal/v2/metrics.md, Codec).
+	trial := cfg.SpillCodec == spill.None
+	if trial {
+		// The codec trial (docs/proposal/v2/metrics.md, Codec), of a sidecar
+		// configured without a codec, not of one whose codec's floor its
+		// budget is under.
 		reserved += spill.TrialBytes(pool.Limit())
 	}
 	if err := pool.Reserve(reserved); err != nil {
@@ -155,7 +157,7 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 	}
 	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, inst: inst, sidecar: sidecar, hash: record.Hash, wbuf: spill.AlignedBuffer(size),
 		format: format, enc: spill.NewEncoder(format), reserved: reserved, runs: map[string]*Run{}}
-	if !format.Blocked() {
+	if trial {
 		m.trial = spill.NewTrial(pool.Limit())
 	}
 	pool.SetSource(m.spillable)

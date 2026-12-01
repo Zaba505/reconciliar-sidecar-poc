@@ -52,9 +52,9 @@ const (
 
 // IO is plain counters of the calls one file or one task made: the bytes,
 // calls and time of its reads and writes, by direction, size class and
-// pattern, its file operations, and what its blocks' codecs did. A call is sequential when it begins
-// where the last call of its reader or writer ended, or, its first, at the
-// start of the file. Bytes are those a call asked for: reads go through
+// pattern, its file operations, and what its blocks' codecs did. A call is
+// sequential when it begins where the last call of its reader or writer
+// ended, or, its first, at the start of the file. Bytes are those a call asked for: reads go through
 // the page cache, so the device may have served fewer. IO is not safe for
 // concurrent use; whoever owns it hands it to an IOSink once the file is
 // closed or the task is done.

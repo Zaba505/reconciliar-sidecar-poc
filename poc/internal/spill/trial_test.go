@@ -2,6 +2,7 @@ package spill
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"poc/internal/merge"
 	"poc/internal/record"
 )
 
@@ -221,6 +223,103 @@ func TestTrial_encodes_the_blocks_a_codec_would_write(t *testing.T) {
 				t.Errorf("files without blocks counted a codec's own bytes: %v", s.io.CodecBytes)
 			}
 		})
+	}
+}
+
+// TestTrial_through_Copy_from_cursors merges two files without blocks
+// into a third through Copy, as a merge of run files does, with cursors
+// whose buffers are a page: a record larger than that has its value copied
+// through the cursor, by CopyValue, in pieces. The merged file is the same,
+// byte for byte, with the trial as without it, and the trial encodes what
+// it would of the same records added whole.
+func TestTrial_through_Copy_from_cursors(t *testing.T) {
+	fsys, dir := newHost(t)
+	rng := rand.New(rand.NewPCG(9, 10))
+	recs := codecRecords(rng, 4000)
+	// Records larger than a cursor's buffer, but not than a trial's block
+	// of 32 KiB, so that the trial takes their values through CopyValue.
+	for i := range 200 {
+		key := fmt.Appendf(nil, "big-%d", i)
+		v := bytes.Repeat(fmt.Appendf(nil, "settled %d EUR ", i), 1+rng.IntN(1500))
+		recs = append(recs, record.Append(nil, record.Hash(key), record.Left, key, v))
+	}
+	slices.SortStableFunc(recs, record.Compare)
+	var a, b [][]byte
+	for i, r := range recs {
+		if i%2 == 0 {
+			a = append(a, r)
+		} else {
+			b = append(b, r)
+		}
+	}
+	fa := write(t, fsys, filepath.Join(dir, "a.run"), Align, a)
+	fb := write(t, fsys, filepath.Join(dir, "b.run"), Align, b)
+
+	const limit = 64 << 20 // blocks of 32 KiB
+	merged := func(name string, tr *Trial, s *sink) []byte {
+		var srcs []merge.Source
+		for i, f := range []*File{fa, fb} {
+			r, err := Open(fsys, f, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			c := NewFileCursor(r, f, uint64(i), make([]byte, Align), func(n int) ([]byte, error) { return make([]byte, n), nil }, nil)
+			if err := c.Reset(0, f.Bytes); err != nil {
+				t.Fatal(err)
+			}
+			srcs = append(srcs, c)
+		}
+		m := merge.New(srcs)
+		m.Init()
+		w, err := Create(fsys, filepath.Join(dir, name), AlignedBuffer(Align), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s != nil {
+			w.CountTo(s)
+		}
+		if tr != nil {
+			w.Try(tr)
+		}
+		if err := Copy(context.Background(), w, m); err != nil {
+			t.Fatal(err)
+		}
+		f, err := w.Finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(f.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	plain := merged("plain.run", nil, nil)
+	var s sink
+	tried := merged("tried.run", NewTrial(limit), &s)
+	if !bytes.Equal(plain, tried) || len(plain) == 0 {
+		t.Fatalf("merged with the trial, %d bytes; without, %d: want the same bytes", len(tried), len(plain))
+	}
+
+	// The same records, added whole, in the merged file's order.
+	w, err := Create(fsys, filepath.Join(dir, "added.run"), AlignedBuffer(Align), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var added sink
+	w.CountTo(&added)
+	w.Try(NewTrial(limit))
+	for at := 0; at < len(plain); {
+		h, _ := record.ParseHeader(plain[at:])
+		w.Add(h.Hash, plain[at:at+h.Size()])
+		at += h.Size()
+	}
+	if _, err := w.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if s.io.CodecBytes != added.io.CodecBytes || s.io.CodecBytes[S2-1][1][CodecIn] == 0 {
+		t.Errorf("through Copy, the trial encoded %v; added whole, %v: want the same, and some", s.io.CodecBytes, added.io.CodecBytes)
 	}
 }
 

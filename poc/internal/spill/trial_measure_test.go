@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,7 +64,8 @@ func cpuTime() time.Duration {
 
 // TestTrial_measure spills realistic records without a codec, as a spill
 // does: a merge of sorted blocks in memory, copied through the real
-// writer. It alternates spills with the codec trial and without it, and
+// writer. It alternates spills with the codec trial and without it, in
+// turn first and second, collecting the garbage before each, and
 // logs what the trial costs as a share of a spill's CPU, two ways: the
 // time the trial's encoders took, which the writer counts, over a spill's
 // CPU without the trial; and the difference in CPU between the two. It
@@ -158,10 +160,21 @@ func TestTrial_measure(t *testing.T) {
 	var encode [2]time.Duration
 	var in, out [2]uint64
 	spillOnce(-1, trial) // warm up
-	for i := range reps {
-		cpu, wall, _ := spillOnce(2*i, nil)
-		plainCPU, plainWall = append(plainCPU, cpu), append(plainWall, wall)
-		cpu, wall, io := spillOnce(2*i+1, trial)
+	for i := range 2 * reps {
+		// Alternate which kind goes first, so that neither always pays for
+		// the garbage or the caches the other left; and collect the garbage
+		// before each, so that neither pays for the setup's.
+		tried := i%2 == (i/2)%2
+		var tr *Trial
+		if tried {
+			tr = trial
+		}
+		runtime.GC()
+		cpu, wall, io := spillOnce(i, tr)
+		if !tried {
+			plainCPU, plainWall = append(plainCPU, cpu), append(plainWall, wall)
+			continue
+		}
 		trialCPU, trialWall = append(trialCPU, cpu), append(trialWall, wall)
 		for c := range encode {
 			encode[c] += time.Duration(io.CodecNanos[c][1][Encode])
