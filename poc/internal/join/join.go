@@ -115,6 +115,11 @@ type Options struct {
 	// MaxMatchBytes is the largest Match a Join may send; 0 means a
 	// worker's share of the budget, a quarter of it.
 	MaxMatchBytes int64
+	// MaxJoinFiles is the most files Compact leaves, if it has the memory
+	// to merge them; 0 means only as many as one worker reads with buffers
+	// of mergeReadBuf bytes. Compact merges at least that far either way.
+	// Run doesn't use it.
+	MaxJoinFiles int
 	// Workers, if not nil, is told each time one of Run's workers starts,
 	// with 1, and stops, with -1.
 	Workers func(ctx context.Context, delta int64)

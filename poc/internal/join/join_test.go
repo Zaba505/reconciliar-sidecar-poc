@@ -293,12 +293,26 @@ func TestRun_property_matches_the_oracle_in_value_order(t *testing.T) {
 			e.spillNow(t)
 		}
 		e.ingest(t, recs[at:], 30)
-		if rapid.Bool().Draw(rt, "spill at seal") {
+		spillAtSeal := rapid.Bool().Draw(rt, "spill at seal")
+		if spillAtSeal {
 			e.seal(t)
 		} else if _, err := e.buf.Seal(); err != nil {
 			rt.Fatal(err)
 		}
 		opts := e.options(rapid.IntRange(1, 4).Draw(rt, "parallelism"), rapid.Int64Range(64, 8192).Draw(rt, "batch"))
+		// sort_merge's max_join_files at its edges: 1, a small value, and
+		// 0, its default. Seal merges a run that is in files only.
+		opts.MaxJoinFiles = rapid.SampledFrom([]int{0, 1, 2, 3}).Draw(rt, "max join files")
+		if spillAtSeal {
+			files := len(e.buf.Files())
+			st, err := Compact(context.Background(), e.pool, e.fsys, e.buf, envFiles{e}, opts)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			if after := len(e.buf.Files()); opts.MaxJoinFiles > 0 && !st.Skipped && after > opts.MaxJoinFiles {
+				rt.Fatalf("%d files compacted to %d with max_join_files %d", files, after, opts.MaxJoinFiles)
+			}
+		}
 		want := oracle.Classify(recs)
 		hot := firstHotKey(want, MaxMatch(limit, opts))
 		batches, _, err := e.join(context.Background(), opts)
@@ -868,6 +882,85 @@ func TestCompact_merges_files_until_one_worker_reads_them(t *testing.T) {
 	}
 	if d := oracle.DiffOrdered(oracle.Classify(recs), results(batches)); d != "" {
 		t.Fatal(d)
+	}
+}
+
+// TestCompact_merges_down_to_max_join_files compacts the same run with
+// max_join_files 0 and N: with N, at most N files remain, and a Join of
+// them plans more workers or larger read buffers than with 0.
+func TestCompact_merges_down_to_max_join_files(t *testing.T) {
+	recs := randomRecords(rand.New(rand.NewPCG(15, 15)), 50000, 10000, 200)
+	compacted := func(t *testing.T, maxJoinFiles int) (MergeStats, Stats, int) {
+		e := newEnv(t, 1<<20)
+		e.ingest(t, recs, 100)
+		e.seal(t)
+		opts := e.options(4, 16<<10)
+		opts.MaxJoinFiles = maxJoinFiles
+		st, err := Compact(t.Context(), e.pool, e.fsys, e.buf, envFiles{e}, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := len(e.buf.Files())
+		var disk int64
+		for _, f := range e.buf.Files() {
+			disk += f.Bytes
+		}
+		if e.disk.Load() != disk {
+			t.Errorf("%d bytes of files reserved after the merges, which take %d", e.disk.Load(), disk)
+		}
+		if entries, _ := os.ReadDir(e.dir); len(entries) != files+1 { // and .keep
+			t.Errorf("%d entries in the run's directory, want its %d files", len(entries)-1, files)
+		}
+		batches, js, err := e.join(t.Context(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := oracle.DiffOrdered(oracle.Classify(recs), results(batches)); d != "" {
+			t.Fatal(d)
+		}
+		return st, js, files
+	}
+	_, base, baseFiles := compacted(t, 0)
+	t.Logf("max_join_files 0: %d files, %d workers, read buffers of %d bytes", baseFiles, base.Workers, base.ReadBuffer)
+	if baseFiles <= 4 {
+		t.Fatalf("%d files with max_join_files 0; the test needs more than 4", baseFiles)
+	}
+	for _, n := range []int{1, 2, 4} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			st, js, files := compacted(t, n)
+			t.Logf("max_join_files %d: %d files in %d merges, %d workers, read buffers of %d bytes", n, files, st.Merges, js.Workers, js.ReadBuffer)
+			if files > n || st.Skipped {
+				t.Errorf("%d files after %d merges (skipped: %v), want at most %d", files, st.Merges, st.Skipped, n)
+			}
+			if js.Workers < base.Workers || js.ReadBuffer < base.ReadBuffer || (js.Workers == base.Workers && js.ReadBuffer == base.ReadBuffer) {
+				t.Errorf("%d workers with read buffers of %d bytes, want more workers or larger buffers than max_join_files 0's %d and %d",
+					js.Workers, js.ReadBuffer, base.Workers, base.ReadBuffer)
+			}
+		})
+	}
+}
+
+// TestCompact_max_join_files_above_the_rule_changes_nothing compacts with a
+// max_join_files no lower than what max_join_files 0 leaves: Compact merges
+// as far as v1's rule requires, and no further.
+func TestCompact_max_join_files_above_the_rule_changes_nothing(t *testing.T) {
+	recs := randomRecords(rand.New(rand.NewPCG(15, 15)), 50000, 10000, 200)
+	files := func(t *testing.T, maxJoinFiles int) int {
+		e := newEnv(t, 256<<10)
+		e.ingest(t, recs, 100)
+		e.seal(t)
+		opts := e.options(2, 16<<10)
+		opts.MaxJoinFiles = maxJoinFiles
+		if _, err := Compact(t.Context(), e.pool, e.fsys, e.buf, envFiles{e}, opts); err != nil {
+			t.Fatal(err)
+		}
+		return len(e.buf.Files())
+	}
+	base := files(t, 0)
+	for _, n := range []int{base, base + 1, 1 << 30} {
+		if got := files(t, n); got != base {
+			t.Errorf("max_join_files %d left %d files, max_join_files 0 %d", n, got, base)
+		}
 	}
 }
 

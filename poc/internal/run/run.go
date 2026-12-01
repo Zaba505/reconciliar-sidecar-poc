@@ -62,9 +62,10 @@ func errorf(reason vennv1.ErrorReason, format string, args ...any) *Error {
 
 // SettingsKey is the attribute of "run created" that carries the run's
 // algorithm with its settings resolved, as CreateRunResponse returns them:
-// their JSON form, a string, such as {"sort_merge":{}}. Not a group, as the
-// reports are, because a group drops a message with no field set, as
-// sort_merge's settings are, and with it the algorithm.
+// their JSON form, a string, such as {"sort_merge":{"max_join_files":0}}.
+// Not a group, as the reports are, because a group drops a message with no
+// field set, as sort_merge's default settings are, and with it the
+// algorithm.
 const SettingsKey = "venn.join.settings"
 
 // SettingsErrorKey is the attribute of "run created", in place of

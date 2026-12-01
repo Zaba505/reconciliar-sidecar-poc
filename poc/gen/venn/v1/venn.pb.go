@@ -1094,9 +1094,16 @@ type JoinAlgorithm_SortMerge struct {
 func (*JoinAlgorithm_SortMerge) isJoinAlgorithm_Algorithm() {}
 
 // Sorted runs and a streaming merge: v1's engine. It has no precondition, so
-// it never falls back. It has no settings yet (#27).
+// it never falls back.
 type SortMerge struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Seal merges the run's files until at most this many remain, and at
+	// least as far as 0 does, so that every Classify of the run can read them
+	// with more workers and larger buffers: it reads and writes the data once
+	// more. 0, the default: as in v1, only as far as one worker can read every
+	// file with 16 KiB buffers. A merge the memory budget can't hold is left
+	// undone, so a run may keep more files.
+	MaxJoinFiles  uint32 `protobuf:"varint,1,opt,name=max_join_files,json=maxJoinFiles,proto3" json:"max_join_files,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1129,6 +1136,13 @@ func (x *SortMerge) ProtoReflect() protoreflect.Message {
 // Deprecated: Use SortMerge.ProtoReflect.Descriptor instead.
 func (*SortMerge) Descriptor() ([]byte, []int) {
 	return file_venn_v1_venn_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *SortMerge) GetMaxJoinFiles() uint32 {
+	if x != nil {
+		return x.MaxJoinFiles
+	}
+	return 0
 }
 
 // Why a run fell back to sort_merge.
@@ -2259,8 +2273,9 @@ const file_venn_v1_venn_proto_rawDesc = "" +
 	"\rJoinAlgorithm\x123\n" +
 	"\n" +
 	"sort_merge\x18\x01 \x01(\v2\x12.venn.v1.SortMergeH\x00R\tsortMergeB\v\n" +
-	"\talgorithm\"\v\n" +
-	"\tSortMerge\"8\n" +
+	"\talgorithm\"1\n" +
+	"\tSortMerge\x12$\n" +
+	"\x0emax_join_files\x18\x01 \x01(\rR\fmaxJoinFiles\"8\n" +
 	"\bFallback\x12\x14\n" +
 	"\x05stage\x18\x01 \x01(\tR\x05stage\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\"\xb5\x03\n" +

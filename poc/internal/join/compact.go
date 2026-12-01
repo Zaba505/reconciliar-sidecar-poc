@@ -43,9 +43,12 @@ type MergeStats struct {
 // Compact merges the run files of buf, which is sealed and in files only,
 // until a Join could read them all with one worker and read buffers of
 // mergeReadBuf bytes, or of a block, if that is larger: the intermediate
-// merge pass of an external sort. It
-// merges the files next to each other whose bytes are fewest, so the order
-// of the files stays the ingest order.
+// merge pass of an external sort. With opts.MaxJoinFiles set, it merges
+// further, until at most that many files remain, so that a Join reads them
+// with more workers and larger buffers. It merges the files next to each
+// other whose bytes are fewest, so the order of the files stays the ingest
+// order. Each merge reads at most as many files as one worker could read at
+// once with those buffers.
 //
 // A merge the pool has no memory for is left undone: Compact returns
 // without an error, and the Join reads more files.
@@ -60,13 +63,19 @@ func Compact(ctx context.Context, pool mem.Reserver, fsys humus.FS, buf *buffer.
 	for {
 		runs := buf.Files()
 		budget := readBudget(pool, 1, maxMatch, opts.OutputBatchBytes)
+		// The most files one merge reads at once, and the most Compact
+		// leaves.
 		most := max(int(budget/int64(mergeBuffer(runs))), 2)
-		if len(runs) <= most {
+		target := most
+		if opts.MaxJoinFiles > 0 {
+			target = min(target, opts.MaxJoinFiles)
+		}
+		if len(runs) <= target {
 			return st, nil
 		}
 		// Merge the window of fan files whose bytes are fewest that brings
-		// the count to most, or as many as the budget reads at once.
-		fan := min(len(runs)-most+1, most)
+		// the count to target, or as many as the budget reads at once.
+		fan := min(len(runs)-target+1, most)
 		best, bestSize := 0, int64(-1)
 		var size int64
 		for i, r := range runs {

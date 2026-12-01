@@ -548,7 +548,7 @@ func TestReport_Seal_and_Classify(t *testing.T) {
 		// The log records carry the run's attributes and its reports.
 		created := logs.find("run created")
 		if len(created) != 1 || created[0]["venn.run_id"].String() != id || created[0]["venn.join.algorithm"].String() != "sort_merge" ||
-			created[0][SettingsKey].String() != `{"sort_merge":{}}` {
+			created[0][SettingsKey].String() != `{"sort_merge":{"max_join_files":0}}` {
 			t.Errorf("run created records %v, want one with the run's ID, its algorithm and its settings resolved", created)
 		}
 		for _, c := range []struct {

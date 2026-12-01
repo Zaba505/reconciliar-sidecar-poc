@@ -718,7 +718,10 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 		if err != nil {
 			rt.Fatal(err)
 		}
-		id, _, err := m.Create(sortmerge.Defaults(), "")
+		// sort_merge's max_join_files at its edges: 1, a small value, and
+		// 0, its default, which give the same results.
+		maxJoinFiles := rapid.SampledFrom([]uint32{0, 1, 3}).Draw(rt, "max join files")
+		id, _, err := m.Create(sortMergeWith(maxJoinFiles), "")
 		if err != nil {
 			rt.Fatal(err)
 		}
@@ -735,6 +738,9 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 		}
 		if got := sealed.GetLeft().GetRecords() + sealed.GetRight().GetRecords(); got != uint64(len(records)) {
 			rt.Fatalf("sealed %d records, ingested %d", got, len(records))
+		}
+		if files := len(sm(r).Files()); maxJoinFiles > 0 && files > int(maxJoinFiles) && sealed.GetReport().GetDiagnostics()["sort_merge.seal_merges_skipped"] == 0 {
+			rt.Fatalf("%d files after a Seal with max_join_files %d that skipped no merge", files, maxJoinFiles)
 		}
 		want := oracle.Classify(records)
 		maxMatch := join.MaxMatch(pool.Limit(), r.joinOptions(join.Filter{}, [2]uint64{}))

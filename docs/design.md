@@ -63,7 +63,7 @@ Every join algorithm implements one interface, in `internal/engine` ([Proposal v
 
 The run manager keeps what it kept before the interface: each run's state, totals, streams and limits, its time and footprint per phase, and its data shape, which it measures as records arrive, hashing each key once and handing the hash to the `Store`. It creates the run's directory, and removes it at DeleteRun once no file is being written. `sort_merge` is v1's engine moved behind the interface, with no change in behaviour: `internal/buffer` is its `Store`, spilling through the run's directory and the shared write buffer and merging files at Seal, and `internal/join` is its `Join`.
 
-The proto names the messages the interface uses, which no RPC carries yet: `JoinAlgorithm`, whose oneof holds only `SortMerge sort_merge = 1`; `SortMerge`, empty until it gains its setting ([#27](https://github.com/Zaba505/reconciliar-sidecar-poc/issues/27)); and `Fallback`.
+The proto names the messages the interface uses, which no RPC carries yet: `JoinAlgorithm`, whose oneof holds only `SortMerge sort_merge = 1`; `SortMerge`, with its one setting, `max_join_files`, how far Seal merges a run's files ([#27](https://github.com/Zaba505/reconciliar-sidecar-poc/issues/27)); and `Fallback`.
 
 ### Rules for an algorithm
 
