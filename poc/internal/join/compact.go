@@ -54,7 +54,7 @@ type MergeStats struct {
 // read by four workers at once. Compact is for data that outgrows the
 // budget hundreds of times, which would otherwise join slowly or fail for
 // want of read buffers.
-func Compact(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer, files Files, opts Options) (MergeStats, error) {
+func Compact(ctx context.Context, pool mem.Reserver, fsys humus.FS, buf *buffer.Buffer, files Files, opts Options) (MergeStats, error) {
 	var st MergeStats
 	maxMatch := MaxMatch(pool.Limit(), opts)
 	for {
@@ -103,7 +103,7 @@ func mergeBuffer(files []*spill.File) int { return max(mergeReadBuf, spill.MinBu
 // mergeFiles writes the records of runs to one new file, with read buffers
 // that take at most budget bytes. Its reads and opens go to sink once its
 // files are closed.
-func mergeFiles(ctx context.Context, pool *mem.Pool, fsys humus.FS, files Files, runs []*spill.File, budget int64, sink spill.IOSink) (*spill.File, error) {
+func mergeFiles(ctx context.Context, pool mem.Reserver, fsys humus.FS, files Files, runs []*spill.File, budget int64, sink spill.IOSink) (*spill.File, error) {
 	fan := len(runs)
 	bufSize := int(min(budget/int64(fan), maxReadBuf)) &^ (spill.Align - 1)
 	if least := max(minReadBuf, spill.MinBuffer(runs)); bufSize < least {

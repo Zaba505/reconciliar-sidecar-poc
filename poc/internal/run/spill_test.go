@@ -180,11 +180,19 @@ func TestRun_spills_past_the_budget_and_joins_like_the_oracle(t *testing.T) {
 	if attrs["venn.run_id"].String() != id || attrs["venn.join_files"].Int64() != int64(len(r.buf.Files())) || attrs["venn.join_workers"].Int64() < 1 || attrs["venn.join_tasks"].Int64() < 2 {
 		t.Errorf("classify finished record %v, want the run's ID, files, workers and tasks", attrs)
 	}
-	if attrs["venn.pool_peak_bytes"].Int64() != e.pool.Peak() || attrs["venn.disk_peak_bytes"].Int64() != e.disk.Peak() {
-		t.Errorf("classify finished record %v, want the pool's peak %d and the disk's %d", attrs, e.pool.Peak(), e.disk.Peak())
+	// The run's own peaks, the only run's: within the pool's and the
+	// disk's, and since the run was created.
+	if attrs["venn.pool_peak_bytes"].Int64() != r.acct.Peak() || attrs["venn.disk_peak_bytes"].Int64() != r.dacct.Peak() {
+		t.Errorf("classify finished record %v, want the run's peaks, %d of memory and %d of disk", attrs, r.acct.Peak(), r.dacct.Peak())
 	}
-	if attrs["venn.go_peak_bytes"].Int64() <= 0 || attrs["venn.join_read_buffer_bytes"].Int64() < spill.Align {
-		t.Errorf("classify finished record %v, want the Go runtime's peak memory and the read buffers' size", attrs)
+	if p := attrs["venn.pool_peak_bytes"].Int64(); p <= 0 || p > e.pool.Peak() {
+		t.Errorf("classify finished record's memory peak %d, want 1 to the pool's %d", p, e.pool.Peak())
+	}
+	if p := attrs["venn.disk_peak_bytes"].Int64(); p <= 0 || p > e.disk.Peak() {
+		t.Errorf("classify finished record's disk peak %d, want 1 to the disk's %d", p, e.disk.Peak())
+	}
+	if _, ok := attrs["venn.go_peak_bytes"]; ok || attrs["venn.join_read_buffer_bytes"].Int64() < spill.Align {
+		t.Errorf("classify finished record %v, want the read buffers' size, and no Go runtime peak", attrs)
 	}
 
 	if err := e.m.Delete(id); err != nil {

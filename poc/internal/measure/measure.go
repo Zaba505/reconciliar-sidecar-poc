@@ -84,16 +84,19 @@ func (s *Side) Bytes() uint64 { return s.KeyBytes + s.ValueBytes }
 
 // Recorder keeps one run's measurements. It is safe for concurrent use.
 type Recorder struct {
-	inst    *metrics.Instruments
-	attrs   metrics.Run
-	sidecar *vennv1.Sidecar
-	batch   int64 // the size at which a Classify sends a batch
+	inst     *metrics.Instruments
+	attrs    metrics.Run
+	sidecar  *vennv1.Sidecar
+	batch    int64     // the size at which a Classify sends a batch
+	activity *Activity // the runs active on the sidecar, or nil
 
 	sortMerge SortMerge
 
 	mu sync.Mutex
-	// From the first Ingest message to the end of the last stream.
+	// From the first Ingest message to the end of the last stream, and the
+	// sidecar's activity then.
 	ingestStart, ingestEnd time.Time
+	ingestFrom, ingestTo   Mark
 	// events numbers the starts and ends of the run's streams, in order, and
 	// committed holds the [start, end] of each stream that committed: 16
 	// bytes a stream, which aren't reserved from the pool, since opening a
@@ -113,19 +116,25 @@ type Recorder struct {
 	seal       time.Duration
 	ended      bool // the run's end was recorded
 	// What the calls to the run's files did in each phase, counted as each
-	// file is closed or each task done.
-	io [phases]spill.IO
+	// file is closed or each task done; the run's spills in each phase, and
+	// those of other runs its reservations made.
+	io                   [phases]spill.IO
+	spills, causedSpills [phases]uint32
+	// The footprints of ingest and seal, once sealed.
+	footprints [seal + 1]Footprint
 }
 
 // New returns the Recorder of a run with attrs, served by the sidecar
 // sidecar describes, which it must not change afterwards, and whose
 // Classify calls send batches of batch bytes. Its metrics go to inst; a nil
-// inst records nothing.
-func New(inst *metrics.Instruments, attrs metrics.Run, sidecar *vennv1.Sidecar, batch int64) *Recorder {
+// inst records nothing. activity counts the runs active on the sidecar,
+// from which each phase's concurrency is worked out; a nil activity gives
+// every phase a concurrency of 0.
+func New(inst *metrics.Instruments, attrs metrics.Run, sidecar *vennv1.Sidecar, batch int64, activity *Activity) *Recorder {
 	if inst == nil {
 		inst = metrics.Discard()
 	}
-	r := &Recorder{inst: inst, attrs: attrs, sidecar: sidecar, batch: batch}
+	r := &Recorder{inst: inst, attrs: attrs, sidecar: sidecar, batch: batch, activity: activity}
 	r.sortMerge.inst, r.sortMerge.attrs = inst, attrs
 	return r
 }
@@ -141,10 +150,12 @@ type Stream struct{ start uint64 }
 // StreamEnded.
 func (r *Recorder) StreamBegan() Stream {
 	now := time.Now()
+	mark := r.activity.Mark()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.ingestStart.IsZero() {
 		r.ingestStart = now
+		r.ingestFrom = mark
 	}
 	r.events++
 	return Stream{start: r.events}
@@ -155,15 +166,18 @@ func (r *Recorder) StreamBegan() Stream {
 // gathered is recorded: a stream that fails adds nothing to the run.
 func (r *Recorder) StreamEnded() {
 	now := time.Now()
+	mark := r.activity.Mark()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.end(now)
+	r.end(now, mark)
 }
 
-// end marks a stream's end at now. r.mu must be held.
-func (r *Recorder) end(now time.Time) {
+// end marks a stream's end at now, mark the sidecar's activity then. r.mu
+// must be held.
+func (r *Recorder) end(now time.Time, mark Mark) {
 	if now.After(r.ingestEnd) {
 		r.ingestEnd = now
+		r.ingestTo = mark
 	}
 	r.events++
 }
@@ -173,9 +187,10 @@ func (r *Recorder) end(now time.Time) {
 // RecordStream.
 func (r *Recorder) StreamCommitted(stream Stream) {
 	now := time.Now()
+	mark := r.activity.Mark()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.end(now)
+	r.end(now, mark)
 	r.committed = append(r.committed, [2]uint64{stream.start, r.events})
 }
 
@@ -261,9 +276,11 @@ func (r *Recorder) maxConcurrent() uint32 {
 // shape and of what each algorithm would need for it: sides are its sides'
 // shapes, keys its key sample and hash ranges,
 // nil if it had no Ingest message, wall is the time the SealRun that
-// sealed it took, and diagnostics are its algorithm's figures, keyed
-// "<algorithm>.<name>". It is called once, when the run is sealed.
-func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration, diagnostics map[string]float64) *vennv1.SealReport {
+// sealed it took, diagnostics are its algorithm's figures, keyed
+// "<algorithm>.<name>", and ingest and seal are the footprints of its
+// phases. ingest's Concurrency is the Recorder's own, from its streams'
+// bounds, and is ignored. It is called once, when the run is sealed.
+func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration, diagnostics map[string]float64, ingestFP, sealFP Footprint) *vennv1.SealReport {
 	var shape KeyShape
 	var ranges [2]Ranges
 	if keys != nil {
@@ -277,6 +294,11 @@ func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration, diagnos
 	if !r.ingestStart.IsZero() {
 		r.ingest = max(r.ingestEnd.Sub(r.ingestStart), 0)
 	}
+	ingestFP.Concurrency = 0
+	if !r.ingestStart.IsZero() && !r.ingestEnd.IsZero() {
+		ingestFP.Concurrency = Concurrency(r.ingestFrom, r.ingestTo)
+	}
+	r.footprints = [...]Footprint{ingest: ingestFP, seal: sealFP}
 	r.seal = wall
 	r.data = sides[record.Left].Bytes() + sides[record.Right].Bytes()
 	r.sealed = true
@@ -298,8 +320,8 @@ func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration, diagnos
 	report := &vennv1.SealReport{
 		Data:        data,
 		NeedBytes:   needs.Map(),
-		Ingest:      usage(r.ingest, &r.io[ingest]),
-		Seal:        usage(wall, &r.io[seal]),
+		Ingest:      usage(r.ingest, &r.io[ingest], r.spills[ingest], r.causedSpills[ingest], ingestFP),
+		Seal:        usage(wall, &r.io[seal], r.spills[seal], r.causedSpills[seal], sealFP),
 		Sidecar:     proto.CloneOf(r.sidecar),
 		Diagnostics: diagnostics,
 	}
@@ -389,15 +411,25 @@ type Classify struct {
 	// What its calls to the run's files did, from its ClassifyIO; nil if
 	// it made none.
 	IO *spill.IO
+	// The spills of the run while it ran, and those of other runs its
+	// reservations made, from its ClassifyIO.
+	Spills, SpillsCaused uint32
+	// Its footprint, and the memory its join was granted over what it
+	// wanted.
+	Footprint     Footprint
+	MemoryGranted float64
+	// What the run held from its creation to the end of the Classify.
+	Account Account
 }
 
 // Classified builds the ClassifyReport of a Classify whose join ended.
 func (r *Recorder) Classified(c Classify) *vennv1.ClassifyReport {
 	return &vennv1.ClassifyReport{
-		Results:     c.Results.Proto(),
-		Usage:       usage(c.Wall, c.IO),
-		Workers:     uint32(max(c.Workers, 0)),
-		Diagnostics: c.Diagnostics,
+		Results:       c.Results.Proto(),
+		Usage:         usage(c.Wall, c.IO, c.Spills, c.SpillsCaused, c.Footprint),
+		Workers:       uint32(max(c.Workers, 0)),
+		MemoryGranted: c.MemoryGranted,
+		Diagnostics:   c.Diagnostics,
 	}
 }
 
@@ -413,7 +445,9 @@ func (r *Recorder) ClassifyOK(ctx context.Context, c Classify) {
 		return
 	}
 	r.ended = true
-	end := metrics.RunEnd{Data: r.data, Ingest: r.ingest, Seal: r.seal, Classify: c.Wall}
+	end := metrics.RunEnd{Data: r.data, Ingest: r.ingest, Seal: r.seal, Classify: c.Wall,
+		MemoryPeak: c.Account.MemoryPeak, DiskPeak: c.Account.DiskPeak, MemoryUsage: c.Account.MemorySeconds,
+		Concurrency: [3]float64{r.footprints[ingest].Concurrency, r.footprints[seal].Concurrency, c.Footprint.Concurrency}}
 	for p := range r.io {
 		end.IO[spill.Read] += r.io[p].Bytes[spill.Read]
 		end.IO[spill.Write] += r.io[p].Bytes[spill.Write]

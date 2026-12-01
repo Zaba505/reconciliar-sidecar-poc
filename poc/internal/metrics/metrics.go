@@ -60,6 +60,21 @@ const (
 	StageKey      = attribute.Key("venn.codec.stage")
 	TrialKey      = attribute.Key("venn.codec.trial")
 	CodecOpKey    = attribute.Key("venn.codec.op")
+	TriggerKey    = attribute.Key("venn.spill.trigger")
+	TriggerAlgKey = attribute.Key("venn.spill.trigger_algorithm")
+)
+
+// The values of venn.spill.trigger: what made a spill of a run.
+const (
+	// TriggerOwn is a reservation of the run's own Ingest.
+	TriggerOwn = "own"
+	// TriggerOther is a reservation of another run's, in any phase.
+	TriggerOther = "other"
+	// TriggerSeal is the run's own Seal: the spill of what it still held,
+	// or a reservation of its merges.
+	TriggerSeal = "seal"
+	// TriggerClassify is a reservation of the run's own Classify.
+	TriggerClassify = "classify"
 )
 
 // The values of disk.io.direction, venn.io.pattern and venn.fs.operation.
@@ -180,6 +195,13 @@ type RunEnd struct {
 	// the files it created, in every phase.
 	IO    [2]uint64
 	Files uint64
+	// The run's own memory and files at their most, and its memory summed
+	// over time, in byte-seconds, from its creation.
+	MemoryPeak, DiskPeak int64
+	MemoryUsage          float64
+	// The mean number of other runs active during each phase: ingest,
+	// seal, classify.
+	Concurrency [3]float64
 }
 
 // IO is what a run's calls to its files did in one phase since the last
@@ -298,13 +320,21 @@ type Instruments struct {
 	// The codec.
 	codecBytes metric.Int64Counter
 	codecTime  metric.Float64Counter
+
+	// Memory, disk and other runs.
+	spills         metric.Int64Counter
+	memoryGranted  metric.Float64Histogram
+	runMemoryPeak  metric.Int64Histogram
+	runMemoryUsage metric.Float64Histogram
+	runDiskPeak    metric.Int64Histogram
+	runConcurrency metric.Float64Histogram
 }
 
 // New creates the sidecar's synchronous instruments on a meter of mp.
 // Observe adds the observable ones once their sources exist.
 func New(mp metric.MeterProvider) (*Instruments, error) {
 	in := &Instruments{meter: mp.Meter(ScopeName)}
-	var errs [38]error
+	var errs [44]error
 	in.runCreated, errs[0] = in.meter.Int64Counter("venn.run.created",
 		metric.WithUnit("{run}"), metric.WithDescription("Runs created."))
 	in.runEnded, errs[1] = in.meter.Int64Counter("venn.run.ended",
@@ -381,6 +411,18 @@ func New(mp metric.MeterProvider) (*Instruments, error) {
 		metric.WithUnit("By"), metric.WithDescription("Bytes of run files' blocks a codec encoded, by codec, stage and trial: in, their records; out, what each block stores, or with a trial would store. Counted per block and flushed per file."))
 	in.codecTime, errs[37] = in.meter.Float64Counter("venn.codec.time",
 		metric.WithUnit("s"), metric.WithDescription("Time encoding and decoding run files' blocks, by codec, operation and trial. Flushed per file, and per task for decoding."))
+	in.spills, errs[38] = in.meter.Int64Counter("venn.memory.spills",
+		metric.WithUnit("{spill}"), metric.WithDescription("Spills of runs, by the algorithm of the run spilled, what made the spill, and the algorithm of the run whose reservation made it."))
+	in.memoryGranted, errs[39] = Float64Histogram(in.meter, "venn.classify.memory.granted", "1",
+		"The memory each Classify planned for its workers and their read buffers, over what it would have if no other run held memory, when planned.")
+	in.runMemoryPeak, errs[40] = Int64Histogram(in.meter, "venn.run.memory.peak", "By",
+		"The most memory each run had reserved at once, at its end.")
+	in.runMemoryUsage, errs[41] = Float64Histogram(in.meter, "venn.run.memory.usage", "By.s",
+		"The memory each run had reserved, summed over time from its creation, at its end.")
+	in.runDiskPeak, errs[42] = Int64Histogram(in.meter, "venn.run.disk.peak", "By",
+		"The most bytes each run's files held at once, at its end.")
+	in.runConcurrency, errs[43] = Float64Histogram(in.meter, "venn.run.concurrency", "{run}",
+		"The mean number of other runs active during each phase of each run, weighted by time, at its end.")
 	if err := errors.Join(errs[:]...); err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}
@@ -497,7 +539,9 @@ func (in *Instruments) Workers(ctx context.Context, delta int64) {
 }
 
 // RecordRunEnd records what a run measured, at its end: the end of its first
-// Classify that ended OK. It is called once per run.
+// Classify that ended OK. venn.run.data, venn.run.duration, venn.run.io,
+// venn.run.files, venn.run.memory.peak, venn.run.memory.usage,
+// venn.run.disk.peak and venn.run.concurrency. It is called once per run.
 func (in *Instruments) RecordRunEnd(ctx context.Context, f Final, e RunEnd) {
 	in.runData.Record(ctx, clamp(e.Data), f.attrs())
 	for _, p := range [...]struct {
@@ -510,6 +554,27 @@ func (in *Instruments) RecordRunEnd(ctx context.Context, f Final, e RunEnd) {
 		in.runIO.Record(ctx, clamp(n), f.attrs(DirectionKey.String(directions[dir])))
 	}
 	in.runFiles.Record(ctx, clamp(e.Files), f.attrs())
+	in.runMemoryPeak.Record(ctx, max(e.MemoryPeak, 0), f.attrs())
+	in.runMemoryUsage.Record(ctx, max(e.MemoryUsage, 0), f.attrs())
+	in.runDiskPeak.Record(ctx, max(e.DiskPeak, 0), f.attrs())
+	for i, phase := range [...]string{PhaseIngest, PhaseSeal, PhaseClassify} {
+		in.runConcurrency.Record(ctx, max(e.Concurrency[i], 0), f.attrs(PhaseKey.String(phase)))
+	}
+}
+
+// Spilled counts one spill of a run r in venn.memory.spills: trigger is
+// what made it, one of the Trigger constants, and by the algorithm of the
+// run whose reservation made it, empty if no run's did. It is called once
+// per spill.
+func (in *Instruments) Spilled(ctx context.Context, r Run, trigger, by string) {
+	in.spills.Add(ctx, 1, r.attrs(TriggerKey.String(trigger), TriggerAlgKey.String(by)))
+}
+
+// MemoryGranted records, in venn.classify.memory.granted, the memory a
+// Classify of r planned over what it would have if no other run held
+// memory. It is called once per Classify, when planned.
+func (in *Instruments) MemoryGranted(ctx context.Context, r Run, granted float64) {
+	in.memoryGranted.Record(ctx, granted, r.attrs())
 }
 
 // RecordIO adds what a run's calls to its files did in phase to venn.disk.io,

@@ -88,7 +88,7 @@ func (s *slab[T]) reset() { s.c, s.i = 0, 0 }
 // Every byte the emitter holds is reserved from the pool: the arena, the
 // structs, and the slices of results and values.
 type emitter struct {
-	pool  *mem.Pool
+	pool  mem.Reserver
 	ctx   context.Context
 	f     Filter
 	limit int64
@@ -136,7 +136,7 @@ type emitter struct {
 
 // newEmitter returns an emitter that starts with prepaid bytes, which the
 // caller reserved and the emitter releases.
-func newEmitter(pool *mem.Pool, f Filter, limit int64, sends chan<- sendRequest, prepaid int64) *emitter {
+func newEmitter(pool mem.Reserver, f Filter, limit int64, sends chan<- sendRequest, prepaid int64) *emitter {
 	return &emitter{
 		pool: pool, f: f, limit: limit, sends: sends, sent: make(chan error, 1),
 		keep: prepaid, reserved: prepaid, credit: prepaid,

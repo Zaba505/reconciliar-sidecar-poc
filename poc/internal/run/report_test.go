@@ -461,11 +461,19 @@ func TestReport_Seal_and_Classify(t *testing.T) {
 		data.StreamsMaxConcurrent = 2 // the stream abandoned isn't counted
 		data.SidesOverlap = 0         // the right side began once the left had ended
 		checkNeeds(t, sealed.GetReport().GetNeedBytes(), needsOf(data, records, reportParallelism, reportBatch))
+		// The run's own memory at its most: while it ingested, its blocks,
+		// key sample and streams' messages; while it sealed, its blocks and
+		// key sample, which it still holds the blocks of. A run alone, in
+		// memory: no spills, no files, and no other run.
+		ingestPeak, sealPeak := sealed.GetReport().GetIngest().GetMemoryPeakBytes(), sealed.GetReport().GetSeal().GetMemoryPeakBytes()
+		if held := uint64(r.acct.Used()); held == 0 || sealPeak < held || ingestPeak < sealPeak || ingestPeak > uint64(e.pool.Peak()) {
+			t.Errorf("memory peaks %d at ingest and %d at Seal, holding %d after, the pool's peak %d; want the run's own, the most it held", ingestPeak, sealPeak, held, e.pool.Peak())
+		}
 		want := &vennv1.SealReport{
 			Data:      data,
 			NeedBytes: sealed.GetReport().GetNeedBytes(),
-			Ingest:    &vennv1.Usage{WallSeconds: 4},
-			Seal:      &vennv1.Usage{WallSeconds: 0}, // nothing to write, so no time passes
+			Ingest:    &vennv1.Usage{WallSeconds: 4, MemoryPeakBytes: ingestPeak},
+			Seal:      &vennv1.Usage{WallSeconds: 0, MemoryPeakBytes: sealPeak}, // nothing to write, so no time passes
 			Sidecar:   wantSidecar(),
 			// The bubble's clock stands still while blocks are sorted, and
 			// the run neither spilled nor merged.

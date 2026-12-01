@@ -85,7 +85,7 @@ func (s *envSpill) SpillSize() int64 {
 	}
 	return s.buf.SpillSize()
 }
-func (s *envSpill) Spill() error { return s.buf.Spill((*env)(s).write) }
+func (s *envSpill) Spill(*mem.Account) error { return s.buf.Spill((*env)(s).write) }
 
 func (e *env) write(size int64, m *merge.Merger) (*spill.File, error) {
 	w, err := spill.Create(e.fsys, filepath.Join(e.dir, fmt.Sprintf("%06d.run", e.seq.Add(1))), e.wbuf, e.enc)
@@ -905,7 +905,7 @@ func TestRun_reports_what_limited_its_workers(t *testing.T) {
 			opts := e.options(tt.parallelism, tt.batch)
 			opts.MaxMatchBytes = tt.maxMatch
 			var planned []string
-			opts.Planned = func(_ context.Context, workers int, limit Limit) {
+			opts.Planned = func(_ context.Context, workers int, limit Limit, _ float64) {
 				planned = append(planned, fmt.Sprintf("%d %s", workers, limit))
 			}
 			batches, st, err := e.join(t.Context(), opts)

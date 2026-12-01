@@ -512,8 +512,8 @@ type spillable struct {
 	s *spiller
 }
 
-func (s spillable) SpillSize() int64 { return s.b.SpillSize() }
-func (s spillable) Spill() error     { return s.b.Spill(s.s.write) }
+func (s spillable) SpillSize() int64         { return s.b.SpillSize() }
+func (s spillable) Spill(*mem.Account) error { return s.b.Spill(s.s.write) }
 
 // sliceSrc is a merge.Source of whole records in memory.
 type sliceSrc struct {

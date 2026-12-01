@@ -134,8 +134,9 @@ type Options struct {
 	// with 1, and stops, with -1.
 	Workers func(ctx context.Context, delta int64)
 	// Planned, if not nil, is told once Run has planned its workers: how
-	// many will run, and what kept them below Parallelism, if anything.
-	Planned func(ctx context.Context, workers int, limit Limit)
+	// many will run, what kept them below Parallelism, if anything, and the
+	// memory they were granted over what they wanted (Stats.Granted).
+	Planned func(ctx context.Context, workers int, limit Limit, granted float64)
 	// Sent, if not nil, is told at the end of each of Run's tasks, whether
 	// it failed or not, the encoded bytes of the batches it sent, if any.
 	// Each worker calls it on its own goroutine, so it must be safe for
@@ -191,6 +192,11 @@ type Stats struct {
 	Streamed       int64 // one-sided keys too large for a Match, streamed
 	MaxMatch       int64
 	Limit          Limit // what kept Workers below Parallelism
+	// Granted is the memory the plan took for its workers and their read
+	// buffers, over what it would have taken if no other run held memory:
+	// 1 for a Join that got what it wanted, and below 1 for one that other
+	// runs left short.
+	Granted float64
 	// The results' totals, counted before the filter. Set only when Run
 	// returns no error.
 	Results measure.Results
@@ -214,6 +220,14 @@ func (st Stats) Diagnostics() map[string]float64 {
 		"sort_merge.streamed_keys":       float64(st.Streamed),
 		"sort_merge.max_match_bytes":     float64(st.MaxMatch),
 	}
+}
+
+// granted returns got over wanted, at most 1: 1 if nothing was wanted.
+func granted(got, wanted int64) float64 {
+	if wanted <= 0 || got >= wanted {
+		return 1
+	}
+	return float64(got) / float64(wanted)
 }
 
 // task is fences lo to hi-1, merged by one worker.
@@ -272,17 +286,28 @@ func maxWorkers(limit int64, want int, maxMatch, batch int64) int {
 // quarter of the budget. The floor lets a Join run while other runs hold
 // memory, at the risk of running out if every worker meets a Match of the
 // largest size at once.
-func readBudget(pool *mem.Pool, workers int, maxMatch, batch int64) int64 {
-	limit := pool.Limit()
-	free := pool.Free() - int64(workers)*workerBytes(maxMatch, batch) - limit/8
+func readBudget(pool mem.Reserver, workers int, maxMatch, batch int64) int64 {
+	return readBudgetOf(pool.Limit(), pool.Free(), workers, maxMatch, batch)
+}
+
+// readBudgetOf is readBudget, under a budget of limit bytes of which a
+// reservation could have free.
+func readBudgetOf(limit, free int64, workers int, maxMatch, batch int64) int64 {
+	free -= int64(workers)*workerBytes(maxMatch, batch) + limit/8
 	return min(max(free, limit/4), limit*readSharePct/100)
 }
 
 // readBuffer returns the size of a read buffer when workers workers each
 // read files files, and each takes dec bytes besides to decode their
 // blocks.
-func readBuffer(pool *mem.Pool, workers, files int, dec, maxMatch, batch int64) int {
-	return int(min((readBudget(pool, workers, maxMatch, batch)-int64(workers)*dec)/int64(workers*files), maxReadBuf)) &^ (spill.Align - 1)
+func readBuffer(pool mem.Reserver, workers, files int, dec, maxMatch, batch int64) int {
+	return readBufferOf(pool.Limit(), pool.Free(), workers, files, dec, maxMatch, batch)
+}
+
+// readBufferOf is readBuffer, under a budget of limit bytes of which a
+// reservation could have free.
+func readBufferOf(limit, free int64, workers, files int, dec, maxMatch, batch int64) int {
+	return int(min((readBudgetOf(limit, free, workers, maxMatch, batch)-int64(workers)*dec)/int64(workers*files), maxReadBuf)) &^ (spill.Align - 1)
 }
 
 // Run streams the full outer join of buf, which is sealed, and sends the
@@ -304,7 +329,7 @@ func readBuffer(pool *mem.Pool, workers, files int, dec, maxMatch, batch int64) 
 // send, a *HotKeyError, or ErrControlTotals. When tasks fail, the error is
 // that of the first of them in the plan, so it doesn't depend on which
 // worker got there first.
-func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer, opts Options, send func(*vennv1.ClassifyResponse) error) (Stats, error) {
+func Run(ctx context.Context, pool mem.Reserver, fsys humus.FS, buf *buffer.Buffer, opts Options, send func(*vennv1.ClassifyResponse) error) (Stats, error) {
 	batch := opts.OutputBatchBytes
 	maxMatch := MaxMatch(pool.Limit(), opts)
 	want := maxWorkers(pool.Limit(), max(opts.Parallelism, 1), maxMatch, batch)
@@ -363,9 +388,18 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 	}()
 	var opens spill.IO
 	defer opens.Flush(opts.IO)
+	// What the Classify wanted: the plan it would make if no other run held
+	// memory. What it was granted is the plan it makes.
+	wanted := workers
+	var wantedRead int64
 	if len(files) > 0 && workers > 0 {
 		least := max(minReadBuf, spill.MinBuffer(files))
 		dec := spill.DecoderBytes(files)
+		alone := pool.FreeAlone()
+		for wanted > 1 && readBufferOf(pool.Limit(), alone, wanted, len(files), dec, maxMatch, batch) < max(goodReadBuf, least) {
+			wanted--
+		}
+		wantedRead = int64(wanted) * (int64(len(files))*int64(readBufferOf(pool.Limit(), alone, wanted, len(files), dec, maxMatch, batch)) + dec)
 		for workers > 1 && readBuffer(pool, workers, len(files), dec, maxMatch, batch) < max(goodReadBuf, least) {
 			workers--
 			limit = LimitReadBuffer
@@ -396,8 +430,10 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 		reserved -= extra
 	}
 	st.Workers, st.Limit = workers, limit
+	perWorker := batch + workerBytes(maxMatch, batch)
+	st.Granted = granted(int64(workers)*perWorker+st.ReadBytes, int64(wanted)*perWorker+wantedRead)
 	if opts.Planned != nil {
-		opts.Planned(ctx, workers, limit)
+		opts.Planned(ctx, workers, limit, st.Granted)
 	}
 	if opts.ReadStreams != nil {
 		opts.ReadStreams(ctx, len(files)*workers)
@@ -572,7 +608,7 @@ func (s *schedule) done(i int, err error) {
 // worker merges tasks, one after another, into its emitter. Its methods run
 // on its goroutine.
 type worker struct {
-	pool     *mem.Pool
+	pool     mem.Reserver
 	ctx      context.Context // of the task in progress
 	snap     *buffer.Snapshot
 	files    []*spill.File

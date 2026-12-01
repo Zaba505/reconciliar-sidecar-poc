@@ -69,7 +69,7 @@ type Observer interface {
 
 // Buffer is a run's records. It is safe for concurrent use.
 type Buffer struct {
-	pool      *mem.Pool
+	pool      mem.Reserver // the run's Account, or the pool
 	blockSize int
 	obs       Observer // or nil
 
@@ -94,12 +94,13 @@ type Buffer struct {
 	freed  bool          // guarded by mu
 }
 
-// New returns an empty Buffer whose blocks reserve their memory from pool.
-func New(pool *mem.Pool) *Buffer { return NewObserved(pool, nil) }
+// New returns an empty Buffer whose blocks reserve their memory from pool:
+// the run's Account of the pool, or the pool itself.
+func New(pool mem.Reserver) *Buffer { return NewObserved(pool, nil) }
 
 // NewObserved is New, telling obs, unless it is nil, what the buffer's
 // sorting and spills take.
-func NewObserved(pool *mem.Pool, obs Observer) *Buffer {
+func NewObserved(pool mem.Reserver, obs Observer) *Buffer {
 	b := &Buffer{pool: pool, blockSize: BlockSize(pool.Limit()), obs: obs}
 	if int64(b.blockSize)+blockOverhead < spill.MaxFileBytes {
 		panic("buffer: a block holds less than a File")
