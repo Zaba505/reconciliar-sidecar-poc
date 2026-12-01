@@ -4,14 +4,14 @@
 // A run is OPEN until it is sealed (SEALED) or an ingest stream that had
 // records accepted fails (FAILED). The state is guarded by a per-run
 // mutex. Deleting a run cancels the contexts of its open streams, and of
-// a Join in progress, with ErrAborted, so that they end.
+// a Classify in progress, with ErrAborted, so that they end.
 //
 // Each run is one Spillable of the pool: a spill writes everything the run
 // holds in memory as one sorted run file, at runs/<run_id>/<seq>.run in the
 // data directory, through the Manager's one aligned write buffer. Seal
 // writes what a run that spilled still holds in memory as its last file,
-// and merges files if there are too many for a Join to read at once; a
-// run that never spilled stays in memory. A Join never writes, unless the
+// and merges files if there are too many for a Classify to read at once;
+// a run that never spilled stays in memory. A Classify never writes, unless the
 // pool needs the memory of a run it is about to read and spills it.
 package run
 
@@ -31,7 +31,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/z5labs/humus"
 
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/buffer"
 	"poc/internal/join"
 	"poc/internal/mem"
@@ -42,13 +42,13 @@ import (
 
 // Error is a failure with a reason of the API's (§6.4).
 type Error struct {
-	Reason reconv1.ErrorReason
+	Reason vennv1.ErrorReason
 	Detail string
 }
 
 func (e *Error) Error() string { return e.Detail }
 
-func errorf(reason reconv1.ErrorReason, format string, args ...any) *Error {
+func errorf(reason vennv1.ErrorReason, format string, args ...any) *Error {
 	return &Error{Reason: reason, Detail: fmt.Sprintf(format, args...)}
 }
 
@@ -57,11 +57,11 @@ var ErrAborted = errors.New("the run was deleted")
 
 // ParseID returns the run ID id holds, or an INVALID_REQUEST Error unless
 // it is a UUIDv7 in canonical lowercase form.
-func ParseID(id *reconv1.RunId) (string, error) {
+func ParseID(id *vennv1.RunId) (string, error) {
 	s := id.GetValue()
 	u, err := uuid.Parse(s)
 	if err != nil || u.Version() != 7 || u.Variant() != uuid.RFC4122 || u.String() != s {
-		return "", errorf(reconv1.ErrorReason_ERROR_REASON_INVALID_REQUEST, "run_id is not a UUIDv7 in canonical lowercase form")
+		return "", errorf(vennv1.ErrorReason_ERROR_REASON_INVALID_REQUEST, "run_id is not a UUIDv7 in canonical lowercase form")
 	}
 	return s, nil
 }
@@ -70,7 +70,6 @@ func ParseID(id *reconv1.RunId) (string, error) {
 type Config struct {
 	DataDir          string
 	MaxRuns          int
-	MaxBuckets       uint32
 	OutputBatchBytes int64
 	JoinParallelism  int
 	MaxMatchBytes    int64        // 0 means a worker's share of the budget
@@ -134,13 +133,8 @@ func (m *Manager) spillable() []mem.Spillable {
 	return out
 }
 
-// Create creates an OPEN run and returns its ID. buckets is the run's
-// bucket_count, which is checked against the maximum and then ignored:
-// records are sorted, not partitioned.
-func (m *Manager) Create(buckets uint32) (string, error) {
-	if buckets < 1 || buckets > m.cfg.MaxBuckets {
-		return "", errorf(reconv1.ErrorReason_ERROR_REASON_INVALID_REQUEST, "bucket_count %d is outside 1 to %d", buckets, m.cfg.MaxBuckets)
-	}
+// Create creates an OPEN run and returns its ID.
+func (m *Manager) Create() (string, error) {
 	u, err := uuid.NewV7()
 	if err != nil {
 		return "", err
@@ -157,7 +151,7 @@ func (m *Manager) Create(buckets uint32) (string, error) {
 	m.mu.Lock()
 	if len(m.runs) >= m.cfg.MaxRuns {
 		m.mu.Unlock()
-		return "", errorf(reconv1.ErrorReason_ERROR_REASON_TOO_MANY_RUNS, "%d runs exist, the most RECON_MAX_RUNS allows", len(m.runs))
+		return "", errorf(vennv1.ErrorReason_ERROR_REASON_TOO_MANY_RUNS, "%d runs exist, the most VENN_MAX_RUNS allows", len(m.runs))
 	}
 	m.runs[id] = r
 	m.mu.Unlock()
@@ -182,7 +176,7 @@ func (m *Manager) Get(id string) (*Run, error) {
 }
 
 func errNotFound() *Error {
-	return errorf(reconv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND, "no such run")
+	return errorf(vennv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND, "no such run")
 }
 
 // Delete deletes the run with id, if there is one: it aborts the run's
@@ -259,17 +253,17 @@ type Run struct {
 
 	sealMu sync.Mutex // held while Seal writes
 
-	mu         sync.Mutex
-	state      State
-	deleted    bool
-	cancels    map[int]context.CancelCauseFunc // of the contexts from WithContext
-	nextCancel int
-	streams    int  // open ingest streams
-	sealing    bool // Seal is writing
-	committed  uint32
-	totals     [2]sideTotals
-	sealed     *reconv1.SealRunResponse
-	joining    bool
+	mu          sync.Mutex
+	state       State
+	deleted     bool
+	cancels     map[int]context.CancelCauseFunc // of the contexts from WithContext
+	nextCancel  int
+	streams     int  // open ingest streams
+	sealing     bool // Seal is writing
+	committed   uint32
+	totals      [2]sideTotals
+	sealed      *vennv1.SealRunResponse
+	classifying bool
 }
 
 // WithContext returns a context derived from parent that is also
@@ -303,13 +297,13 @@ func (r *Run) stateErr(want State) error {
 	case r.state == want && !(want == Open && r.sealing):
 		return nil
 	case r.state == Failed:
-		return errorf(reconv1.ErrorReason_ERROR_REASON_RUN_FAILED, "the run failed; delete it and rerun")
+		return errorf(vennv1.ErrorReason_ERROR_REASON_RUN_FAILED, "the run failed; delete it and rerun")
 	case r.state == Open && r.sealing && want == Open:
-		return errorf(reconv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE, "the run is being sealed")
+		return errorf(vennv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE, "the run is being sealed")
 	case r.state == Open:
-		return errorf(reconv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE, "the run is not sealed")
+		return errorf(vennv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE, "the run is not sealed")
 	default:
-		return errorf(reconv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE, "the run is sealed")
+		return errorf(vennv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE, "the run is sealed")
 	}
 }
 
@@ -325,15 +319,15 @@ func (r *Run) remove() error {
 	for _, cancel := range r.cancels {
 		cancel(ErrAborted)
 	}
-	joining := r.joining
+	classifying := r.classifying
 	r.mu.Unlock()
 
 	r.files.Lock()
 	defer r.files.Unlock()
-	// A Join still reads the buffer until it sees the abort, so it frees it
-	// when it ends. Otherwise the pool would credit memory the Join still
-	// holds.
-	if !joining {
+	// A Classify still reads the buffer until it sees the abort, so it
+	// frees it when it ends. Otherwise the pool would credit memory the
+	// Classify still holds.
+	if !classifying {
 		r.buf.Free()
 	}
 	if err := r.m.fsys.RemoveAll(r.dir); err != nil {
@@ -464,7 +458,7 @@ func (r *Run) BeginIngest() (*Ingest, error) {
 
 // Append appends one message's records to side. size is the decoded
 // message's size, which is reserved while its records are copied.
-func (in *Ingest) Append(side record.Side, records []*reconv1.Record, size int64) error {
+func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64) error {
 	r := in.r
 	r.mu.Lock()
 	err := r.stateErr(Open)
@@ -497,7 +491,7 @@ func (in *Ingest) Append(side record.Side, records []*reconv1.Record, size int64
 	case errors.Is(err, buffer.ErrFreed):
 		return ErrAborted
 	case errors.Is(err, buffer.ErrSealed):
-		return errorf(reconv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE, "the run is sealed")
+		return errorf(vennv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE, "the run is sealed")
 	case err != nil:
 		in.failOnDisk(err)
 		return err
@@ -554,10 +548,10 @@ func (in *Ingest) Abandon() {
 // returns the same totals.
 //
 // A run that spilled writes the records it still holds in memory as its
-// last file, and merges files if a Join couldn't read them all at once.
+// last file, and merges files if a Classify couldn't read them all at once.
 // If that fails, the run stays OPEN, with every record it had, and Seal
 // may be called again.
-func (r *Run) Seal() (*reconv1.SealRunResponse, error) {
+func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 	r.sealMu.Lock()
 	defer r.sealMu.Unlock()
 	r.mu.Lock()
@@ -571,7 +565,7 @@ func (r *Run) Seal() (*reconv1.SealRunResponse, error) {
 	}
 	if r.streams > 0 {
 		defer r.mu.Unlock()
-		return nil, errorf(reconv1.ErrorReason_ERROR_REASON_INGEST_IN_PROGRESS, "%d ingest streams are open", r.streams)
+		return nil, errorf(vennv1.ErrorReason_ERROR_REASON_INGEST_IN_PROGRESS, "%d ingest streams are open", r.streams)
 	}
 	r.sealing = true
 	r.mu.Unlock()
@@ -591,22 +585,22 @@ func (r *Run) Seal() (*reconv1.SealRunResponse, error) {
 	}
 	files := r.buf.Files()
 	r.m.log.Info("run sealed",
-		"recon.run_id", r.id,
-		"recon.run_files", len(files),
-		"recon.spills", r.spills.Load(),
-		"recon.merges", merged.Merges,
-		"recon.merge_bytes", merged.Bytes,
-		"recon.merges_skipped", merged.Skipped,
-		"recon.spill_codec", r.m.format.Codec.String(),
-		"recon.spill_raw_bytes", r.spillRaw.Load(),
-		"recon.spill_file_bytes", r.spillBytes.Load(),
-		"recon.spill_seconds", time.Duration(r.spillNanos.Load()).Seconds(),
-		"recon.seal_seconds", time.Since(start).Seconds(),
+		"venn.run_id", r.id,
+		"venn.run_files", len(files),
+		"venn.spills", r.spills.Load(),
+		"venn.merges", merged.Merges,
+		"venn.merge_bytes", merged.Bytes,
+		"venn.merges_skipped", merged.Skipped,
+		"venn.spill_codec", r.m.format.Codec.String(),
+		"venn.spill_raw_bytes", r.spillRaw.Load(),
+		"venn.spill_file_bytes", r.spillBytes.Load(),
+		"venn.spill_seconds", time.Duration(r.spillNanos.Load()).Seconds(),
+		"venn.seal_seconds", time.Since(start).Seconds(),
 	)
 	r.state = Sealed
-	r.sealed = &reconv1.SealRunResponse{
-		Left:             &reconv1.SideTotals{Records: r.totals[record.Left].records, EmptyKeyRecords: r.totals[record.Left].empty},
-		Right:            &reconv1.SideTotals{Records: r.totals[record.Right].records, EmptyKeyRecords: r.totals[record.Right].empty},
+	r.sealed = &vennv1.SealRunResponse{
+		Left:             &vennv1.SideTotals{Records: r.totals[record.Left].records, EmptyKeyRecords: r.totals[record.Left].empty},
+		Right:            &vennv1.SideTotals{Records: r.totals[record.Right].records, EmptyKeyRecords: r.totals[record.Right].empty},
 		CommittedIngests: r.committed,
 	}
 	return r.sealed, nil
@@ -635,7 +629,8 @@ func (r *Run) seal() (join.MergeStats, error) {
 	return join.Compact(ctx, r.m.pool, r.m.fsys, r.buf, runFiles{r}, r.joinOptions(join.Filter{}, [2]uint64{}))
 }
 
-// joinOptions returns the options of a Join of the run, or of a merge.
+// joinOptions returns the options of the join of a Classify of the run,
+// or of a merge.
 func (r *Run) joinOptions(filter join.Filter, totals [2]uint64) join.Options {
 	return join.Options{
 		Filter:           filter,
@@ -646,24 +641,25 @@ func (r *Run) joinOptions(filter join.Filter, totals [2]uint64) join.Options {
 	}
 }
 
-// Join streams the full outer join of a SEALED run to send. Only one Join
-// runs at a time. Deleting the run ends it with ErrAborted.
-func (r *Run) Join(ctx context.Context, filter join.Filter, send func(*reconv1.JoinResponse) error) error {
+// Classify streams the results of a SEALED run to send: the full outer
+// join of its sides. Only one Classify runs at a time. Deleting the run
+// ends it with ErrAborted.
+func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv1.ClassifyResponse) error) error {
 	r.mu.Lock()
 	if err := r.stateErr(Sealed); err != nil {
 		r.mu.Unlock()
 		return err
 	}
-	if r.joining {
+	if r.classifying {
 		r.mu.Unlock()
-		return errorf(reconv1.ErrorReason_ERROR_REASON_JOIN_IN_PROGRESS, "another Join of the run is in progress")
+		return errorf(vennv1.ErrorReason_ERROR_REASON_CLASSIFY_IN_PROGRESS, "another Classify of the run is in progress")
 	}
-	r.joining = true
+	r.classifying = true
 	totals := [2]uint64{r.totals[record.Left].records, r.totals[record.Right].records}
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
-		r.joining = false
+		r.classifying = false
 		deleted := r.deleted
 		r.mu.Unlock()
 		if deleted {
@@ -678,22 +674,22 @@ func (r *Run) Join(ctx context.Context, filter join.Filter, send func(*reconv1.J
 	if err != nil {
 		return err
 	}
-	r.m.log.InfoContext(ctx, "join finished",
-		"recon.run_id", r.id,
-		"recon.join_files", stats.Files,
-		"recon.join_blocks", stats.Blocks,
-		"recon.join_workers", stats.Workers,
-		"recon.join_tasks", stats.Tasks,
-		"recon.join_read_buffer_bytes", stats.ReadBuffer,
-		"recon.join_reads", stats.Reads,
-		"recon.join_bytes_read", stats.BytesRead,
-		"recon.join_batches", stats.Batches,
-		"recon.join_streamed_keys", stats.Streamed,
-		"recon.join_seconds", time.Since(start).Seconds(),
-		"recon.max_match_bytes", stats.MaxMatch,
-		"recon.pool_peak_bytes", r.m.pool.Peak(),
-		"recon.go_peak_bytes", goPeak(),
-		"recon.disk_peak_bytes", r.m.disk.Peak(),
+	r.m.log.InfoContext(ctx, "classify finished",
+		"venn.run_id", r.id,
+		"venn.join_files", stats.Files,
+		"venn.join_blocks", stats.Blocks,
+		"venn.join_workers", stats.Workers,
+		"venn.join_tasks", stats.Tasks,
+		"venn.join_read_buffer_bytes", stats.ReadBuffer,
+		"venn.join_reads", stats.Reads,
+		"venn.join_bytes_read", stats.BytesRead,
+		"venn.join_batches", stats.Batches,
+		"venn.join_streamed_keys", stats.Streamed,
+		"venn.join_seconds", time.Since(start).Seconds(),
+		"venn.max_match_bytes", stats.MaxMatch,
+		"venn.pool_peak_bytes", r.m.pool.Peak(),
+		"venn.go_peak_bytes", goPeak(),
+		"venn.disk_peak_bytes", r.m.disk.Peak(),
 	)
 	return nil
 }

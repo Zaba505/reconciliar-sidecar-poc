@@ -12,7 +12,7 @@ import (
 
 func TestReadSettings_defaults(t *testing.T) {
 	e := newTestEnv(t)
-	cfg, err := readSettings(t.Context(), e.setup(t, e.with(map[string]string{"RECON_DISK_LIMIT_BYTES": ""})), e.cgroup)
+	cfg, err := readSettings(t.Context(), e.setup(t, e.with(map[string]string{"VENN_DISK_LIMIT_BYTES": ""})), e.cgroup)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,6 @@ func TestReadSettings_defaults(t *testing.T) {
 		name      string
 		got, want int64
 	}{
-		{"MaxBuckets", int64(cfg.MaxBuckets), 4096},
 		{"MaxRuns", int64(cfg.MaxRuns), 8},
 		{"MaxRecvMessageBytes", int64(cfg.MaxRecvMessageBytes), 16 << 20},
 		{"OutputBatchBytes", cfg.OutputBatchBytes, 1 << 20},
@@ -61,26 +60,24 @@ func TestReadSettings_defaults(t *testing.T) {
 func TestReadSettings_explicit_values(t *testing.T) {
 	e := newTestEnv(t)
 	cfg, err := readSettings(t.Context(), e.setup(t, e.with(map[string]string{
-		"RECON_LISTEN":                 ":7443",
-		"RECON_HEALTH_ADDR":            "127.0.0.1:9000",
-		"RECON_MAX_BUCKETS":            "64",
-		"RECON_MEMORY_LIMIT_BYTES":     "128MiB",
-		"RECON_DISK_LIMIT_BYTES":       "2GiB",
-		"RECON_JOIN_PARALLELISM":       "3",
-		"RECON_MAX_RUNS":               "2",
-		"RECON_MAX_RECV_MESSAGE_BYTES": "4194304",
-		"RECON_OUTPUT_BATCH_BYTES":     "64KiB",
-		"RECON_MAX_MATCH_BYTES":        "5MiB",
-		"RECON_SPILL_CODEC":            "zstd",
-		"RECON_LOG_KEYS":               "true",
+		"VENN_LISTEN":                 ":7443",
+		"VENN_HEALTH_ADDR":            "127.0.0.1:9000",
+		"VENN_MEMORY_LIMIT_BYTES":     "128MiB",
+		"VENN_DISK_LIMIT_BYTES":       "2GiB",
+		"VENN_JOIN_PARALLELISM":       "3",
+		"VENN_MAX_RUNS":               "2",
+		"VENN_MAX_RECV_MESSAGE_BYTES": "4194304",
+		"VENN_OUTPUT_BATCH_BYTES":     "64KiB",
+		"VENN_MAX_MATCH_BYTES":        "5MiB",
+		"VENN_SPILL_CODEC":            "zstd",
+		"VENN_LOG_KEYS":               "true",
 	})), e.cgroup)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := Settings{
 		HealthAddr:          "127.0.0.1:9000",
-		DataDir:             e.env["RECON_DATA_DIR"],
-		MaxBuckets:          64,
+		DataDir:             e.env["VENN_DATA_DIR"],
 		MemoryLimit:         128 << 20,
 		DiskLimit:           2 << 30,
 		JoinParallelism:     3,
@@ -107,11 +104,11 @@ func TestReadSettings_memory_limit_without_a_cgroup_limit(t *testing.T) {
 			cgroup := e.host.Path(file)
 
 			_, err := readSettings(t.Context(), e.setup(t, e.env), cgroup)
-			if got := failedNames(err); !slices.Equal(got, []string{"RECON_MEMORY_LIMIT_BYTES"}) {
-				t.Errorf("unset: failed variables = %q, want RECON_MEMORY_LIMIT_BYTES: %v", got, err)
+			if got := failedNames(err); !slices.Equal(got, []string{"VENN_MEMORY_LIMIT_BYTES"}) {
+				t.Errorf("unset: failed variables = %q, want VENN_MEMORY_LIMIT_BYTES: %v", got, err)
 			}
 
-			cfg, err := readSettings(t.Context(), e.setup(t, e.with(map[string]string{"RECON_MEMORY_LIMIT_BYTES": "8GiB"})), cgroup)
+			cfg, err := readSettings(t.Context(), e.setup(t, e.with(map[string]string{"VENN_MEMORY_LIMIT_BYTES": "8GiB"})), cgroup)
 			if err != nil {
 				t.Fatalf("set: %v", err)
 			}
@@ -128,38 +125,35 @@ func TestReadSettings_rejects_a_bad_value(t *testing.T) {
 		changes map[string]string // relative paths are made absolute on the host
 		wantVar string
 	}{
-		{"listen not host:port", map[string]string{"RECON_LISTEN": "7443"}, "RECON_LISTEN"},
-		{"cert file unset", map[string]string{"RECON_TLS_CERT_FILE": ""}, "RECON_TLS_CERT_FILE"},
-		{"cert file missing", map[string]string{"RECON_TLS_CERT_FILE": "tls/missing.pem"}, "RECON_TLS_CERT_FILE"},
-		{"key file unset", map[string]string{"RECON_TLS_KEY_FILE": ""}, "RECON_TLS_KEY_FILE"},
-		{"key file missing", map[string]string{"RECON_TLS_KEY_FILE": "tls/missing.pem"}, "RECON_TLS_KEY_FILE"},
-		{"key of another certificate", map[string]string{"RECON_TLS_KEY_FILE": "tls/other-key.pem"}, "RECON_TLS_KEY_FILE"},
-		{"cert not PEM", map[string]string{"RECON_TLS_CERT_FILE": "tls/not-a-cert.pem"}, "RECON_TLS_KEY_FILE"},
-		{"health addr not host:port", map[string]string{"RECON_HEALTH_ADDR": "8081"}, "RECON_HEALTH_ADDR"},
-		{"data dir missing", map[string]string{"RECON_DATA_DIR": "nope"}, "RECON_DATA_DIR"},
-		{"data dir is a file", map[string]string{"RECON_DATA_DIR": "tls/server.pem"}, "RECON_DATA_DIR"},
-		{"max buckets 0", map[string]string{"RECON_MAX_BUCKETS": "0"}, "RECON_MAX_BUCKETS"},
-		{"max buckets not a number", map[string]string{"RECON_MAX_BUCKETS": "many"}, "RECON_MAX_BUCKETS"},
-		{"max buckets above uint32", map[string]string{"RECON_MAX_BUCKETS": "4294967296"}, "RECON_MAX_BUCKETS"},
-		{"memory limit 0", map[string]string{"RECON_MEMORY_LIMIT_BYTES": "0"}, "RECON_MEMORY_LIMIT_BYTES"},
-		{"memory limit malformed", map[string]string{"RECON_MEMORY_LIMIT_BYTES": "1GB"}, "RECON_MEMORY_LIMIT_BYTES"},
-		{"memory limit above the cgroup's", map[string]string{"RECON_MEMORY_LIMIT_BYTES": "1025MiB"}, "RECON_MEMORY_LIMIT_BYTES"},
-		{"disk limit 0", map[string]string{"RECON_DISK_LIMIT_BYTES": "0"}, "RECON_DISK_LIMIT_BYTES"},
-		{"join parallelism 0", map[string]string{"RECON_JOIN_PARALLELISM": "0"}, "RECON_JOIN_PARALLELISM"},
-		{"max runs 0", map[string]string{"RECON_MAX_RUNS": "0"}, "RECON_MAX_RUNS"},
-		{"max recv 0", map[string]string{"RECON_MAX_RECV_MESSAGE_BYTES": "0"}, "RECON_MAX_RECV_MESSAGE_BYTES"},
-		{"output batch 0", map[string]string{"RECON_OUTPUT_BATCH_BYTES": "0B"}, "RECON_OUTPUT_BATCH_BYTES"},
-		{"max match negative", map[string]string{"RECON_MAX_MATCH_BYTES": "-1"}, "RECON_MAX_MATCH_BYTES"},
-		{"log keys not a bool", map[string]string{"RECON_LOG_KEYS": "maybe"}, "RECON_LOG_KEYS"},
-		{"spill codec unknown", map[string]string{"RECON_SPILL_CODEC": "lz4"}, "RECON_SPILL_CODEC"},
-		{"zstd under a small budget", map[string]string{"RECON_SPILL_CODEC": "zstd", "RECON_MEMORY_LIMIT_BYTES": "4MiB"}, "RECON_SPILL_CODEC"},
+		{"listen not host:port", map[string]string{"VENN_LISTEN": "7443"}, "VENN_LISTEN"},
+		{"cert file unset", map[string]string{"VENN_TLS_CERT_FILE": ""}, "VENN_TLS_CERT_FILE"},
+		{"cert file missing", map[string]string{"VENN_TLS_CERT_FILE": "tls/missing.pem"}, "VENN_TLS_CERT_FILE"},
+		{"key file unset", map[string]string{"VENN_TLS_KEY_FILE": ""}, "VENN_TLS_KEY_FILE"},
+		{"key file missing", map[string]string{"VENN_TLS_KEY_FILE": "tls/missing.pem"}, "VENN_TLS_KEY_FILE"},
+		{"key of another certificate", map[string]string{"VENN_TLS_KEY_FILE": "tls/other-key.pem"}, "VENN_TLS_KEY_FILE"},
+		{"cert not PEM", map[string]string{"VENN_TLS_CERT_FILE": "tls/not-a-cert.pem"}, "VENN_TLS_KEY_FILE"},
+		{"health addr not host:port", map[string]string{"VENN_HEALTH_ADDR": "8081"}, "VENN_HEALTH_ADDR"},
+		{"data dir missing", map[string]string{"VENN_DATA_DIR": "nope"}, "VENN_DATA_DIR"},
+		{"data dir is a file", map[string]string{"VENN_DATA_DIR": "tls/server.pem"}, "VENN_DATA_DIR"},
+		{"memory limit 0", map[string]string{"VENN_MEMORY_LIMIT_BYTES": "0"}, "VENN_MEMORY_LIMIT_BYTES"},
+		{"memory limit malformed", map[string]string{"VENN_MEMORY_LIMIT_BYTES": "1GB"}, "VENN_MEMORY_LIMIT_BYTES"},
+		{"memory limit above the cgroup's", map[string]string{"VENN_MEMORY_LIMIT_BYTES": "1025MiB"}, "VENN_MEMORY_LIMIT_BYTES"},
+		{"disk limit 0", map[string]string{"VENN_DISK_LIMIT_BYTES": "0"}, "VENN_DISK_LIMIT_BYTES"},
+		{"join parallelism 0", map[string]string{"VENN_JOIN_PARALLELISM": "0"}, "VENN_JOIN_PARALLELISM"},
+		{"max runs 0", map[string]string{"VENN_MAX_RUNS": "0"}, "VENN_MAX_RUNS"},
+		{"max recv 0", map[string]string{"VENN_MAX_RECV_MESSAGE_BYTES": "0"}, "VENN_MAX_RECV_MESSAGE_BYTES"},
+		{"output batch 0", map[string]string{"VENN_OUTPUT_BATCH_BYTES": "0B"}, "VENN_OUTPUT_BATCH_BYTES"},
+		{"max match negative", map[string]string{"VENN_MAX_MATCH_BYTES": "-1"}, "VENN_MAX_MATCH_BYTES"},
+		{"log keys not a bool", map[string]string{"VENN_LOG_KEYS": "maybe"}, "VENN_LOG_KEYS"},
+		{"spill codec unknown", map[string]string{"VENN_SPILL_CODEC": "lz4"}, "VENN_SPILL_CODEC"},
+		{"zstd under a small budget", map[string]string{"VENN_SPILL_CODEC": "zstd", "VENN_MEMORY_LIMIT_BYTES": "4MiB"}, "VENN_SPILL_CODEC"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			e := newTestEnv(t)
 			changes := map[string]string{}
 			for k, v := range c.changes {
-				if v != "" && (k == "RECON_TLS_CERT_FILE" || k == "RECON_TLS_KEY_FILE" || k == "RECON_DATA_DIR") {
+				if v != "" && (k == "VENN_TLS_CERT_FILE" || k == "VENN_TLS_KEY_FILE" || k == "VENN_DATA_DIR") {
 					v = e.host.Path(v)
 				}
 				changes[k] = v
@@ -175,13 +169,13 @@ func TestReadSettings_rejects_a_bad_value(t *testing.T) {
 func TestReadSettings_reports_every_bad_value(t *testing.T) {
 	e := newTestEnv(t)
 	_, err := readSettings(t.Context(), e.setup(t, e.with(map[string]string{
-		"RECON_MAX_BUCKETS": "0",
-		"RECON_MAX_RUNS":    "x",
-		"RECON_LISTEN":      "",
+		"VENN_MAX_MATCH_BYTES": "-1",
+		"VENN_MAX_RUNS":        "x",
+		"VENN_LISTEN":          "",
 	})), e.cgroup)
 	got := failedNames(err)
 	slices.Sort(got)
-	if want := []string{"RECON_MAX_BUCKETS", "RECON_MAX_RUNS"}; !slices.Equal(got, want) {
+	if want := []string{"VENN_MAX_MATCH_BYTES", "VENN_MAX_RUNS"}; !slices.Equal(got, want) {
 		t.Errorf("failed variables = %q, want %q: %v", got, want, err)
 	}
 }
@@ -191,7 +185,7 @@ func TestReadSettings_leaves_no_probe_file(t *testing.T) {
 	if _, err := readSettings(t.Context(), e.setup(t, e.env), e.cgroup); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := os.ReadDir(e.env["RECON_DATA_DIR"])
+	entries, err := os.ReadDir(e.env["VENN_DATA_DIR"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +204,7 @@ func TestDefaultDiskLimit(t *testing.T) {
 	}
 
 	_, err = defaultDiskLimit(t.Context(), e.host.Path("missing"))
-	if got := failedNames(err); !slices.Equal(got, []string{"RECON_DISK_LIMIT_BYTES"}) {
-		t.Errorf("missing dir: failed variables = %q, want [RECON_DISK_LIMIT_BYTES]: %v", got, err)
+	if got := failedNames(err); !slices.Equal(got, []string{"VENN_DISK_LIMIT_BYTES"}) {
+		t.Errorf("missing dir: failed variables = %q, want [VENN_DISK_LIMIT_BYTES]: %v", got, err)
 	}
 }

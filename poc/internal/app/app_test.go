@@ -16,7 +16,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 )
 
 func initForTest(cgroup string) func(context.Context, *humus.Setup) ([]humus.Service, error) {
@@ -34,7 +34,7 @@ func TestInit_serves_probes_and_the_API(t *testing.T) {
 		tel := humustest.NewTelemetry()
 		p, exit := humustest.Start(t, initForTest(e.cgroup),
 			humustest.WithApp(humus.WithHost(e.host.Host()), humus.WithTelemetry(tel.Builder())),
-			humustest.WithEnv(e.with(map[string]string{"RECON_LISTEN": ":7443"})),
+			humustest.WithEnv(e.with(map[string]string{"VENN_LISTEN": ":7443"})),
 		)
 		synctest.Wait()
 
@@ -56,8 +56,8 @@ func TestInit_serves_probes_and_the_API(t *testing.T) {
 			t.Errorf("data dir holds %d entries after startup, want it wiped", len(entries))
 		}
 
-		api := reconv1.NewReconcilerClient(grpcservertest.NewClient(t, e.host, "localhost:7443", e.ca.Pool()))
-		if _, err := api.CreateRun(t.Context(), &reconv1.CreateRunRequest{BucketCount: 1}); err != nil {
+		api := vennv1.NewVennClient(grpcservertest.NewClient(t, e.host, "localhost:7443", e.ca.Pool()))
+		if _, err := api.CreateRun(t.Context(), &vennv1.CreateRunRequest{}); err != nil {
 			t.Errorf("CreateRun over TLS: %v", err)
 		}
 
@@ -81,17 +81,17 @@ func TestInit_serves_probes_and_the_API(t *testing.T) {
 				return true
 			})
 			want := map[string]int64{
-				"recon.memory_limit_bytes": testCgroupLimit * 7 / 10,
-				"recon.disk_limit_bytes":   1 << 30,
-				"recon.max_buckets":        4096,
+				"venn.memory_limit_bytes": testCgroupLimit * 7 / 10,
+				"venn.disk_limit_bytes":   1 << 30,
+				"venn.max_runs":           8,
 			}
 			for k, v := range want {
 				if attrs[k] != v {
 					t.Errorf("%s = %d, want %d", k, attrs[k], v)
 				}
 			}
-			if attrs["recon.join_parallelism"] < 1 {
-				t.Errorf("recon.join_parallelism = %d, want at least 1", attrs["recon.join_parallelism"])
+			if attrs["venn.join_parallelism"] < 1 {
+				t.Errorf("venn.join_parallelism = %d, want at least 1", attrs["venn.join_parallelism"])
 			}
 		}
 		if !found {
@@ -105,7 +105,7 @@ func TestInit_a_bad_setting_exits_78(t *testing.T) {
 		e := newTestEnv(t)
 		_, exit := humustest.Start(t, initForTest(e.cgroup),
 			humustest.WithApp(humus.WithHost(e.host.Host()), humus.WithTelemetry(humustest.NewTelemetry().Builder())),
-			humustest.WithEnv(e.with(map[string]string{"RECON_MAX_BUCKETS": "0"})),
+			humustest.WithEnv(e.with(map[string]string{"VENN_MAX_RUNS": "0"})),
 		)
 		st := <-exit
 		if st.Code() != humus.ExitConfig {

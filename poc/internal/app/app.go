@@ -11,7 +11,7 @@ import (
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	"google.golang.org/grpc"
 
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/api"
 	"poc/internal/mem"
 	"poc/internal/run"
@@ -49,7 +49,6 @@ func initWith(ctx context.Context, s *humus.Setup, cgroupFile string) ([]humus.S
 	runs, err := run.NewManager(s.Host.FS, pool, spill.NewDisk(s.Host.FS, cfg.DiskLimit), run.Config{
 		DataDir:          cfg.DataDir,
 		MaxRuns:          cfg.MaxRuns,
-		MaxBuckets:       cfg.MaxBuckets,
 		OutputBatchBytes: cfg.OutputBatchBytes,
 		JoinParallelism:  cfg.JoinParallelism,
 		MaxMatchBytes:    cfg.MaxMatchBytes,
@@ -65,7 +64,7 @@ func initWith(ctx context.Context, s *humus.Setup, cgroupFile string) ([]humus.S
 	if err != nil {
 		return nil, err
 	}
-	reconv1.RegisterReconcilerServer(svc, api.New(runs))
+	vennv1.RegisterVennServer(svc, api.New(runs))
 
 	probes, err := grpchealth.NewService(s, grpchealth.Settings{Addr: cfg.HealthAddr})
 	if err != nil {
@@ -73,15 +72,14 @@ func initWith(ctx context.Context, s *humus.Setup, cgroupFile string) ([]humus.S
 	}
 
 	log.InfoContext(ctx, "effective limits",
-		"recon.memory_limit_bytes", cfg.MemoryLimit,
-		"recon.disk_limit_bytes", cfg.DiskLimit,
-		"recon.join_parallelism", cfg.JoinParallelism,
-		"recon.max_buckets", cfg.MaxBuckets,
-		"recon.max_runs", cfg.MaxRuns,
-		"recon.max_recv_message_bytes", cfg.MaxRecvMessageBytes,
-		"recon.output_batch_bytes", cfg.OutputBatchBytes,
-		"recon.max_match_bytes", cfg.MaxMatchBytes,
-		"recon.spill_codec", cfg.SpillCodec.String(),
+		"venn.memory_limit_bytes", cfg.MemoryLimit,
+		"venn.disk_limit_bytes", cfg.DiskLimit,
+		"venn.join_parallelism", cfg.JoinParallelism,
+		"venn.max_runs", cfg.MaxRuns,
+		"venn.max_recv_message_bytes", cfg.MaxRecvMessageBytes,
+		"venn.output_batch_bytes", cfg.OutputBatchBytes,
+		"venn.max_match_bytes", cfg.MaxMatchBytes,
+		"venn.spill_codec", cfg.SpillCodec.String(),
 	)
 	return []humus.Service{svc, probes}, nil
 }

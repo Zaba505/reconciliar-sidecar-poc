@@ -16,7 +16,7 @@ import (
 	"github.com/z5labs/humus/humustest"
 	"google.golang.org/protobuf/proto"
 
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/join"
 	"poc/internal/mem"
 	"poc/internal/oracle"
@@ -37,10 +37,10 @@ func newEnv(t *testing.T, limit int64) *env {
 }
 
 // testCodec is the codec the tests' Managers spill with:
-// RECON_TEST_SPILL_CODEC's, so that the package's tests can run on files
+// VENN_TEST_SPILL_CODEC's, so that the package's tests can run on files
 // of blocks, or none.
 var testCodec = func() spill.Codec {
-	c, err := spill.ParseCodec(cmp.Or(os.Getenv("RECON_TEST_SPILL_CODEC"), "none"))
+	c, err := spill.ParseCodec(cmp.Or(os.Getenv("VENN_TEST_SPILL_CODEC"), "none"))
 	if err != nil {
 		panic(err)
 	}
@@ -55,7 +55,6 @@ func newEnvWithDisk(t *testing.T, limit, diskLimit int64) *env {
 	m, err := NewManager(h.FS(), pool, disk, Config{
 		DataDir:          h.Path("data"),
 		MaxRuns:          3,
-		MaxBuckets:       64,
 		OutputBatchBytes: 4096,
 		JoinParallelism:  2,
 		SpillCodec:       testCodec,
@@ -72,9 +71,9 @@ func (e *env) inUse() int64 {
 	return e.pool.Used() - e.pool.Idle() - e.m.reserved
 }
 
-func (e *env) create(t *testing.T, buckets uint32) (string, *Run) {
+func (e *env) create(t *testing.T) (string, *Run) {
 	t.Helper()
-	id, err := e.m.Create(buckets)
+	id, err := e.m.Create()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,16 +84,16 @@ func (e *env) create(t *testing.T, buckets uint32) (string, *Run) {
 	return id, r
 }
 
-func records(side record.Side, keys ...string) []*reconv1.Record {
-	var out []*reconv1.Record
+func records(side record.Side, keys ...string) []*vennv1.Record {
+	var out []*vennv1.Record
 	for i, k := range keys {
-		out = append(out, &reconv1.Record{Key: []byte(k), Value: fmt.Appendf(nil, "%v-%d", side, i)})
+		out = append(out, &vennv1.Record{Key: []byte(k), Value: fmt.Appendf(nil, "%v-%d", side, i)})
 	}
 	return out
 }
 
 // ingest runs one committed stream of batches, alternating sides.
-func ingest(t *testing.T, r *Run, batches ...[]*reconv1.Record) {
+func ingest(t *testing.T, r *Run, batches ...[]*vennv1.Record) {
 	t.Helper()
 	in, err := r.BeginIngest()
 	if err != nil {
@@ -111,26 +110,26 @@ func ingest(t *testing.T, r *Run, batches ...[]*reconv1.Record) {
 	}
 }
 
-func reason(err error) reconv1.ErrorReason {
+func reason(err error) vennv1.ErrorReason {
 	if re, ok := errors.AsType[*Error](err); ok {
 		return re.Reason
 	}
-	return reconv1.ErrorReason_ERROR_REASON_UNSPECIFIED
+	return vennv1.ErrorReason_ERROR_REASON_UNSPECIFIED
 }
 
-func wantReason(t *testing.T, what string, err error, want reconv1.ErrorReason) {
+func wantReason(t *testing.T, what string, err error, want vennv1.ErrorReason) {
 	t.Helper()
 	if got := reason(err); got != want {
 		t.Errorf("%s: %v (%v), want %v", what, err, got, want)
 	}
 }
 
-// joinAll joins r and returns its results, cloned: a batch is valid only
+// classifyAll joins r and returns its results, cloned: a batch is valid only
 // until send returns.
-func joinAll(r *Run) ([]*reconv1.JoinResult, error) {
-	var out []*reconv1.JoinResult
-	err := r.Join(context.Background(), join.NewFilter(nil), func(resp *reconv1.JoinResponse) error {
-		out = append(out, proto.Clone(resp).(*reconv1.JoinResponse).GetResults()...)
+func classifyAll(r *Run) ([]*vennv1.ClassifyResult, error) {
+	var out []*vennv1.ClassifyResult
+	err := r.Classify(context.Background(), join.NewFilter(nil), func(resp *vennv1.ClassifyResponse) error {
+		out = append(out, proto.Clone(resp).(*vennv1.ClassifyResponse).GetResults()...)
 		return nil
 	})
 	return out, err
@@ -138,7 +137,7 @@ func joinAll(r *Run) ([]*reconv1.JoinResult, error) {
 
 func TestParseID(t *testing.T) {
 	v7 := uuid.Must(uuid.NewV7()).String()
-	if got, err := ParseID(&reconv1.RunId{Value: v7}); err != nil || got != v7 {
+	if got, err := ParseID(&vennv1.RunId{Value: v7}); err != nil || got != v7 {
 		t.Errorf("ParseID(%q) = %q, %v", v7, got, err)
 	}
 	for _, bad := range []string{
@@ -151,26 +150,22 @@ func TestParseID(t *testing.T) {
 		uuid.New().String(),     // version 4
 		v7[:19] + "c" + v7[20:], // a variant other than RFC 9562's
 	} {
-		_, err := ParseID(&reconv1.RunId{Value: bad})
-		wantReason(t, fmt.Sprintf("ParseID(%q)", bad), err, reconv1.ErrorReason_ERROR_REASON_INVALID_REQUEST)
+		_, err := ParseID(&vennv1.RunId{Value: bad})
+		wantReason(t, fmt.Sprintf("ParseID(%q)", bad), err, vennv1.ErrorReason_ERROR_REASON_INVALID_REQUEST)
 	}
 	_, err := ParseID(nil)
-	wantReason(t, "ParseID(nil)", err, reconv1.ErrorReason_ERROR_REASON_INVALID_REQUEST)
+	wantReason(t, "ParseID(nil)", err, vennv1.ErrorReason_ERROR_REASON_INVALID_REQUEST)
 }
 
-func TestManager_Create_validates_and_limits(t *testing.T) {
+func TestManager_Create_limits(t *testing.T) {
 	e := newEnv(t, 1<<30)
-	for _, n := range []uint32{0, 65} {
-		_, err := e.m.Create(n)
-		wantReason(t, fmt.Sprintf("Create(%d)", n), err, reconv1.ErrorReason_ERROR_REASON_INVALID_REQUEST)
-	}
 	var ids []string
 	for range 3 {
-		id, err := e.m.Create(64)
+		id, err := e.m.Create()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ParseID(&reconv1.RunId{Value: id}); err != nil {
+		if _, err := ParseID(&vennv1.RunId{Value: id}); err != nil {
 			t.Errorf("Create returned %q, which ParseID rejects", id)
 		}
 		if _, err := os.Stat(e.host.Path("data/runs/" + id)); err != nil {
@@ -178,22 +173,22 @@ func TestManager_Create_validates_and_limits(t *testing.T) {
 		}
 		ids = append(ids, id)
 	}
-	_, err := e.m.Create(1)
-	wantReason(t, "Create past RECON_MAX_RUNS", err, reconv1.ErrorReason_ERROR_REASON_TOO_MANY_RUNS)
+	_, err := e.m.Create()
+	wantReason(t, "Create past VENN_MAX_RUNS", err, vennv1.ErrorReason_ERROR_REASON_TOO_MANY_RUNS)
 	if err := e.m.Delete(ids[0]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.m.Create(1); err != nil {
+	if _, err := e.m.Create(); err != nil {
 		t.Errorf("Create after a Delete: %v", err)
 	}
 }
 
 func TestRun_lifecycle(t *testing.T) {
 	e := newEnv(t, 1<<30)
-	id, r := e.create(t, 8)
+	id, r := e.create(t)
 
-	_, err := joinAll(r)
-	wantReason(t, "Join before Seal", err, reconv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE)
+	_, err := classifyAll(r)
+	wantReason(t, "Classify before Seal", err, vennv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE)
 
 	ingest(t, r, records(record.Left, "a", "b", "", "a"), records(record.Right, "a", "c", ""))
 	ingest(t, r, records(record.Left, "d"))
@@ -209,14 +204,14 @@ func TestRun_lifecycle(t *testing.T) {
 		t.Errorf("second Seal = %v, %v; want the same totals", again, err)
 	}
 	_, err = r.BeginIngest()
-	wantReason(t, "Ingest after Seal", err, reconv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE)
+	wantReason(t, "Ingest after Seal", err, vennv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE)
 
-	got, err := joinAll(r)
+	got, err := classifyAll(r)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 6 { // both a, left b, left "", right c, right "", left d
-		t.Errorf("Join returned %d results, want 6", len(got))
+		t.Errorf("Classify returned %d results, want 6", len(got))
 	}
 
 	if err := e.m.Delete(id); err != nil {
@@ -229,9 +224,9 @@ func TestRun_lifecycle(t *testing.T) {
 		t.Errorf("run directory after Delete: %v", err)
 	}
 	_, err = e.m.Get(id)
-	wantReason(t, "Get after Delete", err, reconv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND)
+	wantReason(t, "Get after Delete", err, vennv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND)
 	_, err = r.Seal()
-	wantReason(t, "Seal of a deleted run", err, reconv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND)
+	wantReason(t, "Seal of a deleted run", err, vennv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND)
 	if err := e.m.Delete(id); err != nil {
 		t.Errorf("deleting again: %v", err)
 	}
@@ -239,13 +234,13 @@ func TestRun_lifecycle(t *testing.T) {
 
 func TestRun_Seal_waits_for_open_streams(t *testing.T) {
 	e := newEnv(t, 1<<30)
-	_, r := e.create(t, 1)
+	_, r := e.create(t)
 	in, err := r.BeginIngest()
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = r.Seal()
-	wantReason(t, "Seal with a stream open", err, reconv1.ErrorReason_ERROR_REASON_INGEST_IN_PROGRESS)
+	wantReason(t, "Seal with a stream open", err, vennv1.ErrorReason_ERROR_REASON_INGEST_IN_PROGRESS)
 	if err := in.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +251,7 @@ func TestRun_Seal_waits_for_open_streams(t *testing.T) {
 
 func TestRun_a_failed_stream_fails_the_run_only_once_records_were_accepted(t *testing.T) {
 	e := newEnv(t, 1<<30)
-	_, r := e.create(t, 4)
+	_, r := e.create(t)
 
 	in, err := r.BeginIngest()
 	if err != nil {
@@ -267,7 +262,7 @@ func TestRun_a_failed_stream_fails_the_run_only_once_records_were_accepted(t *te
 		t.Fatalf("Seal after a stream that accepted nothing: %v", err)
 	}
 
-	_, r = e.create(t, 4)
+	_, r = e.create(t)
 	in, err = r.BeginIngest()
 	if err != nil {
 		t.Fatal(err)
@@ -281,21 +276,21 @@ func TestRun_a_failed_stream_fails_the_run_only_once_records_were_accepted(t *te
 	}
 	in.Abandon()
 	err = other.Append(record.Right, records(record.Right, "a"), 10)
-	wantReason(t, "Append to a failed run", err, reconv1.ErrorReason_ERROR_REASON_RUN_FAILED)
+	wantReason(t, "Append to a failed run", err, vennv1.ErrorReason_ERROR_REASON_RUN_FAILED)
 	err = other.Commit()
-	wantReason(t, "Commit to a failed run", err, reconv1.ErrorReason_ERROR_REASON_RUN_FAILED)
+	wantReason(t, "Commit to a failed run", err, vennv1.ErrorReason_ERROR_REASON_RUN_FAILED)
 	other.Abandon()
 	_, err = r.Seal()
-	wantReason(t, "Seal", err, reconv1.ErrorReason_ERROR_REASON_RUN_FAILED)
-	_, err = joinAll(r)
-	wantReason(t, "Join", err, reconv1.ErrorReason_ERROR_REASON_RUN_FAILED)
+	wantReason(t, "Seal", err, vennv1.ErrorReason_ERROR_REASON_RUN_FAILED)
+	_, err = classifyAll(r)
+	wantReason(t, "Classify", err, vennv1.ErrorReason_ERROR_REASON_RUN_FAILED)
 	_, err = r.BeginIngest()
-	wantReason(t, "Ingest", err, reconv1.ErrorReason_ERROR_REASON_RUN_FAILED)
+	wantReason(t, "Ingest", err, vennv1.ErrorReason_ERROR_REASON_RUN_FAILED)
 }
 
 func TestRun_memory_exhausted(t *testing.T) {
 	e := newEnv(t, 64<<10)
-	_, r := e.create(t, 1)
+	_, r := e.create(t)
 	in, err := r.BeginIngest()
 	if err != nil {
 		t.Fatal(err)
@@ -310,13 +305,13 @@ func TestRun_memory_exhausted(t *testing.T) {
 
 	// A record that doesn't fit next to its message fails once spilling
 	// can't make room. A record was accepted before it, so the run fails.
-	_, r = e.create(t, 1)
+	_, r = e.create(t)
 	in, err = r.BeginIngest()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer in.Abandon()
-	big := []*reconv1.Record{{Key: []byte("a")}, {Key: []byte("b"), Value: make([]byte, 8<<10)}}
+	big := []*vennv1.Record{{Key: []byte("a")}, {Key: []byte("b"), Value: make([]byte, 8<<10)}}
 	if err := in.Append(record.Left, big, e.pool.Limit()-e.m.reserved-6<<10); !errors.Is(err, mem.ErrExhausted) {
 		t.Fatalf("Append past the budget: %v, want ErrExhausted", err)
 	}
@@ -325,12 +320,12 @@ func TestRun_memory_exhausted(t *testing.T) {
 	}
 	in.Abandon()
 	_, err = r.Seal()
-	wantReason(t, "Seal after records were accepted and the stream failed", err, reconv1.ErrorReason_ERROR_REASON_RUN_FAILED)
+	wantReason(t, "Seal after records were accepted and the stream failed", err, vennv1.ErrorReason_ERROR_REASON_RUN_FAILED)
 }
 
-func TestRun_one_Join_at_a_time(t *testing.T) {
+func TestRun_one_Classify_at_a_time(t *testing.T) {
 	e := newEnv(t, 1<<30)
-	_, r := e.create(t, 4)
+	_, r := e.create(t)
 	ingest(t, r, records(record.Left, "a", "b"), records(record.Right, "b", "c"))
 	if _, err := r.Seal(); err != nil {
 		t.Fatal(err)
@@ -340,30 +335,30 @@ func TestRun_one_Join_at_a_time(t *testing.T) {
 	done := make(chan error)
 	var once sync.Once
 	go func() {
-		done <- r.Join(context.Background(), join.NewFilter(nil), func(*reconv1.JoinResponse) error {
+		done <- r.Classify(context.Background(), join.NewFilter(nil), func(*vennv1.ClassifyResponse) error {
 			once.Do(func() { close(inside) })
 			<-release
 			return nil
 		})
 	}()
 	<-inside
-	_, err := joinAll(r)
-	wantReason(t, "a second Join", err, reconv1.ErrorReason_ERROR_REASON_JOIN_IN_PROGRESS)
+	_, err := classifyAll(r)
+	wantReason(t, "a second Classify", err, vennv1.ErrorReason_ERROR_REASON_CLASSIFY_IN_PROGRESS)
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := joinAll(r); err != nil {
-		t.Errorf("a Join after the first ended: %v", err)
+	if _, err := classifyAll(r); err != nil {
+		t.Errorf("a Classify after the first ended: %v", err)
 	}
 }
 
-func TestDelete_aborts_a_Join(t *testing.T) {
+func TestDelete_aborts_a_Classify(t *testing.T) {
 	e := newEnv(t, 1<<30)
-	id, r := e.create(t, 4)
-	var batch []*reconv1.Record
+	id, r := e.create(t)
+	var batch []*vennv1.Record
 	for i := range 1000 {
-		batch = append(batch, &reconv1.Record{Key: fmt.Appendf(nil, "%d", i), Value: make([]byte, 100)})
+		batch = append(batch, &vennv1.Record{Key: fmt.Appendf(nil, "%d", i), Value: make([]byte, 100)})
 	}
 	ingest(t, r, batch)
 	if _, err := r.Seal(); err != nil {
@@ -371,23 +366,23 @@ func TestDelete_aborts_a_Join(t *testing.T) {
 	}
 	buffered := e.pool.Used()
 	sent := 0
-	err := r.Join(context.Background(), join.NewFilter(nil), func(*reconv1.JoinResponse) error {
+	err := r.Classify(context.Background(), join.NewFilter(nil), func(*vennv1.ClassifyResponse) error {
 		if sent++; sent == 1 {
 			if err := e.m.Delete(id); err != nil {
 				t.Error(err)
 			}
-			// The Join still reads the buffers, so they stay reserved.
+			// The Classify still reads the buffers, so they stay reserved.
 			if e.pool.Used() <= buffered {
-				t.Errorf("pool has %d reserved after Delete with the Join running, want more than the buffers' %d", e.pool.Used(), buffered)
+				t.Errorf("pool has %d reserved after Delete with the Classify running, want more than the buffers' %d", e.pool.Used(), buffered)
 			}
 		}
 		return nil
 	})
 	if !errors.Is(err, ErrAborted) {
-		t.Fatalf("Join: %v, want ErrAborted", err)
+		t.Fatalf("Classify: %v, want ErrAborted", err)
 	}
 	if sent != 1 {
-		t.Errorf("sent %d batches, want the Join to stop after the first", sent)
+		t.Errorf("sent %d batches, want the Classify to stop after the first", sent)
 	}
 	if e.inUse() != 0 {
 		t.Errorf("pool has %d reserved after Delete", e.inUse())
@@ -396,7 +391,7 @@ func TestDelete_aborts_a_Join(t *testing.T) {
 
 func TestDelete_aborts_ingest(t *testing.T) {
 	e := newEnv(t, 1<<30)
-	id, r := e.create(t, 4)
+	id, r := e.create(t)
 	in, err := r.BeginIngest()
 	if err != nil {
 		t.Fatal(err)
@@ -424,7 +419,7 @@ func TestDelete_aborts_ingest(t *testing.T) {
 
 func TestRun_concurrent_streams_match_the_oracle(t *testing.T) {
 	e := newEnv(t, 1<<30)
-	_, r := e.create(t, 16)
+	_, r := e.create(t)
 	var (
 		mu  sync.Mutex
 		all []oracle.Record
@@ -440,13 +435,13 @@ func TestRun_concurrent_streams_match_the_oracle(t *testing.T) {
 			defer in.Abandon()
 			for b := range 20 {
 				side := record.Side((s + b) % 2)
-				var batch []*reconv1.Record
+				var batch []*vennv1.Record
 				for i := range 50 {
 					key := fmt.Appendf(nil, "k%d", (s*7+b*3+i)%300)
 					if i%17 == 0 {
 						key = nil
 					}
-					batch = append(batch, &reconv1.Record{Key: key, Value: fmt.Appendf(nil, "%d/%d/%d", s, b, i)})
+					batch = append(batch, &vennv1.Record{Key: key, Value: fmt.Appendf(nil, "%d/%d/%d", s, b, i)})
 				}
 				if err := in.Append(side, batch, 1000); err != nil {
 					t.Error(err)
@@ -471,20 +466,20 @@ func TestRun_concurrent_streams_match_the_oracle(t *testing.T) {
 	if got := sealed.GetLeft().GetRecords() + sealed.GetRight().GetRecords(); got != uint64(len(all)) || sealed.GetCommittedIngests() != 8 {
 		t.Errorf("Seal = %v, want %d records from 8 streams", sealed, len(all))
 	}
-	got, err := joinAll(r)
+	got, err := classifyAll(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := oracle.Diff(oracle.Join(all), got); d != "" {
+	if d := oracle.Diff(oracle.Classify(all), got); d != "" {
 		t.Error(d)
 	}
 }
 
 func TestManager_Close_deletes_every_run(t *testing.T) {
 	e := newEnv(t, 1<<30)
-	_, r := e.create(t, 2)
+	_, r := e.create(t)
 	ingest(t, r, records(record.Left, "a"))
-	e.create(t, 2)
+	e.create(t)
 	if err := e.m.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +494,7 @@ func TestManager_Close_deletes_every_run(t *testing.T) {
 
 func TestManager_Delete_waits_for_a_Delete_in_progress(t *testing.T) {
 	e := newEnv(t, 1<<30)
-	id, r := e.create(t, 2)
+	id, r := e.create(t)
 	ingest(t, r, records(record.Left, "a"))
 
 	// Holding the run's files for reading, as a spill does, stops the first
@@ -533,7 +528,7 @@ func TestManager_Delete_waits_for_a_Delete_in_progress(t *testing.T) {
 	if err := <-second; err != nil {
 		t.Error(err)
 	}
-	if _, err := e.m.Get(id); reason(err) != reconv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND {
+	if _, err := e.m.Get(id); reason(err) != vennv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND {
 		t.Errorf("Get after Delete: %v, want RUN_NOT_FOUND", err)
 	}
 }

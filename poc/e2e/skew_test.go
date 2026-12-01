@@ -14,11 +14,11 @@ import (
 
 	"poc/e2e/gen"
 	"poc/e2e/harness"
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/oracle"
 )
 
-const reasonHotKey = reconv1.ErrorReason_ERROR_REASON_HOT_KEY
+const reasonHotKey = vennv1.ErrorReason_ERROR_REASON_HOT_KEY
 
 // hotRecords returns left records, then right records, of key, with values
 // of size bytes, each starting with its number.
@@ -51,14 +51,14 @@ func concat(seqs ...iter.Seq[harness.Record]) iter.Seq[harness.Record] {
 }
 
 // TestOneSidedHotKey ingests 64 MiB of one key, on one side, under a
-// 32 MiB budget and a 3 MiB maximum Match: it needs no Match, so the Join
+// 32 MiB budget and a 3 MiB maximum Match: it needs no Match, so the Classify
 // streams it, in ingest order, however large it is.
 func TestOneSidedHotKey(t *testing.T) {
 	t.Parallel()
 	for _, side := range []harness.Side{harness.Left, harness.Right} {
 		t.Run(fmt.Sprint(side), func(t *testing.T) {
 			t.Parallel()
-			c := harness.Start(t, harness.Env("RECON_MEMORY_LIMIT_BYTES", "32MiB"))
+			c := harness.Start(t, harness.Env("VENN_MEMORY_LIMIT_BYTES", "32MiB"))
 			ctx := testContext(t)
 			key := []byte("one-sided")
 			const n = 64_000
@@ -67,7 +67,7 @@ func TestOneSidedHotKey(t *testing.T) {
 				left, right = 0, n
 			}
 			cfg := gen.Config{Seed: 12, Keys: 10_000, ValueSize: 100}
-			id := create(ctx, t, c, 64)
+			id := create(ctx, t, c)
 			if err := harness.Ingest(ctx, c.Client, id, concat(cfg.Records(0, 2), hotRecords(key, left, right, 1000), cfg.Records(1, 2))); err != nil {
 				t.Fatal(err)
 			}
@@ -78,7 +78,7 @@ func TestOneSidedHotKey(t *testing.T) {
 
 			v := gen.NewVerifier(cfg)
 			var next uint64
-			err := harness.Join(ctx, c.Client, &reconv1.JoinRequest{RunId: id}, func(r *reconv1.JoinResult) error {
+			err := harness.Classify(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id}, func(r *vennv1.ClassifyResult) error {
 				rec := r.GetLeftOnly()
 				if side == harness.Right {
 					rec = r.GetRightOnly()
@@ -96,7 +96,7 @@ func TestOneSidedHotKey(t *testing.T) {
 				return nil
 			})
 			if err != nil {
-				t.Fatalf("Join: %v", err)
+				t.Fatalf("Classify: %v", err)
 			}
 			if err := v.Finish(); err != nil {
 				t.Fatal(err)
@@ -104,12 +104,12 @@ func TestOneSidedHotKey(t *testing.T) {
 			if next != n {
 				t.Errorf("%d results of the key, want %d", next, n)
 			}
-			rec := joinFinished(t, c, id)
-			streamed, _ := rec.Int("recon.join_streamed_keys")
+			rec := classifyFinished(t, c, id)
+			streamed, _ := rec.Int("venn.join_streamed_keys")
 			if want := int64(1); side == harness.Left && streamed != want {
 				t.Errorf("%d keys streamed, want the left key streamed once it outgrew a Match", streamed)
 			}
-			if peak, _ := rec.Int("recon.pool_peak_bytes"); peak > 32<<20 {
+			if peak, _ := rec.Int("venn.pool_peak_bytes"); peak > 32<<20 {
 				t.Errorf("pool peak %d above the budget", peak)
 			}
 			if st := c.State(); st.OOMKilled || !st.Running {
@@ -131,9 +131,9 @@ func TestHotKey(t *testing.T) {
 	}{
 		// A million records of about 30 bytes, a Match of about 22 MiB:
 		// several times the default maximum of 3 MiB.
-		{"default", []harness.Option{harness.Env("RECON_MEMORY_LIMIT_BYTES", "32MiB")}, 600_000, 400_000, 16},
+		{"default", []harness.Option{harness.Env("VENN_MEMORY_LIMIT_BYTES", "32MiB")}, 600_000, 400_000, 16},
 		// A Match of about 3 MiB, over a maximum of 1 MiB.
-		{"match", []harness.Option{harness.Env("RECON_MEMORY_LIMIT_BYTES", "32MiB"), harness.Env("RECON_MAX_MATCH_BYTES", "1MiB")}, 2, 3000, 1000},
+		{"match", []harness.Option{harness.Env("VENN_MEMORY_LIMIT_BYTES", "32MiB"), harness.Env("VENN_MAX_MATCH_BYTES", "1MiB")}, 2, 3000, 1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -141,7 +141,7 @@ func TestHotKey(t *testing.T) {
 			ctx := testContext(t)
 			key := []byte("N/A")
 			cfg := gen.Config{Seed: 13, Keys: 10_000, ValueSize: 100}
-			id := create(ctx, t, c, 64)
+			id := create(ctx, t, c)
 			if err := harness.Ingest(ctx, c.Client, id, concat(cfg.Records(0, 2), hotRecords(key, tc.left, tc.right, tc.size), cfg.Records(1, 2))); err != nil {
 				t.Fatal(err)
 			}
@@ -151,20 +151,20 @@ func TestHotKey(t *testing.T) {
 				t.Fatalf("Seal = %v", sealed)
 			}
 
-			want := &reconv1.HotKey{Key: key, LeftRecords: uint64(tc.left), RightRecords: uint64(tc.right)}
-			var first *reconv1.ReconError
+			want := &vennv1.HotKey{Key: key, LeftRecords: uint64(tc.left), RightRecords: uint64(tc.right)}
+			var first *vennv1.ErrorDetail
 			for i := range 2 { // a retry fails the same way
-				err := harness.Join(ctx, c.Client, &reconv1.JoinRequest{RunId: id}, func(*reconv1.JoinResult) error { return nil })
-				wantErr(t, "Join", err, codes.ResourceExhausted, reasonHotKey)
-				re := harness.ReconError(err)
+				err := harness.Classify(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id}, func(*vennv1.ClassifyResult) error { return nil })
+				wantErr(t, "Classify", err, codes.ResourceExhausted, reasonHotKey)
+				re := harness.ErrorDetail(err)
 				if !proto.Equal(re.GetHotKey(), want) {
 					t.Errorf("HotKey %v, want %v", re.GetHotKey(), want)
 				}
-				t.Logf("Join %d: %s", i+1, re.GetDetail())
+				t.Logf("Classify %d: %s", i+1, re.GetDetail())
 				if first == nil {
 					first = re
 				} else if !proto.Equal(re, first) {
-					t.Errorf("the retry failed with %v, the first Join with %v", re, first)
+					t.Errorf("the retry failed with %v, the first Classify with %v", re, first)
 				}
 				if again := seal(ctx, t, c, id); !proto.Equal(again, sealed) {
 					t.Errorf("SealRun after HOT_KEY = %v, want the run still SEALED with %v", again, sealed)
@@ -178,10 +178,10 @@ func TestHotKey(t *testing.T) {
 // TestLargeValues joins values of 1 to 1.8 MiB under a 32 MiB budget,
 // from run files whose read buffers are smaller than the values: each is
 // read when its result is emitted. A Match holds two of them, which keeps
-// each JoinResponse within the 4 MiB a gRPC client receives by default.
+// each ClassifyResponse within the 4 MiB a gRPC client receives by default.
 func TestLargeValues(t *testing.T) {
 	t.Parallel()
-	c := harness.Start(t, harness.Env("RECON_MEMORY_LIMIT_BYTES", "32MiB"), harness.Env("RECON_MAX_MATCH_BYTES", "12MiB"))
+	c := harness.Start(t, harness.Env("VENN_MEMORY_LIMIT_BYTES", "32MiB"), harness.Env("VENN_MAX_MATCH_BYTES", "12MiB"))
 	ctx := testContext(t)
 	records := randomRecords(14, 20_000)
 	for i := range 40 {
@@ -192,22 +192,22 @@ func TestLargeValues(t *testing.T) {
 		records = append(records, oracle.Record{Side: oracle.Side(i % 2), Key: fmt.Appendf(nil, "large-%d", i/2), Value: v})
 	}
 	records = append(records, randomRecords(15, 20_000)...)
-	id := create(ctx, t, c, 16)
+	id := create(ctx, t, c)
 	if err := harness.Ingest(ctx, c.Client, id, seq(records)); err != nil {
 		t.Fatal(err)
 	}
 	wantTotals(t, seal(ctx, t, c, id), records, 1)
-	got, err := harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: id})
+	got, err := harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id})
 	if err != nil {
-		t.Fatalf("Join: %v", err)
+		t.Fatalf("Classify: %v", err)
 	}
 	// One stream: each Match's values are in ingest order.
-	if d := oracle.DiffOrdered(oracle.Join(records), got); d != "" {
+	if d := oracle.DiffOrdered(oracle.Classify(records), got); d != "" {
 		t.Error(d)
 	}
-	rec := joinFinished(t, c, id)
-	readBuf, _ := rec.Int("recon.join_read_buffer_bytes")
-	files, _ := rec.Int("recon.join_files")
+	rec := classifyFinished(t, c, id)
+	readBuf, _ := rec.Int("venn.join_read_buffer_bytes")
+	files, _ := rec.Int("venn.join_files")
 	t.Logf("%d files, read buffers of %d bytes", files, readBuf)
 	if files == 0 || readBuf >= 1<<20 {
 		t.Errorf("%d files read with buffers of %d bytes, want values larger than the buffers", files, readBuf)
@@ -223,10 +223,10 @@ func TestLargeValues(t *testing.T) {
 // holds each side's values in ingest order.
 func TestValueOrder(t *testing.T) {
 	t.Parallel()
-	c := harness.Start(t, harness.Env("RECON_MEMORY_LIMIT_BYTES", "8MiB"))
+	c := harness.Start(t, harness.Env("VENN_MEMORY_LIMIT_BYTES", "8MiB"))
 	ctx := testContext(t)
 	records := randomRecords(16, 400_000)
-	id := create(ctx, t, c, 1)
+	id := create(ctx, t, c)
 	if err := harness.Ingest(ctx, c.Client, id, seq(records)); err != nil {
 		t.Fatal(err)
 	}
@@ -234,11 +234,11 @@ func TestValueOrder(t *testing.T) {
 	if files, _ := spillFiles(t, c, id); files < 2 {
 		t.Fatalf("%d run files, want several", files)
 	}
-	got, err := harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: id})
+	got, err := harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id})
 	if err != nil {
-		t.Fatalf("Join: %v", err)
+		t.Fatalf("Classify: %v", err)
 	}
-	if d := oracle.DiffOrdered(oracle.Join(records), got); d != "" {
+	if d := oracle.DiffOrdered(oracle.Classify(records), got); d != "" {
 		t.Error(d)
 	}
 	deleteRun(ctx, t, c, id)

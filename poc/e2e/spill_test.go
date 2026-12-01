@@ -17,14 +17,14 @@ import (
 
 	"poc/e2e/gen"
 	"poc/e2e/harness"
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 )
 
-const reasonDisk = reconv1.ErrorReason_ERROR_REASON_DISK_EXHAUSTED
+const reasonDisk = vennv1.ErrorReason_ERROR_REASON_DISK_EXHAUSTED
 
 // spillFiles returns the number and total size of the run files in a
 // run's directory.
-func spillFiles(t *testing.T, c *harness.Container, id *reconv1.RunId) (files int, bytes int64) {
+func spillFiles(t *testing.T, c *harness.Container, id *vennv1.RunId) (files int, bytes int64) {
 	t.Helper()
 	err := filepath.WalkDir(runDir(c, id), func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".run") {
@@ -45,7 +45,7 @@ func spillFiles(t *testing.T, c *harness.Container, id *reconv1.RunId) (files in
 }
 
 // ingestGen ingests cfg's run over streams parallel streams.
-func ingestGen(ctx context.Context, t *testing.T, c *harness.Container, id *reconv1.RunId, cfg gen.Config, streams int) {
+func ingestGen(ctx context.Context, t *testing.T, c *harness.Container, id *vennv1.RunId, cfg gen.Config, streams int) {
 	t.Helper()
 	var wg sync.WaitGroup
 	for p := range streams {
@@ -65,18 +65,18 @@ func ingestGen(ctx context.Context, t *testing.T, c *harness.Container, id *reco
 	}
 }
 
-// verifiedJoin joins the run, checks the results against cfg and returns
+// verifiedClassify joins the run, checks the results against cfg and returns
 // their fingerprint.
-func verifiedJoin(ctx context.Context, t *testing.T, c *harness.Container, id *reconv1.RunId, cfg gen.Config) gen.Fingerprint {
+func verifiedClassify(ctx context.Context, t *testing.T, c *harness.Container, id *vennv1.RunId, cfg gen.Config) gen.Fingerprint {
 	t.Helper()
 	var fp gen.Fingerprint
 	v := gen.NewVerifier(cfg)
-	err := harness.Join(ctx, c.Client, &reconv1.JoinRequest{RunId: id}, func(r *reconv1.JoinResult) error {
+	err := harness.Classify(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id}, func(r *vennv1.ClassifyResult) error {
 		fp.Add(r)
 		return v.Add(r)
 	})
 	if err != nil {
-		t.Fatalf("Join: %v", err)
+		t.Fatalf("Classify: %v", err)
 	}
 	if err := v.Finish(); err != nil {
 		t.Fatal(err)
@@ -84,22 +84,22 @@ func verifiedJoin(ctx context.Context, t *testing.T, c *harness.Container, id *r
 	return fp
 }
 
-// joinFinished returns the join-finished log record of the run's last
-// Join.
-func joinFinished(t *testing.T, c *harness.Container, id *reconv1.RunId) harness.LogRecord {
+// classifyFinished returns the classify-finished log record of the run's last
+// Classify.
+func classifyFinished(t *testing.T, c *harness.Container, id *vennv1.RunId) harness.LogRecord {
 	t.Helper()
-	rec, ok := lastJoinFinished(c, id)
+	rec, ok := lastClassifyFinished(c, id)
 	if !ok {
-		t.Fatalf("no join finished record for run %s", id.GetValue())
+		t.Fatalf("no classify finished record for run %s", id.GetValue())
 	}
 	return rec
 }
 
-// lastJoinFinished returns the join-finished log record of the run's last
-// Join, if a Join of the run finished.
-func lastJoinFinished(c *harness.Container, id *reconv1.RunId) (rec harness.LogRecord, found bool) {
+// lastClassifyFinished returns the classify-finished log record of the run's last
+// Classify, if a Classify of the run finished.
+func lastClassifyFinished(c *harness.Container, id *vennv1.RunId) (rec harness.LogRecord, found bool) {
 	for _, r := range c.Logs() {
-		if r.Body == "join finished" && r.Attributes["recon.run_id"] == id.GetValue() {
+		if r.Body == "classify finished" && r.Attributes["venn.run_id"] == id.GetValue() {
 			rec, found = r, true
 		}
 	}
@@ -111,13 +111,13 @@ func TestLargerThanMemory(t *testing.T) {
 		t.Skip("ingests 2 GiB; skipped by -short")
 	}
 	const budget = 128 << 20
-	c := harness.Start(t, harness.Memory("512m"), harness.Env("RECON_MEMORY_LIMIT_BYTES", "128MiB"))
+	c := harness.Start(t, harness.Memory("512m"), harness.Env("VENN_MEMORY_LIMIT_BYTES", "128MiB"))
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Minute)
 	defer cancel()
 
 	// About 2 GiB: 700k keys of 3 records each on average, of 1 KiB values.
 	cfg := gen.Config{Seed: 7, Keys: 700_000, ValueSize: 1000}
-	id := create(ctx, t, c, 1024)
+	id := create(ctx, t, c)
 	start := time.Now()
 	ingestGen(ctx, t, c, id, cfg, 4)
 	files, bytes := spillFiles(t, c, id)
@@ -127,24 +127,24 @@ func TestLargerThanMemory(t *testing.T) {
 	}
 
 	start = time.Now()
-	verifiedJoin(ctx, t, c, id, cfg)
+	verifiedClassify(ctx, t, c, id, cfg)
 	t.Logf("joined in %v", time.Since(start).Round(time.Second))
 	if st := c.State(); st.OOMKilled || !st.Running {
 		t.Fatalf("container state %+v, want it running and never OOM-killed", st)
 	}
-	rec := joinFinished(t, c, id)
-	peak, ok := rec.Int("recon.pool_peak_bytes")
+	rec := classifyFinished(t, c, id)
+	peak, ok := rec.Int("venn.pool_peak_bytes")
 	if !ok || peak > budget || peak == 0 {
-		t.Errorf("join finished record reports pool peak %d (%v), want 1 to %d", peak, ok, budget)
+		t.Errorf("classify finished record reports pool peak %d (%v), want 1 to %d", peak, ok, budget)
 	}
-	t.Logf("pool peak %d MiB, %v files, %v workers, read buffers of %v bytes", peak>>20, rec.Attributes["recon.join_files"], rec.Attributes["recon.join_workers"], rec.Attributes["recon.join_read_buffer_bytes"])
+	t.Logf("pool peak %d MiB, %v files, %v workers, read buffers of %v bytes", peak>>20, rec.Attributes["venn.join_files"], rec.Attributes["venn.join_workers"], rec.Attributes["venn.join_read_buffer_bytes"])
 	deleteRun(ctx, t, c, id)
 	wantNoRunDir(t, c, id)
 }
 
-// TestBudgetInvariance joins one run's records under budgets that hold
-// them and budgets that don't, with one worker and four, and with bucket
-// counts the sidecar accepts and ignores: the results are the same.
+// TestBudgetInvariance classifies one run's records under budgets that
+// hold them and budgets that don't, with one worker and four: the results
+// are the same.
 func TestBudgetInvariance(t *testing.T) {
 	t.Parallel()
 	ctx := testContext(t)
@@ -164,23 +164,21 @@ func TestBudgetInvariance(t *testing.T) {
 		{"4GiB", "5g", false},
 	} {
 		for _, parallelism := range []string{"1", "4"} {
-			c := harness.Start(t, harness.Memory(b.memory), harness.Env("RECON_MEMORY_LIMIT_BYTES", b.budget), harness.Env("RECON_JOIN_PARALLELISM", parallelism))
-			for _, n := range []uint32{1, 64, 4096} {
-				name := fmt.Sprintf("budget %s, parallelism %s, %d buckets", b.budget, parallelism, n)
-				id := create(ctx, t, c, n)
-				ingestGen(ctx, t, c, id, cfg, 2)
-				files, bytes := spillFiles(t, c, id)
-				if b.tiny == (files == 0) {
-					t.Errorf("%s: %d run files after Seal, want them only under the tiny budget", name, files)
-				}
-				fp := verifiedJoin(ctx, t, c, id, cfg)
-				rec := joinFinished(t, c, id)
-				workers, _ := rec.Int("recon.join_workers")
-				blocks, _ := rec.Int("recon.join_blocks")
-				t.Logf("%s: %d run files (%d KiB) after Seal, %d blocks in memory, %d workers", name, files, bytes>>10, blocks, workers)
-				results = append(results, result{name, fp})
-				deleteRun(ctx, t, c, id)
+			c := harness.Start(t, harness.Memory(b.memory), harness.Env("VENN_MEMORY_LIMIT_BYTES", b.budget), harness.Env("VENN_JOIN_PARALLELISM", parallelism))
+			name := fmt.Sprintf("budget %s, parallelism %s", b.budget, parallelism)
+			id := create(ctx, t, c)
+			ingestGen(ctx, t, c, id, cfg, 2)
+			files, bytes := spillFiles(t, c, id)
+			if b.tiny == (files == 0) {
+				t.Errorf("%s: %d run files after Seal, want them only under the tiny budget", name, files)
 			}
+			fp := verifiedClassify(ctx, t, c, id, cfg)
+			rec := classifyFinished(t, c, id)
+			workers, _ := rec.Int("venn.join_workers")
+			blocks, _ := rec.Int("venn.join_blocks")
+			t.Logf("%s: %d run files (%d KiB) after Seal, %d blocks in memory, %d workers", name, files, bytes>>10, blocks, workers)
+			results = append(results, result{name, fp})
+			deleteRun(ctx, t, c, id)
 			if st := c.State(); st.OOMKilled || !st.Running {
 				t.Errorf("budget %s, parallelism %s: container state %+v", b.budget, parallelism, st)
 			}
@@ -195,15 +193,15 @@ func TestBudgetInvariance(t *testing.T) {
 
 func TestDiskExhausted(t *testing.T) {
 	t.Parallel()
-	c := harness.Start(t, harness.Env("RECON_MEMORY_LIMIT_BYTES", "32MiB"), harness.Env("RECON_DISK_LIMIT_BYTES", "64MiB"))
+	c := harness.Start(t, harness.Env("VENN_MEMORY_LIMIT_BYTES", "32MiB"), harness.Env("VENN_DISK_LIMIT_BYTES", "64MiB"))
 	ctx := testContext(t)
 
 	// About 256 MiB.
 	cfg := gen.Config{Seed: 9, Keys: 87_000, ValueSize: 1000}
-	id := create(ctx, t, c, 64)
+	id := create(ctx, t, c)
 	err := harness.Ingest(ctx, c.Client, id, cfg.Records(0, 1))
 	wantErr(t, "Ingest of 256 MiB with 64 MiB of disk", err, codes.ResourceExhausted, reasonDisk)
-	_, err = c.Client.SealRun(ctx, &reconv1.SealRunRequest{RunId: id})
+	_, err = c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
 	wantErr(t, "SealRun of the run", err, codes.FailedPrecondition, reasonFailed)
 	files, bytes := spillFiles(t, c, id)
 	if files == 0 || bytes > 64<<20 {
@@ -215,27 +213,27 @@ func TestDiskExhausted(t *testing.T) {
 	// Deleting the run freed its share of the disk limit: a run that spills
 	// most of it succeeds.
 	small := gen.Config{Seed: 10, Keys: 16_000, ValueSize: 1000}
-	id = create(ctx, t, c, 64)
+	id = create(ctx, t, c)
 	ingestGen(ctx, t, c, id, small, 1)
 	if files, bytes := spillFiles(t, c, id); files == 0 || bytes < 8<<20 {
 		t.Errorf("the second run spilled %d files of %d bytes; want it to need the freed disk", files, bytes)
 	}
-	verifiedJoin(ctx, t, c, id, small)
+	verifiedClassify(ctx, t, c, id, small)
 }
 
-func TestKillDuringJoin(t *testing.T) {
+func TestKillDuringClassify(t *testing.T) {
 	t.Parallel()
 	c := harness.Start(t)
 	ctx := testContext(t)
 
-	id := create(ctx, t, c, 8)
+	id := create(ctx, t, c)
 	cfg := gen.Config{Seed: 11, Keys: 40_000, ValueSize: 512}
 	ingestGen(ctx, t, c, id, cfg, 1)
-	join, err := c.Client.Join(ctx, &reconv1.JoinRequest{RunId: id})
+	classify, err := c.Client.Classify(ctx, &vennv1.ClassifyRequest{RunId: id})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := join.Recv(); err != nil {
+	if _, err := classify.Recv(); err != nil {
 		t.Fatal(err)
 	}
 	// Otherwise the check that the restart wiped the data directory would
@@ -245,15 +243,15 @@ func TestKillDuringJoin(t *testing.T) {
 	}
 	c.Kill()
 	for err == nil {
-		_, err = join.Recv()
+		_, err = classify.Recv()
 	}
-	wantErr(t, "the Join the kill cut off", err, codes.Unavailable, reasonNone)
+	wantErr(t, "the Classify the kill cut off", err, codes.Unavailable, reasonNone)
 
 	c.Restart()
-	_, err = c.Client.SealRun(ctx, &reconv1.SealRunRequest{RunId: id})
+	_, err = c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
 	wantErr(t, "SealRun after the restart", err, codes.NotFound, reasonNotFound)
-	_, err = harness.JoinAll(ctx, c.Client, &reconv1.JoinRequest{RunId: id})
-	wantErr(t, "Join after the restart", err, codes.NotFound, reasonNotFound)
+	_, err = harness.ClassifyAll(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id})
+	wantErr(t, "Classify after the restart", err, codes.NotFound, reasonNotFound)
 	entries, err := os.ReadDir(c.DataDir)
 	if err != nil {
 		t.Fatal(err)

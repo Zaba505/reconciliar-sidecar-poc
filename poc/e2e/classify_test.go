@@ -15,7 +15,7 @@ import (
 
 	"poc/e2e/gen"
 	"poc/e2e/harness"
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 )
 
 func TestBackpressure(t *testing.T) {
@@ -26,17 +26,17 @@ func TestBackpressure(t *testing.T) {
 	)
 	// A sidecar that buffered the results instead of waiting for the
 	// client would need far more than 256 MiB.
-	c := harness.Start(t, harness.Memory("256m"), harness.Env("RECON_MEMORY_LIMIT_BYTES", "64MiB"))
+	c := harness.Start(t, harness.Memory("256m"), harness.Env("VENN_MEMORY_LIMIT_BYTES", "64MiB"))
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Minute)
 	defer cancel()
 
 	// About 1.1 GiB of results: 380k keys of 3 records each on average,
 	// of 1 KB values.
 	cfg := gen.Config{Seed: 12, Keys: 380_000, ValueSize: 1000}
-	id := create(ctx, t, c, 256)
+	id := create(ctx, t, c)
 	ingestGen(ctx, t, c, id, cfg, 4)
 
-	stream, err := c.Client.Join(ctx, &reconv1.JoinRequest{RunId: id})
+	stream, err := c.Client.Classify(ctx, &vennv1.ClassifyRequest{RunId: id})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestBackpressure(t *testing.T) {
 			break
 		}
 		if err != nil {
-			t.Fatalf("Join after %d MiB: %v", received>>20, err)
+			t.Fatalf("Classify after %d MiB: %v", received>>20, err)
 		}
 		for _, r := range resp.GetResults() {
 			if err := v.Add(r); err != nil {
@@ -63,8 +63,8 @@ func TestBackpressure(t *testing.T) {
 		// flow-control windows.
 		if !checked && received > 512<<20 {
 			checked = true
-			if _, done := lastJoinFinished(c, id); done {
-				t.Errorf("the sidecar finished the Join with the client %d MiB in", received>>20)
+			if _, done := lastClassifyFinished(c, id); done {
+				t.Errorf("the sidecar finished the Classify with the client %d MiB in", received>>20)
 			}
 		}
 		if ahead := time.Until(start.Add(time.Duration(received * int64(time.Second) / rate))); ahead > 0 {
@@ -75,41 +75,41 @@ func TestBackpressure(t *testing.T) {
 		t.Fatal(err)
 	}
 	if received < 1<<30 {
-		t.Errorf("the Join sent %d MiB, want at least 1 GiB", received>>20)
+		t.Errorf("the Classify sent %d MiB, want at least 1 GiB", received>>20)
 	}
 	if st := c.State(); st.OOMKilled || !st.Running {
 		t.Fatalf("container state %+v, want it running and never OOM-killed", st)
 	}
-	rec := joinFinished(t, c, id)
-	if peak, ok := rec.Int("recon.pool_peak_bytes"); !ok || peak > budget {
-		t.Errorf("join finished record reports pool peak %d (%v), want at most %d", peak, ok, budget)
+	rec := classifyFinished(t, c, id)
+	if peak, ok := rec.Int("venn.pool_peak_bytes"); !ok || peak > budget {
+		t.Errorf("classify finished record reports pool peak %d (%v), want at most %d", peak, ok, budget)
 	}
-	t.Logf("read %d MiB in %v; join finished record %v", received>>20, time.Since(start).Round(time.Second), rec.Attributes)
+	t.Logf("read %d MiB in %v; classify finished record %v", received>>20, time.Since(start).Round(time.Second), rec.Attributes)
 }
 
-func TestSIGTERMDuringJoin(t *testing.T) {
+func TestSIGTERMDuringClassify(t *testing.T) {
 	t.Parallel()
 	c := harness.Start(t)
 	ctx := testContext(t)
 
 	// About 60 MiB, which the client reads at 20 MiB/s.
-	id := create(ctx, t, c, 8)
+	id := create(ctx, t, c)
 	cfg := gen.Config{Seed: 13, Keys: 40_000, ValueSize: 512}
 	ingestGen(ctx, t, c, id, cfg, 1)
-	join, err := c.Client.Join(ctx, &reconv1.JoinRequest{RunId: id})
+	classify, err := c.Client.Classify(ctx, &vennv1.ClassifyRequest{RunId: id})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := join.Recv(); err != nil {
+	if _, err := classify.Recv(); err != nil {
 		t.Fatal(err)
 	}
-	// The client keeps reading: a Join blocked in a send that flow
+	// The client keeps reading: a Classify blocked in a send that flow
 	// control holds up sees the shutdown only once the client reads
 	// (PLAN §6.4).
 	ended := make(chan error, 1)
 	go func() {
 		for {
-			if _, err := join.Recv(); err != nil {
+			if _, err := classify.Recv(); err != nil {
 				ended <- err
 				return
 			}
@@ -120,7 +120,7 @@ func TestSIGTERMDuringJoin(t *testing.T) {
 	code := c.Stop(30 * time.Second)
 	err = <-ended
 	if status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "server is shutting down" {
-		t.Errorf("the Join SIGTERM cut off ended with %v, want UNAVAILABLE \"server is shutting down\"", err)
+		t.Errorf("the Classify SIGTERM cut off ended with %v, want UNAVAILABLE \"server is shutting down\"", err)
 	}
 	if code != 0 {
 		t.Errorf("exit code %d after SIGTERM, want 0", code)

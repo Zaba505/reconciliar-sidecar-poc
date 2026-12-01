@@ -1,4 +1,5 @@
-// Command recon-sidecar is the reconciliation join sidecar.
+// Command venn-sidecar is the Venn sidecar: it classifies every key of two
+// datasets as left only, right only or both.
 package main
 
 import (

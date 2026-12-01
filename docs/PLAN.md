@@ -1,5 +1,7 @@
 # Plan: recon-sidecar POC in Go on humus
 
+> The API has since been renamed (`recon.v1` is now `venn.v1`, its `Join` RPC is `Classify`, and the sidecar is `venn-sidecar`); this plan keeps the names it was written with.
+
 | | |
 |---|---|
 | **Status** | Draft |

@@ -669,13 +669,13 @@ func TestWriter_a_failed_Create_leaves_no_file(t *testing.T) {
 }
 
 // TestWriter_writes_directly_where_it_can writes a run file in a temporary
-// directory, and in RECON_TEST_RUN_DIR if it is set, so that direct I/O
+// directory, and in VENN_TEST_RUN_DIR if it is set, so that direct I/O
 // can be checked on the filesystem the sidecar will spill to. A file is
 // exactly its records' size either way.
 func TestWriter_writes_directly_where_it_can(t *testing.T) {
 	fsys := humus.OSHost().FS
 	dirs := []string{t.TempDir()}
-	if dir := os.Getenv("RECON_TEST_RUN_DIR"); dir != "" {
+	if dir := os.Getenv("VENN_TEST_RUN_DIR"); dir != "" {
 		dirs = append(dirs, dir)
 	}
 	for _, c := range []struct {

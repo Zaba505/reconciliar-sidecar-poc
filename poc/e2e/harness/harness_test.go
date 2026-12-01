@@ -61,9 +61,9 @@ func TestDataRoot(t *testing.T) {
 		"data":         filepath.Join(wd, "data"), // a relative source would name a volume
 		"./data/runs/": filepath.Join(wd, "data/runs"),
 	} {
-		t.Setenv("RECON_E2E_DATA_ROOT", env)
+		t.Setenv("VENN_E2E_DATA_ROOT", env)
 		if got, err := dataRoot(); err != nil || got != want {
-			t.Errorf("RECON_E2E_DATA_ROOT=%q: dataRoot() = %q, %v; want %q", env, got, err, want)
+			t.Errorf("VENN_E2E_DATA_ROOT=%q: dataRoot() = %q, %v; want %q", env, got, err, want)
 		}
 	}
 }

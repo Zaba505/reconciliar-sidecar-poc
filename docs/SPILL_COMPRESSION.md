@@ -1,6 +1,6 @@
 # Spill compression
 
-`RECON_SPILL_CODEC` compresses run files in blocks. It is a prototype, and `none` by default. This document describes the format, what it keeps of a Join's random access, what it costs, and what it measured.
+`VENN_SPILL_CODEC` compresses run files in blocks. It is a prototype, and `none` by default. This document describes the format, what it keeps of a Join's random access, what it costs, and what it measured.
 
 ## In short
 
@@ -189,7 +189,7 @@ The same writer goroutine could keep more than one write in flight. [SPILL_STORA
 - **Compression off the stall path,** as described above. It is the change that decides between s2 and zstd.
 - **Choosing per spill.** A spill whose first blocks don't compress could stop compressing, so that data like Envelope's costs nothing.
 - **A real network volume.** These measurements throttle a local disk. A volume's latency per request, and its burst credits, aren't modelled. See [SPILL_STORAGE_RESEARCH.md](SPILL_STORAGE_RESEARCH.md).
-- **The e2e suite on blocks.** The unit tests of `internal/join` and `internal/run` run on files of any codec with `RECON_TEST_SPILL_CODEC=s2` or `zstd`. The container suite and its RESULT records don't set a codec yet.
+- **The e2e suite on blocks.** The unit tests of `internal/join` and `internal/run` run on files of any codec with `VENN_TEST_SPILL_CODEC=s2` or `zstd`. The container suite and its RESULT records don't set a codec yet.
 - **LZ4.** The proposal names LZ4 and zstd. s2 is in the same class of fast codecs, and comes with klauspost/compress, which the repository already uses for zstd.
 
 ## Reproducing
@@ -197,20 +197,20 @@ The same writer goroutine could keep more than one write in flight. [SPILL_STORA
 ```sh
 cd poc
 # Ratio and speed by block size:
-RECON_BLOCK_BENCH_MIB=256 go test ./internal/spill -run TestBlocks_measure -v
+VENN_BLOCK_BENCH_MIB=256 go test ./internal/spill -run TestBlocks_measure -v
 # Ingest, Seal and Join with each codec (as root, to empty the page cache):
 go test -c -o run.test ./internal/run
-RECON_CODEC_BENCH_MIB=2048 RECON_CODEC_BENCH_DIR=/path/on/the/disk RECON_CODEC_BENCH_DROP_CACHES=1 \
+VENN_CODEC_BENCH_MIB=2048 VENN_CODEC_BENCH_DIR=/path/on/the/disk VENN_CODEC_BENCH_DROP_CACHES=1 \
   ./run.test -test.run TestCodecs_measure -test.v
 ```
 
-`RECON_CODEC_BENCH_DATA` picks other data, as `Envelope/Envelope/protobuf` or `Payment/BankLine/json`. To throttle the disk as here, on cgroup v1:
+`VENN_CODEC_BENCH_DATA` picks other data, as `Envelope/Envelope/protobuf` or `Payment/BankLine/json`. To throttle the disk as here, on cgroup v1:
 
 ```sh
-mkdir /sys/fs/cgroup/blkio/recon-bench && cd /sys/fs/cgroup/blkio/recon-bench
+mkdir /sys/fs/cgroup/blkio/venn-bench && cd /sys/fs/cgroup/blkio/venn-bench
 for f in read_bps write_bps; do echo "MAJ:MIN 131072000" > blkio.throttle.${f}_device; done
 for f in read_iops write_iops; do echo "MAJ:MIN 3000" > blkio.throttle.${f}_device; done
-sh -c 'echo $$ > cgroup.procs; exec env RECON_CODEC_BENCH_MIB=2048 ... ./run.test -test.run TestCodecs_measure -test.v'
+sh -c 'echo $$ > cgroup.procs; exec env VENN_CODEC_BENCH_MIB=2048 ... ./run.test -test.run TestCodecs_measure -test.v'
 ```
 
 `MAJ:MIN` is the data directory's block device, from `lsblk`.

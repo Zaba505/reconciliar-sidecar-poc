@@ -10,9 +10,9 @@ import (
 )
 
 // serviceName is the service.name of the sidecar's telemetry.
-const serviceName = "recon-sidecar"
+const serviceName = "venn-sidecar"
 
-// logLevels maps RECON_LOG_LEVEL's values onto OpenTelemetry severities.
+// logLevels maps VENN_LOG_LEVEL's values onto OpenTelemetry severities.
 var logLevels = map[string]log.Severity{
 	"debug": log.SeverityDebug,
 	"info":  log.SeverityInfo,
@@ -21,7 +21,7 @@ var logLevels = map[string]log.Severity{
 }
 
 // Telemetry is the sidecar's telemetry.Builder. Logs go to stdout as JSON.
-// RECON_METRICS_EXPORTER sets where metrics go, and RECON_LOG_LEVEL the
+// VENN_METRICS_EXPORTER sets where metrics go, and VENN_LOG_LEVEL the
 // lowest severity logged.
 func Telemetry(ctx context.Context, p bedrock.Process, dial telemetry.Dialer) (telemetry.SDK, error) {
 	s, err := telemetrySettings(ctx, p.Environment)
@@ -39,11 +39,11 @@ func telemetrySettings(ctx context.Context, env bedrock.Environment) (telemetry.
 	}
 	v, err := config.Struct(func(r *config.Resolver) vars {
 		return vars{
-			metrics: r.Get(config.Env(env, "RECON_METRICS_EXPORTER").
+			metrics: r.Get(config.Env(env, "VENN_METRICS_EXPORTER").
 				Map(func(s string) telemetry.Exporter { return telemetry.Exporter(s) }).
 				Default(telemetry.ExporterNone).
 				Validate(telemetry.CheckExporter)),
-			level: r.Get(config.Env(env, "RECON_LOG_LEVEL").
+			level: r.Get(config.Env(env, "VENN_LOG_LEVEL").
 				Parse(config.OneOf("debug", "info", "warn", "error")).
 				Map(func(s string) log.Severity { return logLevels[s] }).
 				Default(log.SeverityInfo)),

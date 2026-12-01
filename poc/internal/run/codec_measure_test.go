@@ -19,7 +19,7 @@ import (
 
 	"poc/e2e/gen"
 	"poc/e2e/harness"
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/join"
 	"poc/internal/mem"
 	"poc/internal/record"
@@ -28,29 +28,29 @@ import (
 
 // TestCodecs_measure ingests, seals and joins realistic records with each
 // spill codec, on a real filesystem, and logs what each phase took. It
-// runs only when RECON_CODEC_BENCH_MIB is set:
+// runs only when VENN_CODEC_BENCH_MIB is set:
 //
-//   - RECON_CODEC_BENCH_MIB: MiB of key and value bytes, both sides.
-//   - RECON_CODEC_BENCH_DIR: the data root; a temporary directory if unset.
-//   - RECON_CODEC_BENCH_BUDGET_MIB: the memory budget, 128 by default.
-//   - RECON_CODEC_BENCH_DATA: left/right profiles and the encoding, as
+//   - VENN_CODEC_BENCH_MIB: MiB of key and value bytes, both sides.
+//   - VENN_CODEC_BENCH_DIR: the data root; a temporary directory if unset.
+//   - VENN_CODEC_BENCH_BUDGET_MIB: the memory budget, 128 by default.
+//   - VENN_CODEC_BENCH_DATA: left/right profiles and the encoding, as
 //     Payment/BankLine/protobuf, the default.
-//   - RECON_CODEC_BENCH_CODECS: the codecs, none,s2,zstd by default.
-//   - RECON_CODEC_BENCH_DROP_CACHES: 1 to empty the page cache before each
-//     Join, so that it reads the disk; it needs root.
+//   - VENN_CODEC_BENCH_CODECS: the codecs, none,s2,zstd by default.
+//   - VENN_CODEC_BENCH_DROP_CACHES: 1 to empty the page cache before each
+//     Classify, so that it reads the disk; it needs root.
 //
 // The records are generated before the clock starts, ingested over 4
-// streams at once, and dropped before the Join, so that the garbage
+// streams at once, and dropped before the Classify, so that the garbage
 // collector's work on them doesn't count. To measure a slow disk, run the
 // test binary in a cgroup that throttles the data root's device.
 func TestCodecs_measure(t *testing.T) {
-	mib, _ := strconv.Atoi(os.Getenv("RECON_CODEC_BENCH_MIB"))
+	mib, _ := strconv.Atoi(os.Getenv("VENN_CODEC_BENCH_MIB"))
 	if mib <= 0 {
-		t.Skip("set RECON_CODEC_BENCH_MIB to the MiB of records to measure")
+		t.Skip("set VENN_CODEC_BENCH_MIB to the MiB of records to measure")
 	}
-	root := cmp.Or(os.Getenv("RECON_CODEC_BENCH_DIR"), t.TempDir())
-	budget, _ := strconv.Atoi(cmp.Or(os.Getenv("RECON_CODEC_BENCH_BUDGET_MIB"), "128"))
-	data := strings.Split(cmp.Or(os.Getenv("RECON_CODEC_BENCH_DATA"), "Payment/BankLine/protobuf"), "/")
+	root := cmp.Or(os.Getenv("VENN_CODEC_BENCH_DIR"), t.TempDir())
+	budget, _ := strconv.Atoi(cmp.Or(os.Getenv("VENN_CODEC_BENCH_BUDGET_MIB"), "128"))
+	data := strings.Split(cmp.Or(os.Getenv("VENN_CODEC_BENCH_DATA"), "Payment/BankLine/protobuf"), "/")
 	enc, err := gen.ParseEncoding(data[2])
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +69,7 @@ func TestCodecs_measure(t *testing.T) {
 	t.Logf("%s: %d MiB of keys and values, under a budget of %d MiB, in %s", strings.Join(data, "/"), mib, budget, root)
 
 	var rows []string
-	for _, name := range strings.Split(cmp.Or(os.Getenv("RECON_CODEC_BENCH_CODECS"), "none,s2,zstd"), ",") {
+	for _, name := range strings.Split(cmp.Or(os.Getenv("VENN_CODEC_BENCH_CODECS"), "none,s2,zstd"), ",") {
 		codec, err := spill.ParseCodec(name)
 		if err != nil {
 			t.Fatal(err)
@@ -77,7 +77,7 @@ func TestCodecs_measure(t *testing.T) {
 		row := measureCodec(t, filepath.Join(root, fmt.Sprintf("codec-%s-%d", name, time.Now().UnixNano())), codec, int64(budget)<<20, cfg)
 		rows = append(rows, row)
 	}
-	t.Logf("\n| Codec | Files | On disk / records | Ingest s | Spill stall s | Seal s | Join s | Join read MiB | Join preads | Ingest+Seal CPU s | Join CPU s |\n|---|---|---|---|---|---|---|---|---|---|---|\n%s", strings.Join(rows, "\n"))
+	t.Logf("\n| Codec | Files | On disk / records | Ingest s | Spill stall s | Seal s | Classify s | Classify read MiB | Classify preads | Ingest+Seal CPU s | Classify CPU s |\n|---|---|---|---|---|---|---|---|---|---|---|\n%s", strings.Join(rows, "\n"))
 }
 
 // measureMessages generates cfg's records for streams streams, in
@@ -97,12 +97,12 @@ func measureMessages(cfg gen.Config, streams int) ([][]message, int64) {
 				ms = append(ms, message{side: side})
 			}
 			m := &ms[len(ms)-1]
-			m.records = append(m.records, &reconv1.Record{Key: r.Key, Value: r.Value})
+			m.records = append(m.records, &vennv1.Record{Key: r.Key, Value: r.Value})
 			msgs[p] = ms
 			raw += int64(record.Len(len(r.Key), len(r.Value)))
 		}
 		for i := range msgs[p] {
-			msgs[p][i].size = int64(proto.Size(&reconv1.RecordBatch{Records: msgs[p][i].records}))
+			msgs[p][i].size = int64(proto.Size(&vennv1.RecordBatch{Records: msgs[p][i].records}))
 		}
 	}
 	return msgs, raw
@@ -130,7 +130,6 @@ func measureCodec(t *testing.T, dir string, codec spill.Codec, limit int64, cfg 
 	m, err := NewManager(fsys, pool, disk, Config{
 		DataDir:          dir,
 		MaxRuns:          1,
-		MaxBuckets:       4096,
 		OutputBatchBytes: 1 << 20,
 		JoinParallelism:  4,
 		MaxMatchBytes:    3 << 20,
@@ -141,7 +140,7 @@ func measureCodec(t *testing.T, dir string, codec spill.Codec, limit int64, cfg 
 		t.Fatal(err)
 	}
 	defer m.Close(t.Context())
-	id, err := m.Create(4096)
+	id, err := m.Create()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +172,7 @@ func measureCodec(t *testing.T, dir string, codec spill.Codec, limit int64, cfg 
 	msgs = nil
 	runtime.GC()
 
-	if os.Getenv("RECON_CODEC_BENCH_DROP_CACHES") == "1" {
+	if os.Getenv("VENN_CODEC_BENCH_DROP_CACHES") == "1" {
 		syscall.Sync()
 		if err := os.WriteFile("/proc/sys/vm/drop_caches", []byte("3"), 0); err != nil {
 			t.Fatalf("drop the page cache: %v", err)
@@ -181,7 +180,7 @@ func measureCodec(t *testing.T, dir string, codec spill.Codec, limit int64, cfg 
 	}
 	start, cpu = time.Now(), cpuTime()
 	var results int64
-	err = r.Join(t.Context(), join.NewFilter(nil), func(resp *reconv1.JoinResponse) error {
+	err = r.Classify(t.Context(), join.NewFilter(nil), func(resp *vennv1.ClassifyResponse) error {
 		results += int64(len(resp.GetResults()))
 		return nil
 	})
@@ -189,13 +188,13 @@ func measureCodec(t *testing.T, dir string, codec spill.Codec, limit int64, cfg 
 		t.Fatal(err)
 	}
 	joined, joinCPU := time.Since(start), cpuTime()-cpu
-	j := logs.find("join finished")[0]
+	j := logs.find("classify finished")[0]
 
-	fileBytes := sealed["recon.spill_file_bytes"].Int64()
+	fileBytes := sealed["venn.spill_file_bytes"].Int64()
 	t.Logf("%v: %d files of %d MiB for %d MiB of records; ingest %.2fs, spills %.2fs, seal %.2fs, join %.2fs of %d results with %d workers and read buffers of %d KiB; %d MiB read in %d preads; disk peak %d MiB",
-		codec, sealed["recon.run_files"].Int64(), fileBytes>>20, raw>>20, ingest.Seconds(), sealed["recon.spill_seconds"].Float64(), seal.Seconds(), joined.Seconds(),
-		results, j["recon.join_workers"].Int64(), j["recon.join_read_buffer_bytes"].Int64()>>10, j["recon.join_bytes_read"].Int64()>>20, j["recon.join_reads"].Int64(), disk.Peak()>>20)
+		codec, sealed["venn.run_files"].Int64(), fileBytes>>20, raw>>20, ingest.Seconds(), sealed["venn.spill_seconds"].Float64(), seal.Seconds(), joined.Seconds(),
+		results, j["venn.join_workers"].Int64(), j["venn.join_read_buffer_bytes"].Int64()>>10, j["venn.join_bytes_read"].Int64()>>20, j["venn.join_reads"].Int64(), disk.Peak()>>20)
 	return fmt.Sprintf("| %v | %d | %.2f | %.1f | %.1f | %.2f | %.1f | %d | %d | %.1f | %.1f |",
-		codec, sealed["recon.run_files"].Int64(), float64(fileBytes)/float64(raw), ingest.Seconds(), sealed["recon.spill_seconds"].Float64(), seal.Seconds(),
-		joined.Seconds(), j["recon.join_bytes_read"].Int64()>>20, j["recon.join_reads"].Int64(), ingestCPU.Seconds(), joinCPU.Seconds())
+		codec, sealed["venn.run_files"].Int64(), float64(fileBytes)/float64(raw), ingest.Seconds(), sealed["venn.spill_seconds"].Float64(), seal.Seconds(),
+		joined.Seconds(), j["venn.join_bytes_read"].Int64()>>20, j["venn.join_reads"].Int64(), ingestCPU.Seconds(), joinCPU.Seconds())
 }

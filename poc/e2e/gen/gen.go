@@ -1,4 +1,4 @@
-// Package gen generates synthetic runs for the e2e tests, and checks Join
+// Package gen generates synthetic runs for the e2e tests, and checks Classify
 // output against them without holding the dataset (§8.3).
 //
 // Data comes from a Config: key k gets Counts(k) left and right records,

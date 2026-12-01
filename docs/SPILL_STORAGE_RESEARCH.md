@@ -2,6 +2,8 @@
 
 Nov 17, 2026
 
+> The API has since been renamed (`recon.v1` is now `venn.v1`, its `Join` RPC is `Classify`, and the sidecar is `venn-sidecar`); this report keeps the names it was written with.
+
 The volumes a sidecar pod is likely to get reward three things: few passes over the data, large requests, and few file operations. Sorted runs written to one append-only file per run meets all three. The per-bucket designs in the [bucket architecture evaluation](BUCKET_ARCHITECTURE_EVALUATION.md) miss at least one.
 
 ## Why the lab result needs this

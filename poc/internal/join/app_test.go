@@ -15,15 +15,15 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/app"
 	"poc/internal/join"
 )
 
-// TestApp_a_dropped_record_ends_the_Join_INTERNAL runs the App in-process
+// TestApp_a_dropped_record_ends_the_Classify_INTERNAL runs the App in-process
 // and joins with the test hook set. It lives here, in package join_test,
 // because the hook is unexported in package join.
-func TestApp_a_dropped_record_ends_the_Join_INTERNAL(t *testing.T) {
+func TestApp_a_dropped_record_ends_the_Classify_INTERNAL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ca := humustest.NewCA(t)
 		cert := ca.Issue(t, "localhost").TLS()
@@ -39,19 +39,19 @@ func TestApp_a_dropped_record_ends_the_Join_INTERNAL(t *testing.T) {
 		p, exit := humustest.Start(t, app.Init,
 			humustest.WithApp(humus.WithHost(h.Host()), humus.WithTelemetry(humustest.NewTelemetry().Builder())),
 			humustest.WithEnv(map[string]string{
-				"RECON_LISTEN":             ":7443",
-				"RECON_TLS_CERT_FILE":      h.Path("cert.pem"),
-				"RECON_TLS_KEY_FILE":       h.Path("key.pem"),
-				"RECON_DATA_DIR":           h.Path("data"),
-				"RECON_MEMORY_LIMIT_BYTES": "64MiB",
-				"RECON_DISK_LIMIT_BYTES":   "64MiB",
+				"VENN_LISTEN":             ":7443",
+				"VENN_TLS_CERT_FILE":      h.Path("cert.pem"),
+				"VENN_TLS_KEY_FILE":       h.Path("key.pem"),
+				"VENN_DATA_DIR":           h.Path("data"),
+				"VENN_MEMORY_LIMIT_BYTES": "64MiB",
+				"VENN_DISK_LIMIT_BYTES":   "64MiB",
 			}),
 		)
 		synctest.Wait()
-		c := reconv1.NewReconcilerClient(grpcservertest.NewClient(t, h, "localhost:7443", ca.Pool()))
+		c := vennv1.NewVennClient(grpcservertest.NewClient(t, h, "localhost:7443", ca.Pool()))
 		ctx := t.Context()
 
-		created, err := c.CreateRun(ctx, &reconv1.CreateRunRequest{BucketCount: 4})
+		created, err := c.CreateRun(ctx, &vennv1.CreateRunRequest{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -60,19 +60,19 @@ func TestApp_a_dropped_record_ends_the_Join_INTERNAL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		records := &reconv1.RecordBatch{Records: []*reconv1.Record{{Key: []byte("a")}, {Key: []byte("b")}}}
-		if err := stream.Send(&reconv1.IngestRequest{RunId: id, Batch: &reconv1.IngestRequest_Left{Left: records}}); err != nil {
+		records := &vennv1.RecordBatch{Records: []*vennv1.Record{{Key: []byte("a")}, {Key: []byte("b")}}}
+		if err := stream.Send(&vennv1.IngestRequest{RunId: id, Batch: &vennv1.IngestRequest_Left{Left: records}}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := stream.CloseAndRecv(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := c.SealRun(ctx, &reconv1.SealRunRequest{RunId: id}); err != nil {
+		if _, err := c.SealRun(ctx, &vennv1.SealRunRequest{RunId: id}); err != nil {
 			t.Fatal(err)
 		}
 
 		join.DropRecord(t)
-		js, err := c.Join(ctx, &reconv1.JoinRequest{RunId: id})
+		js, err := c.Classify(ctx, &vennv1.ClassifyRequest{RunId: id})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,7 +80,7 @@ func TestApp_a_dropped_record_ends_the_Join_INTERNAL(t *testing.T) {
 			_, err = js.Recv()
 		}
 		if errors.Is(err, io.EOF) || status.Code(err) != codes.Internal {
-			t.Errorf("Join with a dropped record: %v, want INTERNAL", err)
+			t.Errorf("Classify with a dropped record: %v, want INTERNAL", err)
 		}
 
 		p.Signal(syscall.SIGTERM)

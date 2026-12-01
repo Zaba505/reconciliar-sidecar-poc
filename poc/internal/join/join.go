@@ -38,7 +38,7 @@ import (
 
 	"github.com/z5labs/humus"
 
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/buffer"
 	"poc/internal/mem"
 	"poc/internal/merge"
@@ -76,17 +76,17 @@ var dropRecord atomic.Bool
 // errStopped ends the tasks after one that failed.
 var errStopped = errors.New("join: an earlier task failed")
 
-// Filter is the set of states a Join returns.
+// Filter is the set of regions a Classify returns.
 type Filter [4]bool
 
-// NewFilter returns the Filter of states, all of them when states is
-// empty. The states must be valid, non-UNSPECIFIED values.
-func NewFilter(states []reconv1.JoinState) Filter {
+// NewFilter returns the Filter of regions, all of them when regions is
+// empty. The regions must be valid, non-UNSPECIFIED values.
+func NewFilter(regions []vennv1.Region) Filter {
 	var f Filter
-	if len(states) == 0 {
+	if len(regions) == 0 {
 		return Filter{false, true, true, true}
 	}
-	for _, s := range states {
+	for _, s := range regions {
 		f[s] = true
 	}
 	return f
@@ -95,9 +95,9 @@ func NewFilter(states []reconv1.JoinState) Filter {
 // oneSided reports whether f returns the one-sided results of side.
 func (f Filter) oneSided(side record.Side) bool {
 	if side == record.Left {
-		return f[reconv1.JoinState_JOIN_STATE_LEFT_ONLY]
+		return f[vennv1.Region_REGION_LEFT_ONLY]
 	}
-	return f[reconv1.JoinState_JOIN_STATE_RIGHT_ONLY]
+	return f[vennv1.Region_REGION_RIGHT_ONLY]
 }
 
 // HotKeyError is the failure of a Join because one key's Match would be
@@ -241,7 +241,7 @@ func readBuffer(pool *mem.Pool, workers, files int, dec, maxMatch, batch int64) 
 // send, a *HotKeyError, or ErrControlTotals. When tasks fail, the error is
 // that of the first of them in the plan, so it doesn't depend on which
 // worker got there first.
-func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer, opts Options, send func(*reconv1.JoinResponse) error) (Stats, error) {
+func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer, opts Options, send func(*vennv1.ClassifyResponse) error) (Stats, error) {
 	batch := opts.OutputBatchBytes
 	maxMatch := MaxMatch(pool.Limit(), opts)
 	want := maxWorkers(pool.Limit(), max(opts.Parallelism, 1), maxMatch, batch)
@@ -579,7 +579,7 @@ func (w *worker) run(t task) error {
 				err = w.single(src, h, key)
 				break
 			}
-			if err = e.start(h.Hash, key, w.f[reconv1.JoinState_JOIN_STATE_BOTH] || w.f[reconv1.JoinState_JOIN_STATE_LEFT_ONLY]); err == nil {
+			if err = e.start(h.Hash, key, w.f[vennv1.Region_REGION_BOTH] || w.f[vennv1.Region_REGION_LEFT_ONLY]); err == nil {
 				err = e.add(h.Side, h.ValLen, src)
 			}
 		}

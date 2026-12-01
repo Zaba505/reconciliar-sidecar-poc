@@ -1,7 +1,10 @@
-// Reconciliation join sidecar, API v1.
+// Venn sidecar, API v1. Classifies every key of two datasets as left only,
+// right only or both: the step a reconciliation service builds on before it
+// compares values.
 //
 // Lifecycle: CreateRun -> Ingest (any number of concurrent streams, each
-//            carrying either side) -> SealRun -> Join (repeatable) -> DeleteRun.
+//            carrying either side) -> SealRun -> Classify (repeatable) ->
+//            DeleteRun.
 //
 // Records are opaque bytes: a key, compared byte for byte, and a value,
 // returned exactly as received. The sidecar never interprets either one.
@@ -9,14 +12,14 @@
 // Streams carry only data. A stream's outcome is its final gRPC status, and OK
 // means it completed.
 //
-// Errors use standard gRPC status codes. A ReconError is attached as a status
+// Errors use standard gRPC status codes. An ErrorDetail is attached as a status
 // detail so clients can branch on a machine-readable reason.
 
 syntax = "proto3";
 
-package recon.v1;
+package venn.v1;
 
-service Reconciler {
+service Venn {
   // Creates a run and returns its sidecar-generated ID. Not idempotent: each
   // call creates a new run.
   rpc CreateRun(CreateRunRequest) returns (CreateRunResponse);
@@ -34,10 +37,10 @@ service Reconciler {
   // say, the run stays open with every record, and SealRun may be retried.
   rpc SealRun(SealRunRequest) returns (SealRunResponse);
 
-  // Streams the full outer join of a sealed run, in no particular order. The
-  // join is complete only when the stream closes with OK. Read-only and
-  // repeatable.
-  rpc Join(JoinRequest) returns (stream JoinResponse);
+  // Streams every key of a sealed run, classified as left only, right only
+  // or both, in no particular order. The classification is complete only
+  // when the stream closes with OK. Read-only and repeatable.
+  rpc Classify(ClassifyRequest) returns (stream ClassifyResponse);
 
   // Deletes a run's data and cancels its open streams. Idempotent. Runs never
   // expire, so clients must delete every run they create.
@@ -79,11 +82,11 @@ message RecordBatch {
 // Create
 // ---------------------------------------------------------------------------
 
+// Empty: the sidecar sorts records instead of partitioning them into
+// buckets, so nothing needs sizing to the data.
 message CreateRunRequest {
-  // Required, from 1 to the sidecar's maximum, and otherwise ignored: the
-  // sidecar sorts records instead of partitioning them into buckets, so
-  // nothing needs sizing to the data.
-  uint32 bucket_count = 1;
+  reserved 1;
+  reserved "bucket_count";
 }
 
 message CreateRunResponse {
@@ -129,29 +132,30 @@ message SideTotals {
 }
 
 // ---------------------------------------------------------------------------
-// Join
+// Classify
 // ---------------------------------------------------------------------------
 
-enum JoinState {
-  JOIN_STATE_UNSPECIFIED = 0;
-  JOIN_STATE_LEFT_ONLY = 1;
-  JOIN_STATE_RIGHT_ONLY = 2;
-  JOIN_STATE_BOTH = 3;
+// A region of the Venn diagram of the two sides' keys.
+enum Region {
+  REGION_UNSPECIFIED = 0;
+  REGION_LEFT_ONLY = 1;
+  REGION_RIGHT_ONLY = 2;
+  REGION_BOTH = 3;
 }
 
-message JoinRequest {
+message ClassifyRequest {
   RunId run_id = 1;
-  // States to return. Empty = all.
-  repeated JoinState states = 2;
+  // Regions to return. Empty = all.
+  repeated Region regions = 2;
 }
 
-// A batch of join results, about 1 MiB.
-message JoinResponse {
-  repeated JoinResult results = 1;
+// A batch of results, about 1 MiB.
+message ClassifyResponse {
+  repeated ClassifyResult results = 1;
 }
 
-// One join result. The oneof case is its Venn state.
-message JoinResult {
+// One result. The oneof case is its region.
+message ClassifyResult {
   oneof result {
     Record left_only = 1;   // a left record whose key is empty or has no right records
     Record right_only = 2;  // a right record whose key is empty or has no left records
@@ -189,14 +193,14 @@ enum ErrorReason {
   ERROR_REASON_RUN_WRONG_STATE = 3;      // FAILED_PRECONDITION
   ERROR_REASON_RUN_FAILED = 4;           // FAILED_PRECONDITION
   ERROR_REASON_INGEST_IN_PROGRESS = 5;   // FAILED_PRECONDITION (seal with open streams)
-  ERROR_REASON_JOIN_IN_PROGRESS = 6;     // FAILED_PRECONDITION
+  ERROR_REASON_CLASSIFY_IN_PROGRESS = 6; // FAILED_PRECONDITION
   ERROR_REASON_MEMORY_EXHAUSTED = 7;     // RESOURCE_EXHAUSTED
   ERROR_REASON_DISK_EXHAUSTED = 8;       // RESOURCE_EXHAUSTED
   ERROR_REASON_TOO_MANY_RUNS = 9;        // RESOURCE_EXHAUSTED
   ERROR_REASON_HOT_KEY = 10;             // RESOURCE_EXHAUSTED (a Match over the maximum match size)
 }
 
-message ReconError {
+message ErrorDetail {
   ErrorReason reason = 1;
   string detail = 2;
   HotKey hot_key = 3;  // set for HOT_KEY

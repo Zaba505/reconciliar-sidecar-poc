@@ -21,7 +21,7 @@ const (
 	CAFile        = "ca.pem"
 	CertFile      = "server.pem"
 	KeyFile       = "server-key.pem"
-	ContainerTLS  = "/etc/recon/tls"
+	ContainerTLS  = "/etc/venn/tls"
 	certValidity  = 30 * 24 * time.Hour
 	certBackdated = time.Hour
 )
@@ -47,7 +47,7 @@ func WriteCerts(dir string) (*Certs, error) {
 	}
 	caTmpl := &x509.Certificate{
 		SerialNumber:          serial(),
-		Subject:               pkix.Name{CommonName: "recon-sidecar test CA"},
+		Subject:               pkix.Name{CommonName: "venn-sidecar test CA"},
 		NotBefore:             now.Add(-certBackdated),
 		NotAfter:              now.Add(certValidity),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,

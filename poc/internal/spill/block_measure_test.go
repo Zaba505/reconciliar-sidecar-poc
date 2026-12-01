@@ -19,17 +19,17 @@ import (
 // TestBlocks_measure writes realistic records, sorted as a spill writes
 // them, as files of blocks of each codec and size, and logs the ratio of
 // their records to their bytes, and how fast one core compresses and
-// decodes their blocks. It runs only when RECON_BLOCK_BENCH_MIB is set:
+// decodes their blocks. It runs only when VENN_BLOCK_BENCH_MIB is set:
 //
-//   - RECON_BLOCK_BENCH_MIB: MiB of key and value bytes, both sides.
-//   - RECON_BLOCK_BENCH_DATA: left/right profiles and the encoding, as
+//   - VENN_BLOCK_BENCH_MIB: MiB of key and value bytes, both sides.
+//   - VENN_BLOCK_BENCH_DATA: left/right profiles and the encoding, as
 //     Payment/BankLine/protobuf, the default.
 func TestBlocks_measure(t *testing.T) {
-	mib, _ := strconv.Atoi(os.Getenv("RECON_BLOCK_BENCH_MIB"))
+	mib, _ := strconv.Atoi(os.Getenv("VENN_BLOCK_BENCH_MIB"))
 	if mib <= 0 {
-		t.Skip("set RECON_BLOCK_BENCH_MIB to the MiB of records to measure")
+		t.Skip("set VENN_BLOCK_BENCH_MIB to the MiB of records to measure")
 	}
-	data := strings.Split(cmp.Or(os.Getenv("RECON_BLOCK_BENCH_DATA"), "Payment/BankLine/protobuf"), "/")
+	data := strings.Split(cmp.Or(os.Getenv("VENN_BLOCK_BENCH_DATA"), "Payment/BankLine/protobuf"), "/")
 	enc, err := gen.ParseEncoding(data[2])
 	if err != nil {
 		t.Fatal(err)

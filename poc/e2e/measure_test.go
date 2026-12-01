@@ -19,7 +19,7 @@ import (
 	"poc/e2e/gen"
 	"poc/e2e/gen/stats"
 	"poc/e2e/harness"
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 )
 
 // sampleBytes is about how many spill-format bytes of a run's records a
@@ -34,7 +34,7 @@ const sampleBytes = 64 << 20
 // the data directories on a filesystem that doesn't compress them, such
 // as a btrfs directory made with chattr +m:
 //
-//	RECON_E2E_IMAGE=recon-sidecar:dev RECON_E2E_DATA_ROOT=/var/tmp/recon-e2e-nocomp go test -tags e2e,measure -run TestMeasure -timeout 3h -v ./e2e/
+//	VENN_E2E_IMAGE=venn-sidecar:dev VENN_E2E_DATA_ROOT=/var/tmp/venn-e2e-nocomp go test -tags e2e,measure -run TestMeasure -timeout 3h -v ./e2e/
 //
 // A scenario's name is its encoding, its profiles (left-right, or one for
 // both sides), its size in key and value bytes, its budget and its
@@ -49,7 +49,7 @@ func TestMeasure(t *testing.T) {
 		cfg        gen.Config // its Keys is picked for target, unless set
 		size       string
 		target     int64  // key and value bytes
-		budget     string // RECON_MEMORY_LIMIT_BYTES, "" for the default of 70%
+		budget     string // VENN_MEMORY_LIMIT_BYTES, "" for the default of 70%
 		goMemLimit string // GOMEMLIMIT, "" for none
 	}
 	var scenarios []scenario
@@ -88,7 +88,7 @@ func TestMeasure(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			opts := []harness.Option{harness.Memory(memory)}
 			if sc.budget != "" {
-				opts = append(opts, harness.Env("RECON_MEMORY_LIMIT_BYTES", sc.budget))
+				opts = append(opts, harness.Env("VENN_MEMORY_LIMIT_BYTES", sc.budget))
 			}
 			if sc.goMemLimit != "" {
 				opts = append(opts, harness.Env("GOMEMLIMIT", sc.goMemLimit))
@@ -177,22 +177,22 @@ type measurement struct {
 
 	DataFS harness.Filesystem // of the container's data directory
 
-	IngestSeconds  float64
-	SealSeconds    float64 // a run that spilled writes its last file and may merge files
-	JoinSeconds    float64
-	SpillFiles     int // run files after Seal
-	SpillBytes     int64
-	BudgetBytes    int64
-	Parallelism    int64
-	RunSealed      map[string]any // the run sealed record's attributes
-	JoinFinished   map[string]any // the join finished record's attributes
-	VmHWMBytes     int64          // the sidecar's peak resident set
-	CgroupPeak     int64          // memory.peak of the container's cgroup, page cache included
-	OOMKilled      bool
-	Running        bool
-	IngestError    string
-	JoinError      string
-	ContainerUsage int64 // the harness's sampled peak, page cache included
+	IngestSeconds    float64
+	SealSeconds      float64 // a run that spilled writes its last file and may merge files
+	JoinSeconds      float64
+	SpillFiles       int // run files after Seal
+	SpillBytes       int64
+	BudgetBytes      int64
+	Parallelism      int64
+	RunSealed        map[string]any // the run sealed record's attributes
+	ClassifyFinished map[string]any // the classify finished record's attributes
+	VmHWMBytes       int64          // the sidecar's peak resident set
+	CgroupPeak       int64          // memory.peak of the container's cgroup, page cache included
+	OOMKilled        bool
+	Running          bool
+	IngestError      string
+	JoinError        string
+	ContainerUsage   int64 // the harness's sampled peak, page cache included
 }
 
 // sent counts the records an Ingest stream was given.
@@ -233,14 +233,14 @@ func measure(t *testing.T, name string, cfg gen.Config, target int64, opts ...ha
 	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
 	defer cancel()
 	limits, _ := c.Log("effective limits")
-	m.BudgetBytes, _ = limits.Int("recon.memory_limit_bytes")
-	m.Parallelism, _ = limits.Int("recon.join_parallelism")
+	m.BudgetBytes, _ = limits.Int("venn.memory_limit_bytes")
+	m.Parallelism, _ = limits.Int("venn.join_parallelism")
 	m.DataFS, err = harness.DescribeFilesystem(c.DataDir)
 	if err != nil {
 		t.Logf("describe the data directory's filesystem: %v", err)
 	}
 	if m.DataFS.Compresses {
-		t.Logf("%s is on %s mounted %s, which may compress the spill files; set RECON_E2E_DATA_ROOT to a directory where it doesn't", c.DataDir, m.DataFS.Type, m.DataFS.Options)
+		t.Logf("%s is on %s mounted %s, which may compress the spill files; set VENN_E2E_DATA_ROOT to a directory where it doesn't", c.DataDir, m.DataFS.Type, m.DataFS.Options)
 	}
 
 	// A sidecar that is OOM-killed is a result, not a failure of the test.
@@ -256,7 +256,7 @@ func measure(t *testing.T, name string, cfg gen.Config, target int64, opts ...ha
 		t.Logf("RESULT %s", out)
 	}()
 
-	id := create(ctx, t, c, 1024)
+	id := create(ctx, t, c)
 	start := time.Now()
 	const streams = 4
 	var counts [streams]sent
@@ -292,14 +292,14 @@ func measure(t *testing.T, name string, cfg gen.Config, target int64, opts ...ha
 	m.SealSeconds = time.Since(start).Seconds()
 	m.SpillFiles, m.SpillBytes = spillFiles(t, c, id)
 	for _, r := range c.Logs() {
-		if r.Body == "run sealed" && r.Attributes["recon.run_id"] == id.GetValue() {
+		if r.Body == "run sealed" && r.Attributes["venn.run_id"] == id.GetValue() {
 			m.RunSealed = r.Attributes
 		}
 	}
 
 	start = time.Now()
 	v := gen.NewVerifier(cfg)
-	err = harness.Join(ctx, c.Client, &reconv1.JoinRequest{RunId: id}, v.Add)
+	err = harness.Classify(ctx, c.Client, &vennv1.ClassifyRequest{RunId: id}, v.Add)
 	m.JoinSeconds = time.Since(start).Seconds()
 	if err == nil {
 		err = v.Finish()
@@ -307,14 +307,14 @@ func measure(t *testing.T, name string, cfg gen.Config, target int64, opts ...ha
 	if err != nil {
 		m.JoinError = err.Error()
 	}
-	if rec, ok := lastJoinFinished(c, id); ok {
-		m.JoinFinished = rec.Attributes
+	if rec, ok := lastClassifyFinished(c, id); ok {
+		m.ClassifyFinished = rec.Attributes
 	}
 }
 
 // inspect returns a field of the container's inspect output.
 func inspect(t *testing.T, c *harness.Container, format string) string {
-	engine := or(os.Getenv("RECON_E2E_ENGINE"), "podman")
+	engine := or(os.Getenv("VENN_E2E_ENGINE"), "podman")
 	out, err := exec.Command(engine, "inspect", "--format", format, c.ID).Output()
 	if err != nil {
 		t.Logf("inspect %s: %v", format, err)

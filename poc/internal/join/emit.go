@@ -7,7 +7,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/mem"
 	"poc/internal/merge"
 	"poc/internal/record"
@@ -16,7 +16,7 @@ import (
 // sendRequest asks the sender to send resp, and to reply on sent with the
 // send's error.
 type sendRequest struct {
-	resp *reconv1.JoinResponse
+	resp *vennv1.ClassifyResponse
 	sent chan<- error
 }
 
@@ -75,7 +75,7 @@ func (s *slab[T]) get(e *emitter) (*T, error) {
 func (s *slab[T]) reset() { s.c, s.i = 0, 0 }
 
 // emitter turns the records of a worker's merge into results, batches them
-// into JoinResponses of about limit bytes, and hands those to the sender.
+// into ClassifyResponses of about limit bytes, and hands those to the sender.
 //
 // Keys and values are copied from the merge's sources into the arena: a
 // list of chunks holding the batch's results and then the group in
@@ -103,17 +103,17 @@ type emitter struct {
 	chunks    []*chunk // the batch's, then the group's from gfirst
 	spare     []*chunk // emptied chunks of chunkSize
 
-	results []*reconv1.JoinResult
+	results []*vennv1.ClassifyResult
 	wire    int64 // the batch's encoded size
 	structs int64 // the memory of the batch's structs
 	batches int64
 
-	jr      slab[reconv1.JoinResult]
-	both    slab[reconv1.JoinResult_Both]
-	match   slab[reconv1.Match]
-	lo      slab[reconv1.JoinResult_LeftOnly]
-	ro      slab[reconv1.JoinResult_RightOnly]
-	rec     slab[reconv1.Record]
+	jr      slab[vennv1.ClassifyResult]
+	both    slab[vennv1.ClassifyResult_Both]
+	match   slab[vennv1.Match]
+	lo      slab[vennv1.ClassifyResult_LeftOnly]
+	ro      slab[vennv1.ClassifyResult_RightOnly]
+	rec     slab[vennv1.Record]
 	pending int64 // reserved for the batch's Matches' value slices
 
 	// The group in progress: one key, its left values, then its right ones.
@@ -266,7 +266,7 @@ func (e *emitter) add(side record.Side, n int, src merge.Source) error {
 		e.nl++
 	} else {
 		e.nr++
-		if e.nl > 0 && e.hold && !e.f[reconv1.JoinState_JOIN_STATE_BOTH] {
+		if e.nl > 0 && e.hold && !e.f[vennv1.Region_REGION_BOTH] {
 			// A Match, which the filter leaves out: nothing of it is sent.
 			e.hold = false
 			e.gvals = e.gvals[:0]
@@ -361,9 +361,9 @@ func optField(n int) int64 {
 
 // resultBytes is the memory a result's structs take: the larger of a
 // Match's and a one-sided result's, and its slot in the batch.
-var resultBytes = int64(unsafe.Sizeof(reconv1.JoinResult{})) + 8 + max(
-	int64(unsafe.Sizeof(reconv1.JoinResult_Both{})+unsafe.Sizeof(reconv1.Match{})),
-	int64(unsafe.Sizeof(reconv1.JoinResult_LeftOnly{})+unsafe.Sizeof(reconv1.Record{})))
+var resultBytes = int64(unsafe.Sizeof(vennv1.ClassifyResult{})) + 8 + max(
+	int64(unsafe.Sizeof(vennv1.ClassifyResult_Both{})+unsafe.Sizeof(vennv1.Match{})),
+	int64(unsafe.Sizeof(vennv1.ClassifyResult_LeftOnly{})+unsafe.Sizeof(vennv1.Record{})))
 
 // full reports whether the batch has reached its limit, in encoded bytes or
 // in the memory of its structs, which for small results is several times
@@ -380,13 +380,13 @@ func (e *emitter) room(size int64) error {
 }
 
 // push adds a result of size bytes to the batch.
-func (e *emitter) push(r *reconv1.JoinResult, size int64) error {
+func (e *emitter) push(r *vennv1.ClassifyResult, size int64) error {
 	if len(e.results) == cap(e.results) {
 		n := max(256, 2*cap(e.results))
 		if err := e.reserve(int64(n) * 8); err != nil {
 			return err
 		}
-		e.results = append(make([]*reconv1.JoinResult, 0, n), e.results...)
+		e.results = append(make([]*vennv1.ClassifyResult, 0, n), e.results...)
 	}
 	e.results = append(e.results, r)
 	e.wire += size
@@ -397,7 +397,7 @@ func (e *emitter) push(r *reconv1.JoinResult, size int64) error {
 // build builds a result with fn and adds it to the batch. If that fails for
 // want of memory, it sends the batch, which frees the structs, and builds
 // it again.
-func (e *emitter) build(size int64, fn func() (*reconv1.JoinResult, error)) error {
+func (e *emitter) build(size int64, fn func() (*vennv1.ClassifyResult, error)) error {
 	if err := e.room(size); err != nil {
 		return err
 	}
@@ -447,7 +447,7 @@ func (e *emitter) emitMatch() error {
 func (e *emitter) emitRecord(side record.Side, i int) error {
 	key, value := e.gkey, e.gvals[i]
 	size := bytesField(int(bytesField(int(optField(len(key)) + optField(len(value))))))
-	return e.build(size, func() (*reconv1.JoinResult, error) {
+	return e.build(size, func() (*vennv1.ClassifyResult, error) {
 		r, err := e.jr.get(e)
 		if err != nil {
 			return nil, err
@@ -486,7 +486,7 @@ func (e *emitter) flush() error {
 	if len(e.results) == 0 {
 		return nil
 	}
-	resp := &reconv1.JoinResponse{Results: e.results}
+	resp := &vennv1.ClassifyResponse{Results: e.results}
 	select {
 	case e.sends <- sendRequest{resp, e.sent}:
 	case <-e.ctx.Done():

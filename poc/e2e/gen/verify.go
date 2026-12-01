@@ -11,23 +11,23 @@ import (
 	"github.com/zeebo/xxh3"
 
 	"poc/e2e/harness"
-	reconv1 "poc/gen/recon/v1"
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/oracle"
 )
 
 // maxWorkers caps a Verifier's workers: 8 regenerate values faster than a
-// Join sends them.
+// Classify sends them.
 const maxWorkers = 8
 
 // roundPerWorker is how many results a round holds per worker, enough
 // that starting a round costs little.
 const roundPerWorker = 512
 
-// Verifier checks a Join's results against a Config as they stream by. It
+// Verifier checks a Classify's results against a Config as they stream by. It
 // keeps 4 bits per key: one for its Match, and one for each one-sided
 // record.
 //
-// Regenerating values is slower than a Join sends them, so Add only parses
+// Regenerating values is slower than a Classify sends them, so Add only parses
 // a result's key and queues the result for one of W workers. The workers
 // check the queued results in rounds: while they check one round, Add
 // queues the next. Key k belongs to worker (k/16) mod W, so no two workers
@@ -48,13 +48,13 @@ type Verifier struct {
 	done    bool // Finish was called
 }
 
-// result is a JoinResult taken apart: key k's Match, or one of its
+// result is a ClassifyResult taken apart: key k's Match, or one of its
 // records on side.
 type result struct {
 	k     int
 	side  harness.Side // the record's side, 0 for a Match
 	value []byte
-	match *reconv1.Match
+	match *vennv1.Match
 }
 
 // worker checks the results of its keys with its own generator, and
@@ -84,10 +84,10 @@ func newVerifier(c Config, workers int) *Verifier {
 }
 
 // Add checks one result: it checks the key now and queues the rest. It
-// returns the first error found so far in any result, so that a Join can
+// returns the first error found so far in any result, so that a Classify can
 // stop at it, and Finish returns that error too. r must not change until
 // Finish returns, since a worker may still be reading it.
-func (v *Verifier) Add(r *reconv1.JoinResult) error {
+func (v *Verifier) Add(r *vennv1.ClassifyResult) error {
 	if err := v.err(); err != nil {
 		return err
 	}
@@ -99,11 +99,11 @@ func (v *Verifier) Add(r *reconv1.JoinResult) error {
 		key []byte
 	)
 	switch x := r.GetResult().(type) {
-	case *reconv1.JoinResult_LeftOnly:
+	case *vennv1.ClassifyResult_LeftOnly:
 		res.side, key, res.value = harness.Left, x.LeftOnly.GetKey(), x.LeftOnly.GetValue()
-	case *reconv1.JoinResult_RightOnly:
+	case *vennv1.ClassifyResult_RightOnly:
 		res.side, key, res.value = harness.Right, x.RightOnly.GetKey(), x.RightOnly.GetValue()
-	case *reconv1.JoinResult_Both:
+	case *vennv1.ClassifyResult_Both:
 		res.match, key = x.Both, x.Both.GetKey()
 	default:
 		return v.fail(errors.New("a result with no state"))
@@ -328,14 +328,14 @@ func sideName(s harness.Side) string {
 // other returns the side that isn't s.
 func other(s harness.Side) harness.Side { return harness.Left + harness.Right - s }
 
-// Fingerprint is an order-independent summary of a Join's results: the sum
+// Fingerprint is an order-independent summary of a Classify's results: the sum
 // and XOR of the XXH3 of each canonical result, and their count.
 type Fingerprint struct {
 	Sum, Xor, Count uint64
 }
 
 // Add adds one result.
-func (f *Fingerprint) Add(r *reconv1.JoinResult) {
+func (f *Fingerprint) Add(r *vennv1.ClassifyResult) {
 	h := xxh3.Hash(oracle.Canonical(r))
 	f.Sum += h
 	f.Xor ^= h
