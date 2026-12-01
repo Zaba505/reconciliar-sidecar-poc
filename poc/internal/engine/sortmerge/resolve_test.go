@@ -78,12 +78,12 @@ func TestResolve_rejects_a_setting_it_does_not_know(t *testing.T) {
 }
 
 // TestResolve_rejects_an_algorithm_it_does_not_have sends a JoinAlgorithm
-// naming member 2 of the oneof, as a newer client naming an algorithm this
+// naming member 3 of the oneof, as a newer client naming an algorithm this
 // sidecar doesn't have would: it arrives as an unknown field of
 // JoinAlgorithm, with no member set, and is named by its number.
 func TestResolve_rejects_an_algorithm_it_does_not_have(t *testing.T) {
 	var b []byte
-	b = protowire.AppendTag(b, 2, protowire.BytesType)
+	b = protowire.AppendTag(b, 3, protowire.BytesType)
 	b = protowire.AppendBytes(b, nil)
 	var settings vennv1.JoinAlgorithm
 	if err := proto.Unmarshal(b, &settings); err != nil {
@@ -91,8 +91,8 @@ func TestResolve_rejects_an_algorithm_it_does_not_have(t *testing.T) {
 	}
 	got, err := Algorithm{}.Resolve(&settings)
 	se, ok := errors.AsType[*engine.SettingError](err)
-	if !ok || se.Field != "2" || got != nil {
-		t.Errorf("Resolve of an algorithm numbered 2 = %v, %v; want a SettingError naming field 2", got, err)
+	if !ok || se.Field != "3" || got != nil {
+		t.Errorf("Resolve of an algorithm numbered 3 = %v, %v; want a SettingError naming field 3", got, err)
 	}
 }
 

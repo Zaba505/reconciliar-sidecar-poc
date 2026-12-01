@@ -499,9 +499,9 @@ func TestAPI_CreateRun_names_the_algorithm(t *testing.T) {
 		defer a.stop(t)
 		ctx := t.Context()
 
-		// Member 2 of the oneof, an algorithm this sidecar doesn't have.
+		// Member 3 of the oneof, an algorithm this sidecar doesn't have.
 		var other []byte
-		other = protowire.AppendTag(other, 2, protowire.BytesType)
+		other = protowire.AppendTag(other, 3, protowire.BytesType)
 		other = protowire.AppendBytes(other, nil)
 		// sort_merge's settings carrying field 7, a setting this sidecar
 		// doesn't know.
@@ -519,7 +519,10 @@ func TestAPI_CreateRun_names_the_algorithm(t *testing.T) {
 		}{
 			{"no algorithm", &vennv1.CreateRunRequest{}, []string{"sort_merge"}},
 			{"an empty JoinAlgorithm", &vennv1.CreateRunRequest{JoinAlgorithm: &vennv1.JoinAlgorithm{}}, []string{"sort_merge"}},
-			{"an unknown oneof member", &vennv1.CreateRunRequest{JoinAlgorithm: joinAlgorithm(t, other)}, []string{"2", "sort_merge"}},
+			{"an unknown oneof member", &vennv1.CreateRunRequest{JoinAlgorithm: joinAlgorithm(t, other)}, []string{"3", "sort_merge"}},
+			// hash is in the oneof, but not registered with the sidecar
+			// until its Classify exists.
+			{"hash", &vennv1.CreateRunRequest{JoinAlgorithm: &vennv1.JoinAlgorithm{Algorithm: &vennv1.JoinAlgorithm_Hash{Hash: &vennv1.Hash{}}}}, []string{"hash", "sort_merge"}},
 			{"a setting the sidecar doesn't know", &vennv1.CreateRunRequest{JoinAlgorithm: joinAlgorithm(t, unknownSetting)}, []string{"sort_merge", "field 7"}},
 		} {
 			_, err := a.client.CreateRun(ctx, c.req)

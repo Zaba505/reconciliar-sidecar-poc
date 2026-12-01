@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/z5labs/humus"
 
+	vennv1 "poc/gen/venn/v1"
 	"poc/internal/measure"
 	"poc/internal/mem"
 	"poc/internal/record"
@@ -41,6 +43,12 @@ type Env struct {
 	// spill the run makes itself, as its Seal does), or nil, the pool's.
 	// It returns false if the run was deleted, and must not spill.
 	Spilling func(by *mem.Account) (Spill, bool)
+	// FellBack, if not nil, is told once, when the run falls back to
+	// sort_merge (docs/proposal/v2/fallback.md, The fallback rule): where,
+	// why, and the numbers the check that failed compared. The run manager
+	// counts it and logs it. It may be called inside a spill, and must not
+	// reserve memory or wait for the run's own locks.
+	FellBack func(fb *vennv1.Fallback, compared []slog.Attr)
 }
 
 // Settings are the sidecar's settings a run's storage and join use.

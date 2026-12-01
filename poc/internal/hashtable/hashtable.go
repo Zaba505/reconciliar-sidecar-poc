@@ -176,6 +176,16 @@ func (t *Table) release(n int64) {
 	t.reserved.Add(-n)
 }
 
+// Keys returns the number of distinct keys in the table: of the build
+// side's non-empty keys.
+func (t *Table) Keys() int {
+	n := 0
+	for f := range t.parts {
+		n += t.parts[f].n
+	}
+	return n
+}
+
 // Size returns the bytes the table holds, all of which it reserved: its
 // entries, its build chains and its workers' arenas.
 func (t *Table) Size() int64 { return t.reserved.Load() }

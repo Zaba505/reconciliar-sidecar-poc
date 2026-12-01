@@ -88,6 +88,15 @@ func (Algorithm) NewRun(env engine.Env, settings *vennv1.JoinAlgorithm) engine.S
 	return &Store{env: env, settings: settings, buf: buffer.NewObserved(env.Memory, env.Recorder.SortMerge())}
 }
 
+// FallenBack returns the Store of a run of another algorithm that falls
+// back to sort_merge (docs/proposal/v2/fallback.md): sort_merge, with its
+// default settings, over buf, the run's buffer until then, which
+// buffer.ToSorted has made sort_merge's. AddUnsorted hands it the unsorted
+// files the run wrote.
+func FallenBack(env engine.Env, buf *buffer.Buffer) *Store {
+	return &Store{env: env, settings: Defaults(), buf: buf}
+}
+
 // Store is a run's records: in blocks in memory, and in the run files
 // they were spilled to. It is safe for concurrent use.
 type Store struct {

@@ -106,6 +106,16 @@ type Buffer struct {
 	// by mu.
 	conv []*block
 	at   int
+
+	// unsorted is set while the buffer keeps its blocks as hash does
+	// (NewUnsorted): each block one side's, never sorted, spilled by
+	// SpillUnsorted. Guarded by mu. ufiles are the unsorted files it
+	// wrote, and umeta the memory it reserved for them, guarded by mu.
+	unsorted bool
+	ufiles   []UnsortedFile
+	umeta    int64
+	// nextID is the id of the last block made.
+	nextID atomic.Uint64
 }
 
 // New returns an empty Buffer whose blocks reserve their memory from pool:
@@ -149,7 +159,7 @@ func (b *Buffer) Append(side record.Side, n int, rec func(i int) (hash uint64, k
 		blk := spare
 		spare = nil
 		if blk == nil {
-			blk = b.popOpen()
+			blk = b.popOpen(side, b.unsorted)
 		}
 		if blk != nil {
 			// The ticket orders this section's records after those of every
@@ -160,6 +170,9 @@ func (b *Buffer) Append(side record.Side, n int, rec func(i int) (hash uint64, k
 				b.pushOpen(blk)
 				b.mu.RUnlock()
 				return i, errTickets
+			}
+			if blk.ne == 0 {
+				blk.side = side
 			}
 			for i < n {
 				h, k, v := rec(i)
@@ -172,7 +185,9 @@ func (b *Buffer) Append(side record.Side, n int, rec func(i int) (hash uint64, k
 			case i == n:
 				b.pushOpen(blk)
 			case blk.ne > 0:
-				b.sort(blk, false)
+				if !b.unsorted {
+					b.sort(blk, false)
+				}
 				b.lmu.Lock()
 				b.full = append(b.full, blk)
 				b.lmu.Unlock()
@@ -220,13 +235,16 @@ func (b *Buffer) sort(blk *block, bySeal bool) {
 	}
 }
 
-func (b *Buffer) popOpen() *block {
+// popOpen takes a partly filled block: of side, or empty, if the buffer's
+// blocks each hold one side.
+func (b *Buffer) popOpen(side record.Side, unsorted bool) *block {
 	b.lmu.Lock()
 	defer b.lmu.Unlock()
-	if n := len(b.open); n > 0 {
-		blk := b.open[n-1]
-		b.open = b.open[:n-1]
-		return blk
+	for i := len(b.open) - 1; i >= 0; i-- {
+		if blk := b.open[i]; !unsorted || blk.ne == 0 || blk.side == side {
+			b.open = slices.Delete(b.open, i, i+1)
+			return blk
+		}
 	}
 	return nil
 }
@@ -249,13 +267,13 @@ func (b *Buffer) newBlock(size int) (*block, error) {
 					return nil, err
 				}
 			}
-			return &block{buf: buf}, nil
+			return &block{buf: buf, id: b.nextID.Add(1)}, nil
 		}
 	}
 	if err := b.pool.Reserve(int64(size) + blockOverhead); err != nil {
 		return nil, err
 	}
-	return &block{buf: make([]byte, size)}, nil
+	return &block{buf: make([]byte, size), id: b.nextID.Add(1)}, nil
 }
 
 // drop gives back a block nothing refers to any more: to the pool's idle
@@ -337,7 +355,7 @@ func (b *Buffer) Spill(write WriteFunc) error {
 		b.at++
 		b.meta += f.Mem()
 		b.mu.Unlock()
-		b.release(conv, f)
+		b.release(conv, f.Mem())
 	}
 	if len(blocks) == 0 {
 		return nil
@@ -355,7 +373,7 @@ func (b *Buffer) Spill(write WriteFunc) error {
 	b.files = append(b.files, f)
 	b.meta += f.Mem()
 	b.mu.Unlock()
-	b.release(blocks, f)
+	b.release(blocks, f.Mem())
 	return nil
 }
 
@@ -380,11 +398,11 @@ func (b *Buffer) spill(blocks []*block, write WriteFunc) (*spill.File, error) {
 	return f, err
 }
 
-// release gives back the blocks a spill wrote to f, keeping f's memory
-// from the first's reservation.
-func (b *Buffer) release(blocks []*block, f *spill.File) {
+// release gives back the blocks a spill wrote to a file, keeping the
+// file's memory, keep, from the first's reservation.
+func (b *Buffer) release(blocks []*block, keep int64) {
 	first := blocks[0]
-	b.pool.Release(first.reserved() - f.Mem())
+	b.pool.Release(first.reserved() - keep)
 	first.buf = nil
 	for _, blk := range blocks[1:] {
 		b.drop(blk)
@@ -392,9 +410,10 @@ func (b *Buffer) release(blocks []*block, f *spill.File) {
 }
 
 // Seal ends the buffer's Appends, once a spill in progress ends. The
-// blocks still in memory are sorted, and stay there; it reports whether the
-// buffer has spilled, or holds blocks ReadUnsorted read, in which case the
-// caller spills them too, so that a Join reads only files.
+// blocks still in memory are sorted, unless the buffer keeps them unsorted,
+// and stay there; it reports whether the buffer has spilled, or holds
+// blocks ReadUnsorted read, in which case the caller spills them too, so
+// that a Join reads only files.
 func (b *Buffer) Seal() (spilled bool, err error) {
 	b.spillMu.Lock()
 	defer b.spillMu.Unlock()
@@ -408,14 +427,16 @@ func (b *Buffer) Seal() (spilled bool, err error) {
 	defer b.lmu.Unlock()
 	for _, blk := range b.open {
 		if blk.ne > 0 {
-			b.sort(blk, true)
+			if !b.unsorted {
+				b.sort(blk, true)
+			}
 			b.full = append(b.full, blk)
 		} else {
 			b.drop(blk)
 		}
 	}
 	b.open = nil
-	return len(b.files) > 0 || len(b.conv) > 0, nil
+	return len(b.files) > 0 || len(b.conv) > 0 || len(b.ufiles) > 0, nil
 }
 
 // Unseal undoes a Seal whose run failed to seal, so that Appends go on.
@@ -533,8 +554,9 @@ func (b *Buffer) Free() {
 	}
 	b.open, b.full, b.conv = nil, nil, nil
 	b.lmu.Unlock()
-	b.pool.Release(b.meta)
+	b.pool.Release(b.meta + b.umeta)
 	b.meta, b.files = 0, nil
+	b.umeta, b.ufiles = 0, nil
 }
 
 // Blocks returns the number of blocks in the snapshot.

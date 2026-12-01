@@ -1032,6 +1032,7 @@ type JoinAlgorithm struct {
 	// Types that are valid to be assigned to Algorithm:
 	//
 	//	*JoinAlgorithm_SortMerge
+	//	*JoinAlgorithm_Hash
 	Algorithm     isJoinAlgorithm_Algorithm `protobuf_oneof:"algorithm"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1083,6 +1084,15 @@ func (x *JoinAlgorithm) GetSortMerge() *SortMerge {
 	return nil
 }
 
+func (x *JoinAlgorithm) GetHash() *Hash {
+	if x != nil {
+		if x, ok := x.Algorithm.(*JoinAlgorithm_Hash); ok {
+			return x.Hash
+		}
+	}
+	return nil
+}
+
 type isJoinAlgorithm_Algorithm interface {
 	isJoinAlgorithm_Algorithm()
 }
@@ -1091,7 +1101,13 @@ type JoinAlgorithm_SortMerge struct {
 	SortMerge *SortMerge `protobuf:"bytes,1,opt,name=sort_merge,json=sortMerge,proto3,oneof"`
 }
 
+type JoinAlgorithm_Hash struct {
+	Hash *Hash `protobuf:"bytes,2,opt,name=hash,proto3,oneof"`
+}
+
 func (*JoinAlgorithm_SortMerge) isJoinAlgorithm_Algorithm() {}
+
+func (*JoinAlgorithm_Hash) isJoinAlgorithm_Algorithm() {}
 
 // Sorted runs and a streaming merge: v1's engine. It has no precondition, so
 // it never falls back.
@@ -1145,6 +1161,59 @@ func (x *SortMerge) GetMaxJoinFiles() uint32 {
 	return 0
 }
 
+// A table of the smaller side, which the larger streams past
+// (docs/proposal/v2/hash.md). Neither side is sorted. Its precondition, that
+// what a Classify holds fits its share of the memory budget, is checked at
+// each spill and by a probe pass at Seal; a run that fails it falls back to
+// sort_merge, and SealRun says so.
+type Hash struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The share of the memory budget, in percent, that everything a Classify
+	// of the run holds must fit: the build side, its table, the values held
+	// from the larger side, and its workers' buffers. 0, the default: 50.
+	// At most 75; above that is INVALID_REQUEST naming the field.
+	MemoryPercent uint32 `protobuf:"varint,1,opt,name=memory_percent,json=memoryPercent,proto3" json:"memory_percent,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Hash) Reset() {
+	*x = Hash{}
+	mi := &file_venn_v1_venn_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Hash) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Hash) ProtoMessage() {}
+
+func (x *Hash) ProtoReflect() protoreflect.Message {
+	mi := &file_venn_v1_venn_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Hash.ProtoReflect.Descriptor instead.
+func (*Hash) Descriptor() ([]byte, []int) {
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *Hash) GetMemoryPercent() uint32 {
+	if x != nil {
+		return x.MemoryPercent
+	}
+	return 0
+}
+
 // Why a run fell back to sort_merge.
 type Fallback struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1158,7 +1227,7 @@ type Fallback struct {
 
 func (x *Fallback) Reset() {
 	*x = Fallback{}
-	mi := &file_venn_v1_venn_proto_msgTypes[16]
+	mi := &file_venn_v1_venn_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1170,7 +1239,7 @@ func (x *Fallback) String() string {
 func (*Fallback) ProtoMessage() {}
 
 func (x *Fallback) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[16]
+	mi := &file_venn_v1_venn_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1183,7 +1252,7 @@ func (x *Fallback) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Fallback.ProtoReflect.Descriptor instead.
 func (*Fallback) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{16}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *Fallback) GetStage() string {
@@ -1219,7 +1288,7 @@ type SealReport struct {
 
 func (x *SealReport) Reset() {
 	*x = SealReport{}
-	mi := &file_venn_v1_venn_proto_msgTypes[17]
+	mi := &file_venn_v1_venn_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1231,7 +1300,7 @@ func (x *SealReport) String() string {
 func (*SealReport) ProtoMessage() {}
 
 func (x *SealReport) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[17]
+	mi := &file_venn_v1_venn_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1244,7 +1313,7 @@ func (x *SealReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SealReport.ProtoReflect.Descriptor instead.
 func (*SealReport) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{17}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SealReport) GetData() *DataShape {
@@ -1304,7 +1373,7 @@ type ClassifyReport struct {
 
 func (x *ClassifyReport) Reset() {
 	*x = ClassifyReport{}
-	mi := &file_venn_v1_venn_proto_msgTypes[18]
+	mi := &file_venn_v1_venn_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1316,7 +1385,7 @@ func (x *ClassifyReport) String() string {
 func (*ClassifyReport) ProtoMessage() {}
 
 func (x *ClassifyReport) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[18]
+	mi := &file_venn_v1_venn_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1329,7 +1398,7 @@ func (x *ClassifyReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClassifyReport.ProtoReflect.Descriptor instead.
 func (*ClassifyReport) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{18}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ClassifyReport) GetResults() *ResultTotals {
@@ -1388,7 +1457,7 @@ type Sidecar struct {
 
 func (x *Sidecar) Reset() {
 	*x = Sidecar{}
-	mi := &file_venn_v1_venn_proto_msgTypes[19]
+	mi := &file_venn_v1_venn_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1400,7 +1469,7 @@ func (x *Sidecar) String() string {
 func (*Sidecar) ProtoMessage() {}
 
 func (x *Sidecar) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[19]
+	mi := &file_venn_v1_venn_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1413,7 +1482,7 @@ func (x *Sidecar) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Sidecar.ProtoReflect.Descriptor instead.
 func (*Sidecar) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{19}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *Sidecar) GetId() string {
@@ -1490,7 +1559,7 @@ type DataShape struct {
 
 func (x *DataShape) Reset() {
 	*x = DataShape{}
-	mi := &file_venn_v1_venn_proto_msgTypes[20]
+	mi := &file_venn_v1_venn_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1502,7 +1571,7 @@ func (x *DataShape) String() string {
 func (*DataShape) ProtoMessage() {}
 
 func (x *DataShape) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[20]
+	mi := &file_venn_v1_venn_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1515,7 +1584,7 @@ func (x *DataShape) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DataShape.ProtoReflect.Descriptor instead.
 func (*DataShape) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{20}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *DataShape) GetLeft() *SideShape {
@@ -1597,7 +1666,7 @@ type SideShape struct {
 
 func (x *SideShape) Reset() {
 	*x = SideShape{}
-	mi := &file_venn_v1_venn_proto_msgTypes[21]
+	mi := &file_venn_v1_venn_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1609,7 +1678,7 @@ func (x *SideShape) String() string {
 func (*SideShape) ProtoMessage() {}
 
 func (x *SideShape) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[21]
+	mi := &file_venn_v1_venn_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1622,7 +1691,7 @@ func (x *SideShape) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SideShape.ProtoReflect.Descriptor instead.
 func (*SideShape) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{21}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *SideShape) GetRecords() uint64 {
@@ -1703,7 +1772,7 @@ type ResultTotals struct {
 
 func (x *ResultTotals) Reset() {
 	*x = ResultTotals{}
-	mi := &file_venn_v1_venn_proto_msgTypes[22]
+	mi := &file_venn_v1_venn_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1715,7 +1784,7 @@ func (x *ResultTotals) String() string {
 func (*ResultTotals) ProtoMessage() {}
 
 func (x *ResultTotals) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[22]
+	mi := &file_venn_v1_venn_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1728,7 +1797,7 @@ func (x *ResultTotals) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResultTotals.ProtoReflect.Descriptor instead.
 func (*ResultTotals) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{22}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *ResultTotals) GetMatches() uint64 {
@@ -1783,7 +1852,7 @@ type RegionTotals struct {
 
 func (x *RegionTotals) Reset() {
 	*x = RegionTotals{}
-	mi := &file_venn_v1_venn_proto_msgTypes[23]
+	mi := &file_venn_v1_venn_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1795,7 +1864,7 @@ func (x *RegionTotals) String() string {
 func (*RegionTotals) ProtoMessage() {}
 
 func (x *RegionTotals) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[23]
+	mi := &file_venn_v1_venn_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1808,7 +1877,7 @@ func (x *RegionTotals) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegionTotals.ProtoReflect.Descriptor instead.
 func (*RegionTotals) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{23}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *RegionTotals) GetRecords() uint64 {
@@ -1850,7 +1919,7 @@ type Usage struct {
 
 func (x *Usage) Reset() {
 	*x = Usage{}
-	mi := &file_venn_v1_venn_proto_msgTypes[24]
+	mi := &file_venn_v1_venn_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1862,7 +1931,7 @@ func (x *Usage) String() string {
 func (*Usage) ProtoMessage() {}
 
 func (x *Usage) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[24]
+	mi := &file_venn_v1_venn_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1875,7 +1944,7 @@ func (x *Usage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Usage.ProtoReflect.Descriptor instead.
 func (*Usage) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{24}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *Usage) GetWallSeconds() float64 {
@@ -1961,7 +2030,7 @@ type IoTotals struct {
 
 func (x *IoTotals) Reset() {
 	*x = IoTotals{}
-	mi := &file_venn_v1_venn_proto_msgTypes[25]
+	mi := &file_venn_v1_venn_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1973,7 +2042,7 @@ func (x *IoTotals) String() string {
 func (*IoTotals) ProtoMessage() {}
 
 func (x *IoTotals) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[25]
+	mi := &file_venn_v1_venn_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1986,7 +2055,7 @@ func (x *IoTotals) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IoTotals.ProtoReflect.Descriptor instead.
 func (*IoTotals) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{25}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *IoTotals) GetBytes() uint64 {
@@ -2026,7 +2095,7 @@ type DeleteRunRequest struct {
 
 func (x *DeleteRunRequest) Reset() {
 	*x = DeleteRunRequest{}
-	mi := &file_venn_v1_venn_proto_msgTypes[26]
+	mi := &file_venn_v1_venn_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2038,7 +2107,7 @@ func (x *DeleteRunRequest) String() string {
 func (*DeleteRunRequest) ProtoMessage() {}
 
 func (x *DeleteRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[26]
+	mi := &file_venn_v1_venn_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2051,7 +2120,7 @@ func (x *DeleteRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRunRequest.ProtoReflect.Descriptor instead.
 func (*DeleteRunRequest) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{26}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *DeleteRunRequest) GetRunId() *RunId {
@@ -2069,7 +2138,7 @@ type DeleteRunResponse struct {
 
 func (x *DeleteRunResponse) Reset() {
 	*x = DeleteRunResponse{}
-	mi := &file_venn_v1_venn_proto_msgTypes[27]
+	mi := &file_venn_v1_venn_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2081,7 +2150,7 @@ func (x *DeleteRunResponse) String() string {
 func (*DeleteRunResponse) ProtoMessage() {}
 
 func (x *DeleteRunResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[27]
+	mi := &file_venn_v1_venn_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2094,7 +2163,7 @@ func (x *DeleteRunResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRunResponse.ProtoReflect.Descriptor instead.
 func (*DeleteRunResponse) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{27}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{28}
 }
 
 type ErrorDetail struct {
@@ -2108,7 +2177,7 @@ type ErrorDetail struct {
 
 func (x *ErrorDetail) Reset() {
 	*x = ErrorDetail{}
-	mi := &file_venn_v1_venn_proto_msgTypes[28]
+	mi := &file_venn_v1_venn_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2120,7 +2189,7 @@ func (x *ErrorDetail) String() string {
 func (*ErrorDetail) ProtoMessage() {}
 
 func (x *ErrorDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[28]
+	mi := &file_venn_v1_venn_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2133,7 +2202,7 @@ func (x *ErrorDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ErrorDetail.ProtoReflect.Descriptor instead.
 func (*ErrorDetail) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{28}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *ErrorDetail) GetReason() ErrorReason {
@@ -2168,7 +2237,7 @@ type HotKey struct {
 
 func (x *HotKey) Reset() {
 	*x = HotKey{}
-	mi := &file_venn_v1_venn_proto_msgTypes[29]
+	mi := &file_venn_v1_venn_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2180,7 +2249,7 @@ func (x *HotKey) String() string {
 func (*HotKey) ProtoMessage() {}
 
 func (x *HotKey) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[29]
+	mi := &file_venn_v1_venn_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2193,7 +2262,7 @@ func (x *HotKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HotKey.ProtoReflect.Descriptor instead.
 func (*HotKey) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{29}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *HotKey) GetKey() []byte {
@@ -2269,13 +2338,16 @@ const file_venn_v1_venn_proto_rawDesc = "" +
 	"\x05Match\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x12\n" +
 	"\x04left\x18\x02 \x03(\fR\x04left\x12\x14\n" +
-	"\x05right\x18\x03 \x03(\fR\x05right\"Q\n" +
+	"\x05right\x18\x03 \x03(\fR\x05right\"v\n" +
 	"\rJoinAlgorithm\x123\n" +
 	"\n" +
-	"sort_merge\x18\x01 \x01(\v2\x12.venn.v1.SortMergeH\x00R\tsortMergeB\v\n" +
+	"sort_merge\x18\x01 \x01(\v2\x12.venn.v1.SortMergeH\x00R\tsortMerge\x12#\n" +
+	"\x04hash\x18\x02 \x01(\v2\r.venn.v1.HashH\x00R\x04hashB\v\n" +
 	"\talgorithm\"1\n" +
 	"\tSortMerge\x12$\n" +
-	"\x0emax_join_files\x18\x01 \x01(\rR\fmaxJoinFiles\"8\n" +
+	"\x0emax_join_files\x18\x01 \x01(\rR\fmaxJoinFiles\"-\n" +
+	"\x04Hash\x12%\n" +
+	"\x0ememory_percent\x18\x01 \x01(\rR\rmemoryPercent\"8\n" +
 	"\bFallback\x12\x14\n" +
 	"\x05stage\x18\x01 \x01(\tR\x05stage\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\"\xb5\x03\n" +
@@ -2418,7 +2490,7 @@ func file_venn_v1_venn_proto_rawDescGZIP() []byte {
 }
 
 var file_venn_v1_venn_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_venn_v1_venn_proto_msgTypes = make([]protoimpl.MessageInfo, 34)
+var file_venn_v1_venn_proto_msgTypes = make([]protoimpl.MessageInfo, 35)
 var file_venn_v1_venn_proto_goTypes = []any{
 	(Region)(0),               // 0: venn.v1.Region
 	(ErrorReason)(0),          // 1: venn.v1.ErrorReason
@@ -2438,24 +2510,25 @@ var file_venn_v1_venn_proto_goTypes = []any{
 	(*Match)(nil),             // 15: venn.v1.Match
 	(*JoinAlgorithm)(nil),     // 16: venn.v1.JoinAlgorithm
 	(*SortMerge)(nil),         // 17: venn.v1.SortMerge
-	(*Fallback)(nil),          // 18: venn.v1.Fallback
-	(*SealReport)(nil),        // 19: venn.v1.SealReport
-	(*ClassifyReport)(nil),    // 20: venn.v1.ClassifyReport
-	(*Sidecar)(nil),           // 21: venn.v1.Sidecar
-	(*DataShape)(nil),         // 22: venn.v1.DataShape
-	(*SideShape)(nil),         // 23: venn.v1.SideShape
-	(*ResultTotals)(nil),      // 24: venn.v1.ResultTotals
-	(*RegionTotals)(nil),      // 25: venn.v1.RegionTotals
-	(*Usage)(nil),             // 26: venn.v1.Usage
-	(*IoTotals)(nil),          // 27: venn.v1.IoTotals
-	(*DeleteRunRequest)(nil),  // 28: venn.v1.DeleteRunRequest
-	(*DeleteRunResponse)(nil), // 29: venn.v1.DeleteRunResponse
-	(*ErrorDetail)(nil),       // 30: venn.v1.ErrorDetail
-	(*HotKey)(nil),            // 31: venn.v1.HotKey
-	nil,                       // 32: venn.v1.SealReport.NeedBytesEntry
-	nil,                       // 33: venn.v1.SealReport.DiagnosticsEntry
-	nil,                       // 34: venn.v1.ClassifyReport.DiagnosticsEntry
-	nil,                       // 35: venn.v1.Usage.SecondsEntry
+	(*Hash)(nil),              // 18: venn.v1.Hash
+	(*Fallback)(nil),          // 19: venn.v1.Fallback
+	(*SealReport)(nil),        // 20: venn.v1.SealReport
+	(*ClassifyReport)(nil),    // 21: venn.v1.ClassifyReport
+	(*Sidecar)(nil),           // 22: venn.v1.Sidecar
+	(*DataShape)(nil),         // 23: venn.v1.DataShape
+	(*SideShape)(nil),         // 24: venn.v1.SideShape
+	(*ResultTotals)(nil),      // 25: venn.v1.ResultTotals
+	(*RegionTotals)(nil),      // 26: venn.v1.RegionTotals
+	(*Usage)(nil),             // 27: venn.v1.Usage
+	(*IoTotals)(nil),          // 28: venn.v1.IoTotals
+	(*DeleteRunRequest)(nil),  // 29: venn.v1.DeleteRunRequest
+	(*DeleteRunResponse)(nil), // 30: venn.v1.DeleteRunResponse
+	(*ErrorDetail)(nil),       // 31: venn.v1.ErrorDetail
+	(*HotKey)(nil),            // 32: venn.v1.HotKey
+	nil,                       // 33: venn.v1.SealReport.NeedBytesEntry
+	nil,                       // 34: venn.v1.SealReport.DiagnosticsEntry
+	nil,                       // 35: venn.v1.ClassifyReport.DiagnosticsEntry
+	nil,                       // 36: venn.v1.Usage.SecondsEntry
 }
 var file_venn_v1_venn_proto_depIdxs = []int32{
 	3,  // 0: venn.v1.RecordBatch.records:type_name -> venn.v1.Record
@@ -2469,52 +2542,53 @@ var file_venn_v1_venn_proto_depIdxs = []int32{
 	11, // 8: venn.v1.SealRunResponse.left:type_name -> venn.v1.SideTotals
 	11, // 9: venn.v1.SealRunResponse.right:type_name -> venn.v1.SideTotals
 	16, // 10: venn.v1.SealRunResponse.join_algorithm:type_name -> venn.v1.JoinAlgorithm
-	18, // 11: venn.v1.SealRunResponse.fallback:type_name -> venn.v1.Fallback
-	19, // 12: venn.v1.SealRunResponse.report:type_name -> venn.v1.SealReport
+	19, // 11: venn.v1.SealRunResponse.fallback:type_name -> venn.v1.Fallback
+	20, // 12: venn.v1.SealRunResponse.report:type_name -> venn.v1.SealReport
 	2,  // 13: venn.v1.ClassifyRequest.run_id:type_name -> venn.v1.RunId
 	0,  // 14: venn.v1.ClassifyRequest.regions:type_name -> venn.v1.Region
 	14, // 15: venn.v1.ClassifyResponse.results:type_name -> venn.v1.ClassifyResult
-	20, // 16: venn.v1.ClassifyResponse.report:type_name -> venn.v1.ClassifyReport
+	21, // 16: venn.v1.ClassifyResponse.report:type_name -> venn.v1.ClassifyReport
 	3,  // 17: venn.v1.ClassifyResult.left_only:type_name -> venn.v1.Record
 	3,  // 18: venn.v1.ClassifyResult.right_only:type_name -> venn.v1.Record
 	15, // 19: venn.v1.ClassifyResult.both:type_name -> venn.v1.Match
 	17, // 20: venn.v1.JoinAlgorithm.sort_merge:type_name -> venn.v1.SortMerge
-	22, // 21: venn.v1.SealReport.data:type_name -> venn.v1.DataShape
-	32, // 22: venn.v1.SealReport.need_bytes:type_name -> venn.v1.SealReport.NeedBytesEntry
-	26, // 23: venn.v1.SealReport.ingest:type_name -> venn.v1.Usage
-	26, // 24: venn.v1.SealReport.seal:type_name -> venn.v1.Usage
-	21, // 25: venn.v1.SealReport.sidecar:type_name -> venn.v1.Sidecar
-	33, // 26: venn.v1.SealReport.diagnostics:type_name -> venn.v1.SealReport.DiagnosticsEntry
-	24, // 27: venn.v1.ClassifyReport.results:type_name -> venn.v1.ResultTotals
-	26, // 28: venn.v1.ClassifyReport.usage:type_name -> venn.v1.Usage
-	34, // 29: venn.v1.ClassifyReport.diagnostics:type_name -> venn.v1.ClassifyReport.DiagnosticsEntry
-	23, // 30: venn.v1.DataShape.left:type_name -> venn.v1.SideShape
-	23, // 31: venn.v1.DataShape.right:type_name -> venn.v1.SideShape
-	25, // 32: venn.v1.ResultTotals.left_only:type_name -> venn.v1.RegionTotals
-	25, // 33: venn.v1.ResultTotals.right_only:type_name -> venn.v1.RegionTotals
-	25, // 34: venn.v1.ResultTotals.both_left:type_name -> venn.v1.RegionTotals
-	25, // 35: venn.v1.ResultTotals.both_right:type_name -> venn.v1.RegionTotals
-	35, // 36: venn.v1.Usage.seconds:type_name -> venn.v1.Usage.SecondsEntry
-	27, // 37: venn.v1.Usage.read:type_name -> venn.v1.IoTotals
-	27, // 38: venn.v1.Usage.write:type_name -> venn.v1.IoTotals
-	2,  // 39: venn.v1.DeleteRunRequest.run_id:type_name -> venn.v1.RunId
-	1,  // 40: venn.v1.ErrorDetail.reason:type_name -> venn.v1.ErrorReason
-	31, // 41: venn.v1.ErrorDetail.hot_key:type_name -> venn.v1.HotKey
-	5,  // 42: venn.v1.Venn.CreateRun:input_type -> venn.v1.CreateRunRequest
-	7,  // 43: venn.v1.Venn.Ingest:input_type -> venn.v1.IngestRequest
-	9,  // 44: venn.v1.Venn.SealRun:input_type -> venn.v1.SealRunRequest
-	12, // 45: venn.v1.Venn.Classify:input_type -> venn.v1.ClassifyRequest
-	28, // 46: venn.v1.Venn.DeleteRun:input_type -> venn.v1.DeleteRunRequest
-	6,  // 47: venn.v1.Venn.CreateRun:output_type -> venn.v1.CreateRunResponse
-	8,  // 48: venn.v1.Venn.Ingest:output_type -> venn.v1.IngestResponse
-	10, // 49: venn.v1.Venn.SealRun:output_type -> venn.v1.SealRunResponse
-	13, // 50: venn.v1.Venn.Classify:output_type -> venn.v1.ClassifyResponse
-	29, // 51: venn.v1.Venn.DeleteRun:output_type -> venn.v1.DeleteRunResponse
-	47, // [47:52] is the sub-list for method output_type
-	42, // [42:47] is the sub-list for method input_type
-	42, // [42:42] is the sub-list for extension type_name
-	42, // [42:42] is the sub-list for extension extendee
-	0,  // [0:42] is the sub-list for field type_name
+	18, // 21: venn.v1.JoinAlgorithm.hash:type_name -> venn.v1.Hash
+	23, // 22: venn.v1.SealReport.data:type_name -> venn.v1.DataShape
+	33, // 23: venn.v1.SealReport.need_bytes:type_name -> venn.v1.SealReport.NeedBytesEntry
+	27, // 24: venn.v1.SealReport.ingest:type_name -> venn.v1.Usage
+	27, // 25: venn.v1.SealReport.seal:type_name -> venn.v1.Usage
+	22, // 26: venn.v1.SealReport.sidecar:type_name -> venn.v1.Sidecar
+	34, // 27: venn.v1.SealReport.diagnostics:type_name -> venn.v1.SealReport.DiagnosticsEntry
+	25, // 28: venn.v1.ClassifyReport.results:type_name -> venn.v1.ResultTotals
+	27, // 29: venn.v1.ClassifyReport.usage:type_name -> venn.v1.Usage
+	35, // 30: venn.v1.ClassifyReport.diagnostics:type_name -> venn.v1.ClassifyReport.DiagnosticsEntry
+	24, // 31: venn.v1.DataShape.left:type_name -> venn.v1.SideShape
+	24, // 32: venn.v1.DataShape.right:type_name -> venn.v1.SideShape
+	26, // 33: venn.v1.ResultTotals.left_only:type_name -> venn.v1.RegionTotals
+	26, // 34: venn.v1.ResultTotals.right_only:type_name -> venn.v1.RegionTotals
+	26, // 35: venn.v1.ResultTotals.both_left:type_name -> venn.v1.RegionTotals
+	26, // 36: venn.v1.ResultTotals.both_right:type_name -> venn.v1.RegionTotals
+	36, // 37: venn.v1.Usage.seconds:type_name -> venn.v1.Usage.SecondsEntry
+	28, // 38: venn.v1.Usage.read:type_name -> venn.v1.IoTotals
+	28, // 39: venn.v1.Usage.write:type_name -> venn.v1.IoTotals
+	2,  // 40: venn.v1.DeleteRunRequest.run_id:type_name -> venn.v1.RunId
+	1,  // 41: venn.v1.ErrorDetail.reason:type_name -> venn.v1.ErrorReason
+	32, // 42: venn.v1.ErrorDetail.hot_key:type_name -> venn.v1.HotKey
+	5,  // 43: venn.v1.Venn.CreateRun:input_type -> venn.v1.CreateRunRequest
+	7,  // 44: venn.v1.Venn.Ingest:input_type -> venn.v1.IngestRequest
+	9,  // 45: venn.v1.Venn.SealRun:input_type -> venn.v1.SealRunRequest
+	12, // 46: venn.v1.Venn.Classify:input_type -> venn.v1.ClassifyRequest
+	29, // 47: venn.v1.Venn.DeleteRun:input_type -> venn.v1.DeleteRunRequest
+	6,  // 48: venn.v1.Venn.CreateRun:output_type -> venn.v1.CreateRunResponse
+	8,  // 49: venn.v1.Venn.Ingest:output_type -> venn.v1.IngestResponse
+	10, // 50: venn.v1.Venn.SealRun:output_type -> venn.v1.SealRunResponse
+	13, // 51: venn.v1.Venn.Classify:output_type -> venn.v1.ClassifyResponse
+	30, // 52: venn.v1.Venn.DeleteRun:output_type -> venn.v1.DeleteRunResponse
+	48, // [48:53] is the sub-list for method output_type
+	43, // [43:48] is the sub-list for method input_type
+	43, // [43:43] is the sub-list for extension type_name
+	43, // [43:43] is the sub-list for extension extendee
+	0,  // [0:43] is the sub-list for field type_name
 }
 
 func init() { file_venn_v1_venn_proto_init() }
@@ -2533,6 +2607,7 @@ func file_venn_v1_venn_proto_init() {
 	}
 	file_venn_v1_venn_proto_msgTypes[14].OneofWrappers = []any{
 		(*JoinAlgorithm_SortMerge)(nil),
+		(*JoinAlgorithm_Hash)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -2540,7 +2615,7 @@ func file_venn_v1_venn_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_venn_v1_venn_proto_rawDesc), len(file_venn_v1_venn_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   34,
+			NumMessages:   35,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

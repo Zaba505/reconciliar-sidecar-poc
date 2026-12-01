@@ -65,6 +65,8 @@ const (
 	ActivityKey   = attribute.Key("venn.activity")
 	WaitCauseKey  = attribute.Key("venn.memory.wait.cause")
 	CostKindKey   = attribute.Key("venn.cost.kind")
+	FbStageKey    = attribute.Key("venn.fallback.stage")
+	FbReasonKey   = attribute.Key("venn.fallback.reason")
 )
 
 // The activities of venn.time, as Times indexes them
@@ -370,6 +372,10 @@ type Instruments struct {
 	sealMerges     metric.Int64Counter
 	joinWorkers    metric.Int64Histogram
 
+	// Fallbacks, and hash's diagnostics.
+	fallbacks metric.Int64Counter
+	hashNeed  metric.Int64Histogram
+
 	// Disk and IO.
 	diskIO      metric.Int64Counter
 	diskOps     metric.Int64Counter
@@ -402,7 +408,7 @@ type Instruments struct {
 // Observe adds the observable ones once their sources exist.
 func New(mp metric.MeterProvider) (*Instruments, error) {
 	in := &Instruments{meter: mp.Meter(ScopeName)}
-	var errs [47]error
+	var errs [49]error
 	in.runCreated, errs[0] = in.meter.Int64Counter("venn.run.created",
 		metric.WithUnit("{run}"), metric.WithDescription("Runs created."))
 	in.runEnded, errs[1] = in.meter.Int64Counter("venn.run.ended",
@@ -497,6 +503,10 @@ func New(mp metric.MeterProvider) (*Instruments, error) {
 		"Each run's compute time in each phase, at its end: the compute activity of venn.time.")
 	in.runCost, errs[46] = Float64Histogram(in.meter, "venn.run.cost", "s/GiBy",
 		"Each run's wall or compute time in each phase over its data in GiB, at its end.")
+	in.fallbacks, errs[47] = in.meter.Int64Counter("venn.join.fallbacks",
+		metric.WithUnit("{run}"), metric.WithDescription("Runs that fell back to sort_merge because their algorithm's precondition failed, by where and why, when they fell back."))
+	in.hashNeed, errs[48] = Int64Histogram(in.meter, "venn.hash.need", "By",
+		"What a hash Classify of each run would hold, as its probe pass measured it at Seal, whether it fit or not.")
 	if err := errors.Join(errs[:]...); err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}
@@ -902,6 +912,20 @@ func (in *Instruments) SealMerges(ctx context.Context, r Run, merged, skipped in
 // It is called once per Classify, when it is planned.
 func (in *Instruments) JoinPlanned(ctx context.Context, r Run, workers int, reason string) {
 	in.joinWorkers.Record(ctx, int64(max(workers, 0)), r.attrs(LimitKey.String(reason)))
+}
+
+// FellBack counts a run that fell back, in venn.join.fallbacks, by the
+// stage, ingest or seal, and the reason, such as build_too_large. It is
+// called once per run that falls back, when it does.
+func (in *Instruments) FellBack(ctx context.Context, r Run, stage, reason string) {
+	in.fallbacks.Add(ctx, 1, r.attrs(FbStageKey.String(stage), FbReasonKey.String(reason)))
+}
+
+// HashNeed records what a hash Classify of the run would hold, bytes, as
+// its probe pass measured it, in venn.hash.need. It is called once per
+// probe pass, whether the run fits or not.
+func (in *Instruments) HashNeed(ctx context.Context, r Run, bytes int64) {
+	in.hashNeed.Record(ctx, max(bytes, 0), r.attrs())
 }
 
 // RegionTotals is the records and value bytes of one side in one region of
