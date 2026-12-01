@@ -117,20 +117,43 @@ func (a *testApp) ingest(ctx context.Context, msgs ...*vennv1.IngestRequest) err
 	return err
 }
 
+// classify returns the results of req, as classifyReport does.
 func (a *testApp) classify(ctx context.Context, req *vennv1.ClassifyRequest) ([]*vennv1.ClassifyResult, error) {
+	out, _, err := a.classifyReport(ctx, req)
+	return out, err
+}
+
+// errReport is a Classify whose report is missing or misplaced.
+var errReport = errors.New("misplaced report")
+
+// classifyReport returns the results and the report of req, and checks
+// where the report is: a Classify that ends OK ends with a message that
+// carries its report and no results, and no other message carries one. It
+// returns an error wrapping errReport if not.
+func (a *testApp) classifyReport(ctx context.Context, req *vennv1.ClassifyRequest) ([]*vennv1.ClassifyResult, *vennv1.ClassifyReport, error) {
 	stream, err := a.client.Classify(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var out []*vennv1.ClassifyResult
+	var report *vennv1.ClassifyReport
 	for {
 		resp, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return out, nil
+		switch {
+		case errors.Is(err, io.EOF) && report == nil:
+			return out, nil, fmt.Errorf("%w: the Classify ended OK without a report", errReport)
+		case errors.Is(err, io.EOF):
+			return out, report, nil
+		case err != nil && report != nil:
+			return out, nil, fmt.Errorf("%w: the Classify sent a report, then failed: %w", errReport, err)
+		case err != nil:
+			return out, nil, err
+		case report != nil:
+			return out, nil, fmt.Errorf("%w: a message after the report", errReport)
+		case resp.GetReport() != nil && len(resp.GetResults()) > 0:
+			return out, nil, fmt.Errorf("%w: the report came with %d results", errReport, len(resp.GetResults()))
 		}
-		if err != nil {
-			return out, err
-		}
+		report = resp.GetReport()
 		out = append(out, resp.GetResults()...)
 	}
 }
@@ -171,7 +194,12 @@ func testRecords(n int) []oracle.Record {
 
 func TestAPI_lifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := startApp(t, nil)
+		a := startApp(t, map[string]string{
+			"HOSTNAME":              "venn-0",
+			"VENN_JOIN_PARALLELISM": "3",
+			"VENN_MAX_RUNS":         "5",
+			"VENN_SPILL_CODEC":      "s2",
+		})
 		defer a.stop(t)
 		ctx := t.Context()
 		id := a.create(t)
@@ -192,34 +220,71 @@ func TestAPI_lifecycle(t *testing.T) {
 
 		var want vennv1.SealRunResponse
 		want.Left, want.Right, want.CommittedIngests = &vennv1.SideTotals{}, &vennv1.SideTotals{}, 2
+		shape := &vennv1.DataShape{Left: &vennv1.SideShape{}, Right: &vennv1.SideShape{}}
 		for _, r := range records {
-			st := want.Left
+			st, ss := want.Left, shape.Left
 			if r.Side == oracle.Right {
-				st = want.Right
+				st, ss = want.Right, shape.Right
 			}
 			st.Records++
 			if len(r.Key) == 0 {
 				st.EmptyKeyRecords++
 			}
+			ss.Records++
+			ss.KeyBytes += uint64(len(r.Key))
+			ss.ValueBytes += uint64(len(r.Value))
 		}
+		// The sidecar's settings: the budget is 70% of the cgroup's limit.
+		sidecar := &vennv1.Sidecar{
+			Id:                "venn-0",
+			MemoryBudgetBytes: testCgroupLimit * 7 / 10,
+			DiskLimitBytes:    1 << 30,
+			JoinParallelism:   3,
+			MaxRuns:           5,
+			SpillCodec:        "s2",
+		}
+		var first *vennv1.SealRunResponse
 		for i := range 2 {
 			sealed, err := a.client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !proto.Equal(sealed, &want) {
-				t.Errorf("Seal %d = %v, want %v", i+1, sealed, &want)
+			report := sealed.GetReport()
+			totals := proto.CloneOf(sealed)
+			totals.Report = nil
+			if !proto.Equal(totals, &want) {
+				t.Errorf("Seal %d = %v, want %v", i+1, totals, &want)
+			}
+			if !proto.Equal(report.GetData(), shape) {
+				t.Errorf("Seal %d: report's data %v, want %v", i+1, report.GetData(), shape)
+			}
+			if !proto.Equal(report.GetSidecar(), sidecar) {
+				t.Errorf("Seal %d: report's sidecar %v, want %v", i+1, report.GetSidecar(), sidecar)
+			}
+			if report.GetIngest() == nil || report.GetSeal() == nil {
+				t.Errorf("Seal %d: report's ingest %v and seal %v, want both", i+1, report.GetIngest(), report.GetSeal())
+			}
+			if first == nil {
+				first = sealed
+			} else if !proto.Equal(sealed, first) {
+				t.Errorf("Seal %d = %v, want the first's %v", i+1, sealed, first)
 			}
 		}
 
 		expected := oracle.Classify(records)
 		for i := range 2 {
-			got, err := a.classify(ctx, &vennv1.ClassifyRequest{RunId: id})
+			got, report, err := a.classifyReport(ctx, &vennv1.ClassifyRequest{RunId: id})
 			if err != nil {
 				t.Fatalf("Classify %d: %v", i+1, err)
 			}
 			if d := oracle.Diff(expected, got); d != "" {
 				t.Errorf("Classify %d: %s", i+1, d)
+			}
+			if w := report.GetWorkers(); w < 1 || w > 3 {
+				t.Errorf("Classify %d: report's workers %d, want 1 to VENN_JOIN_PARALLELISM's 3", i+1, w)
+			}
+			if report.GetUsage() == nil {
+				t.Errorf("Classify %d: report has no usage", i+1)
 			}
 		}
 

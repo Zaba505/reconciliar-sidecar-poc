@@ -5,15 +5,19 @@
 //
 // Settings are never attributes, and neither is a run ID: either would
 // make a series per run. Every metric about a run carries the run's
-// attributes, venn.join.algorithm and venn.workload.
+// attributes, venn.join.algorithm and venn.workload. Histograms recorded
+// once per run, at Seal or at the run's end, also carry venn.join.fallback
+// and venn.run.budget_ratio, which are final by then.
 package metrics
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -32,6 +36,9 @@ const (
 	SettingKey   = attribute.Key("venn.setting")
 	MethodKey    = attribute.Key("rpc.method")
 	ReasonKey    = attribute.Key("venn.error.reason")
+	FallbackKey  = attribute.Key("venn.join.fallback")
+	RatioKey     = attribute.Key("venn.run.budget_ratio")
+	PhaseKey     = attribute.Key("venn.phase")
 )
 
 // Run is the attributes every metric about a run carries.
@@ -42,6 +49,51 @@ type Run struct {
 
 func (r Run) attrs(extra ...attribute.KeyValue) metric.MeasurementOption {
 	return metric.WithAttributes(append([]attribute.KeyValue{AlgorithmKey.String(r.Algorithm), WorkloadKey.String(r.Workload)}, extra...)...)
+}
+
+// Final is the attributes of a histogram recorded once per run, at Seal or
+// at the run's end: the run's, and two that are final by then.
+type Final struct {
+	Run
+	Fallback    bool   // venn.join.fallback: the run fell back
+	BudgetRatio string // venn.run.budget_ratio: BudgetRatio's
+}
+
+func (f Final) attrs(extra ...attribute.KeyValue) metric.MeasurementOption {
+	return f.Run.attrs(append([]attribute.KeyValue{FallbackKey.Bool(f.Fallback), RatioKey.String(f.BudgetRatio)}, extra...)...)
+}
+
+// BudgetRatio returns venn.run.budget_ratio: a run's data, the key and
+// value bytes of both sides, over the memory budget, as under_1, 1_to_10,
+// 10_to_100 or over_100. Each class includes its lower bound.
+func BudgetRatio(data uint64, budget int64) string {
+	b := uint64(max(budget, 1))
+	switch {
+	case data < b:
+		return "under_1"
+	case data/10 < b:
+		return "1_to_10"
+	case data/100 < b:
+		return "10_to_100"
+	default:
+		return "over_100"
+	}
+}
+
+// The phases of a run, for venn.phase.
+const (
+	PhaseIngest   = "ingest"
+	PhaseSeal     = "seal"
+	PhaseClassify = "classify"
+)
+
+// RunEnd is what a run measured by its end, for venn.run.*.
+type RunEnd struct {
+	Data uint64 // the key and value bytes of both sides
+	// Each phase's wall time: from the first Ingest message to the end of
+	// the last stream, the SealRun that sealed the run, and its first
+	// Classify that ended OK.
+	Ingest, Seal, Classify time.Duration
 }
 
 // Outcome is how a run ended, for venn.run.ended.
@@ -99,13 +151,15 @@ type Instruments struct {
 	runEnded      metric.Int64Counter
 	errors        metric.Int64Counter
 	workersActive metric.Int64UpDownCounter
+	runData       metric.Int64Histogram
+	runDuration   metric.Float64Histogram
 }
 
 // New creates the sidecar's synchronous instruments on a meter of mp.
 // Observe adds the observable ones once their sources exist.
 func New(mp metric.MeterProvider) (*Instruments, error) {
 	in := &Instruments{meter: mp.Meter(ScopeName)}
-	var errs [4]error
+	var errs [6]error
 	in.runCreated, errs[0] = in.meter.Int64Counter("venn.run.created",
 		metric.WithUnit("{run}"), metric.WithDescription("Runs created."))
 	in.runEnded, errs[1] = in.meter.Int64Counter("venn.run.ended",
@@ -114,6 +168,10 @@ func New(mp metric.MeterProvider) (*Instruments, error) {
 		metric.WithUnit("{error}"), metric.WithDescription("RPCs that ended with an ErrorDetail, by method and reason."))
 	in.workersActive, errs[3] = in.meter.Int64UpDownCounter("venn.workers.active",
 		metric.WithUnit("{worker}"), metric.WithDescription("Join workers running, across every Classify."))
+	in.runData, errs[4] = Int64Histogram(in.meter, "venn.run.data", "By",
+		"The key and value bytes of both sides of each run, at its end.")
+	in.runDuration, errs[5] = Float64Histogram(in.meter, "venn.run.duration", "s",
+		"Each run's wall time in each phase, at its end.")
 	if err := errors.Join(errs[:]...); err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}
@@ -227,4 +285,16 @@ func (in *Instruments) Error(ctx context.Context, method, reason string, r *Run)
 // when it stops.
 func (in *Instruments) Workers(ctx context.Context, delta int64) {
 	in.workersActive.Add(ctx, delta)
+}
+
+// RecordRunEnd records what a run measured, at its end: the end of its first
+// Classify that ended OK. It is called once per run.
+func (in *Instruments) RecordRunEnd(ctx context.Context, f Final, e RunEnd) {
+	in.runData.Record(ctx, int64(min(e.Data, math.MaxInt64)), f.attrs())
+	for _, p := range [...]struct {
+		phase string
+		d     time.Duration
+	}{{PhaseIngest, e.Ingest}, {PhaseSeal, e.Seal}, {PhaseClassify, e.Classify}} {
+		in.runDuration.Record(ctx, p.d.Seconds(), f.attrs(PhaseKey.String(p.phase)))
+	}
 }

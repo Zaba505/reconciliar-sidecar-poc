@@ -31,15 +31,17 @@ service Venn {
   // were accepted fails the run.
   rpc Ingest(stream IngestRequest) returns (IngestResponse);
 
-  // Ends ingest for both sides and returns control totals. This is the only
-  // point where the sides are synchronized. Idempotent. A run that spilled
-  // writes its last records to disk here; if that fails, with DISK_EXHAUSTED
-  // say, the run stays open with every record, and SealRun may be retried.
+  // Ends ingest for both sides and returns control totals and the run's
+  // report. This is the only point where the sides are synchronized.
+  // Idempotent. A run that spilled writes its last records to disk here; if
+  // that fails, with DISK_EXHAUSTED say, the run stays open with every
+  // record, and SealRun may be retried.
   rpc SealRun(SealRunRequest) returns (SealRunResponse);
 
   // Streams every key of a sealed run, classified as left only, right only
   // or both, in no particular order. The classification is complete only
-  // when the stream closes with OK. Read-only and repeatable.
+  // when the stream closes with OK. A Classify that does ends with a message
+  // carrying its report and no results. Read-only and repeatable.
   rpc Classify(ClassifyRequest) returns (stream ClassifyResponse);
 
   // Deletes a run's data and cancels its open streams. Idempotent. Runs never
@@ -124,6 +126,12 @@ message SealRunResponse {
   SideTotals left = 1;
   SideTotals right = 2;
   uint32 committed_ingests = 3;
+  // Fields 4 and 5 are left for the algorithm every Classify will use, and
+  // the fallback if there was one (#25).
+
+  // The run's figures. A repeated SealRun of a sealed run returns the same
+  // report.
+  SealReport report = 6;
 }
 
 message SideTotals {
@@ -149,9 +157,12 @@ message ClassifyRequest {
   repeated Region regions = 2;
 }
 
-// A batch of results, about 1 MiB.
+// A batch of results, about 1 MiB, or the report that ends the stream.
 message ClassifyResponse {
   repeated ClassifyResult results = 1;
+  // Set only on the last message of a Classify that ends OK, which carries
+  // no results. A Classify that fails sends no report.
+  ClassifyReport report = 2;
 }
 
 // One result. The oneof case is its region.
@@ -170,6 +181,127 @@ message Match {
   bytes key = 1;
   repeated bytes left = 2;   // at least one
   repeated bytes right = 3;  // at least one
+}
+
+// ---------------------------------------------------------------------------
+// Run report: each run's figures, kept together (docs/proposal/v2/run-report.md).
+// What each figure is, and how it is gathered, is in
+// docs/proposal/v2/metrics.md. Figures the sidecar doesn't gather yet are
+// left unset.
+// ---------------------------------------------------------------------------
+
+message SealReport {
+  DataShape data = 1;
+  // The memory each algorithm would need for this run, estimated from its
+  // data shape. Keys: "sort_merge" (the budget a full-speed join needs),
+  // "hash", "grace_64", "grace_256", "grace_1024".
+  map<string, uint64> need_bytes = 2;
+  Usage ingest = 3;
+  Usage seal = 4;
+  Sidecar sidecar = 5;
+  // The algorithm's own figures, such as "sort_merge.sort_seconds" or
+  // "hash.need_bytes", the probe pass's measure.
+  map<string, double> diagnostics = 6;
+}
+
+message ClassifyReport {
+  // Counted before the request's region filter, so they don't depend on it.
+  ResultTotals results = 1;
+  Usage usage = 2;
+  uint32 workers = 3;
+  // The memory the Classify was granted, over what it wanted.
+  double memory_granted = 4;
+  map<string, double> diagnostics = 5;
+}
+
+// The sidecar that served the run, and what it was configured with.
+message Sidecar {
+  // Its instance ID, the same as its telemetry's service.instance.id: the
+  // pod's name where it has one.
+  string id = 1;
+  uint64 memory_budget_bytes = 2;
+  uint64 disk_limit_bytes = 3;
+  uint32 join_parallelism = 4;
+  uint32 max_runs = 5;
+  string spill_codec = 6;
+  // The data directory's file system, such as "nfs" or "xfs", and whether
+  // it accepts direct writes.
+  string data_dir_fs_type = 7;
+  bool data_dir_direct_io = 8;
+}
+
+message DataShape {
+  SideShape left = 1;
+  SideShape right = 2;
+  // Distinct non-empty keys, estimated from a sample of 1,024 keys.
+  uint64 keys_left_only = 3;
+  uint64 keys_right_only = 4;
+  uint64 keys_both = 5;
+  uint32 streams = 6;
+  uint32 streams_max_concurrent = 7;
+  // The share of bytes that arrived while both sides were arriving.
+  double sides_overlap = 8;
+}
+
+message SideShape {
+  uint64 records = 1;
+  uint64 key_bytes = 2;
+  uint64 value_bytes = 3;
+  // Records per non-empty key, from the sample.
+  double records_per_key_mean = 4;
+  uint64 records_per_key_max = 5;
+  // Records whose key sorted before the previous key on its stream.
+  uint64 order_breaks = 6;
+  // Values per log2 size class: element i counts values of 2^(i-1) up to
+  // 2^i - 1 bytes, and element 0 empty values.
+  repeated uint64 value_sizes = 7;
+  // Keys per log2 size class, in the same classes.
+  repeated uint64 key_sizes = 8;
+  // The largest partition's bytes over the mean, at 64, 256 and 1,024.
+  repeated double partition_skew = 9;
+}
+
+message ResultTotals {
+  uint64 matches = 1;
+  uint64 largest_match_bytes = 2;
+  RegionTotals left_only = 3;
+  RegionTotals right_only = 4;
+  // The values of each side in Matches.
+  RegionTotals both_left = 5;
+  RegionTotals both_right = 6;
+}
+
+message RegionTotals {
+  uint64 records = 1;
+  uint64 value_bytes = 2;
+}
+
+// What one phase of a run used.
+message Usage {
+  double wall_seconds = 1;
+  // Seconds by activity: "compute", "disk_read", "disk_write", "codec",
+  // "client", "memory_wait_own_spill", "memory_wait_other_spill", "queue".
+  // Their sum over wall_seconds is the parallelism the phase got.
+  map<string, double> seconds = 2;
+  IoTotals read = 3;
+  IoTotals write = 4;
+  uint32 files_created = 5;
+  // Spills of this run, and spills of other runs its reservations caused.
+  uint32 spills = 6;
+  uint32 spills_caused = 7;
+  // The run's own reservations and files, at their most.
+  uint64 memory_peak_bytes = 8;
+  uint64 disk_peak_bytes = 9;
+  // Other runs active, on average, weighted by time.
+  double concurrency = 10;
+}
+
+message IoTotals {
+  uint64 bytes = 1;
+  uint64 operations = 2;
+  uint64 sequential_operations = 3;
+  // Time inside the calls.
+  double seconds = 4;
 }
 
 // ---------------------------------------------------------------------------

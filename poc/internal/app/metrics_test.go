@@ -45,6 +45,10 @@ type instrument struct {
 // runAttrs are the attributes every metric about a run carries.
 var runAttrs = []string{"venn.join.algorithm", "venn.workload"}
 
+// finalAttrs are the attributes of a histogram recorded once per run, at
+// Seal or at the run's end.
+var finalAttrs = slices.Concat(runAttrs, []string{"venn.join.fallback", "venn.run.budget_ratio"})
+
 var instruments = []instrument{
 	{name: "venn.memory.reserved", kind: "UpDownCounter", unit: "By"},
 	{name: "venn.memory.idle", kind: "UpDownCounter", unit: "By"},
@@ -57,6 +61,8 @@ var instruments = []instrument{
 	{name: "venn.run.created", kind: "Counter", unit: "{run}", attrs: runAttrs},
 	{name: "venn.run.ended", kind: "Counter", unit: "{run}", attrs: slices.Concat(runAttrs, []string{"venn.run.outcome"})},
 	{name: "venn.errors", kind: "Counter", unit: "{error}", attrs: []string{"rpc.method", "venn.error.reason"}, optional: runAttrs},
+	{name: "venn.run.data", kind: "Histogram", unit: "By", attrs: finalAttrs},
+	{name: "venn.run.duration", kind: "Histogram", unit: "s", attrs: slices.Concat(finalAttrs, []string{"venn.phase"})},
 }
 
 // runtimeMetrics are some of the Go runtime's metrics the sidecar exports.
@@ -373,12 +379,18 @@ type collector struct {
 	mu    sync.Mutex
 	names map[string]bool
 	ended int64 // venn.run.ended's total in the last export with it
+	// The resource's attributes, as strings, in the last export.
+	resource map[string]string
 }
 
 func (c *collector) Export(_ context.Context, req *collmetricpb.ExportMetricsServiceRequest) (*collmetricpb.ExportMetricsServiceResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, rm := range req.GetResourceMetrics() {
+		c.resource = map[string]string{}
+		for _, kv := range rm.GetResource().GetAttributes() {
+			c.resource[kv.GetKey()] = kv.GetValue().GetStringValue()
+		}
 		for _, sm := range rm.GetScopeMetrics() {
 			for _, m := range sm.GetMetrics() {
 				c.names[m.GetName()] = true
@@ -437,7 +449,7 @@ func TestMetrics_exported_over_otlp_and_to_the_console(t *testing.T) {
 				}
 				p, exit := humustest.Start(t, initForTest(e.cgroup),
 					humustest.WithApp(humus.WithHost(e.host.Host()), humus.WithTelemetry(Telemetry)),
-					humustest.WithEnv(e.with(map[string]string{"VENN_LISTEN": ":7443", "VENN_METRICS_EXPORTER": exporter})),
+					humustest.WithEnv(e.with(map[string]string{"VENN_LISTEN": ":7443", "VENN_METRICS_EXPORTER": exporter, "HOSTNAME": "venn-0"})),
 				)
 				synctest.Wait()
 				a := &testApp{env: e, client: vennv1.NewVennClient(grpcservertest.NewClient(t, e.host, "localhost:7443", e.ca.Pool()))}
@@ -454,6 +466,12 @@ func TestMetrics_exported_over_otlp_and_to_the_console(t *testing.T) {
 					// The last export follows shutdown's runs.Close, which
 					// ends the run left open.
 					t.Errorf("venn.run.ended = %d in the last export, want 4", col.ended)
+				}
+				if exporter == "otlp" {
+					want := map[string]string{"service.name": "venn-sidecar", "service.instance.id": "venn-0"}
+					if !maps.Equal(col.resource, want) {
+						t.Errorf("resource %v, want %v: the instance ID run reports carry", col.resource, want)
+					}
 				}
 				for _, in := range instruments {
 					if !names[in.name] {

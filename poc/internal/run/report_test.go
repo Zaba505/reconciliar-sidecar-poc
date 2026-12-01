@@ -1,0 +1,426 @@
+package run
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"math/rand/v2"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/z5labs/humus/humustest"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"google.golang.org/protobuf/proto"
+
+	vennv1 "poc/gen/venn/v1"
+	"poc/internal/join"
+	"poc/internal/measure"
+	"poc/internal/mem"
+	"poc/internal/metrics"
+	"poc/internal/metrics/metricstest"
+	"poc/internal/oracle"
+	"poc/internal/record"
+	"poc/internal/spill"
+)
+
+// The settings of newReportEnv's sidecar.
+const (
+	reportBudget      = 1 << 30
+	reportDiskLimit   = 3 << 30
+	reportParallelism = 2
+	reportMaxRuns     = 5
+)
+
+// newReportEnv is newMetricsEnv with an instance ID, whose settings the
+// reports carry.
+func newReportEnv(t *testing.T, mp metric.MeterProvider, logs *recorder) *env {
+	t.Helper()
+	h := humustest.NewHost(t, humustest.WithFiles(map[string][]byte{"data/.keep": nil}))
+	pool := mem.NewPool(reportBudget)
+	disk := spill.NewDisk(h.FS(), reportDiskLimit)
+	inst, err := metrics.New(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(h.FS(), pool, disk, Config{
+		DataDir:          h.Path("data"),
+		MaxRuns:          reportMaxRuns,
+		OutputBatchBytes: 4096,
+		JoinParallelism:  reportParallelism,
+		SpillCodec:       testCodec,
+		InstanceID:       "venn-0",
+		Logger:           slog.New(logs),
+		Metrics:          inst,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &env{host: h, pool: pool, disk: disk, m: m}
+}
+
+// wantSidecar is the Sidecar of newReportEnv's reports.
+func wantSidecar() *vennv1.Sidecar {
+	return &vennv1.Sidecar{
+		Id:                "venn-0",
+		MemoryBudgetBytes: reportBudget,
+		DiskLimitBytes:    reportDiskLimit,
+		JoinParallelism:   reportParallelism,
+		MaxRuns:           reportMaxRuns,
+		SpillCodec:        testCodec.String(),
+	}
+}
+
+// shapeOf returns the side totals of records.
+func shapeOf(records []oracle.Record) *vennv1.DataShape {
+	d := &vennv1.DataShape{Left: &vennv1.SideShape{}, Right: &vennv1.SideShape{}}
+	for _, r := range records {
+		s := d.Left
+		if r.Side == oracle.Right {
+			s = d.Right
+		}
+		s.Records++
+		s.KeyBytes += uint64(len(r.Key))
+		s.ValueBytes += uint64(len(r.Value))
+	}
+	return d
+}
+
+// classifyReport joins r and returns its results and the report, and
+// fails the test unless the report came on the last message, alone.
+func classifyReport(t *testing.T, r *Run, send func() error) ([]*vennv1.ClassifyResult, *vennv1.ClassifyReport, error) {
+	t.Helper()
+	var out []*vennv1.ClassifyResult
+	var report *vennv1.ClassifyReport
+	err := r.Classify(context.Background(), join.NewFilter(nil), func(resp *vennv1.ClassifyResponse) error {
+		if report != nil {
+			t.Error("a message after the report")
+		}
+		if resp.GetReport() != nil {
+			if len(resp.GetResults()) > 0 {
+				t.Errorf("the report came with %d results", len(resp.GetResults()))
+			}
+			report = proto.CloneOf(resp.GetReport())
+			return nil
+		}
+		if len(resp.GetResults()) == 0 {
+			t.Error("a batch without results")
+		}
+		out = append(out, proto.CloneOf(resp).GetResults()...)
+		if send != nil {
+			return send()
+		}
+		return nil
+	})
+	return out, report, err
+}
+
+// asRecords returns msgs's records as the oracle takes them.
+func asRecords(msgs ...message) []oracle.Record {
+	var out []oracle.Record
+	for _, m := range msgs {
+		for _, r := range m.records {
+			out = append(out, oracle.Record{Side: oracle.Side(m.side), Key: r.GetKey(), Value: r.GetValue()})
+		}
+	}
+	return out
+}
+
+// TestReport_Seal_and_Classify runs one run in a bubble, whose clock moves
+// only when every goroutine waits, so that each phase's wall time is
+// exactly the time slept in it.
+func TestReport_Seal_and_Classify(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := &recorder{}
+		e := newReportEnv(t, noop.NewMeterProvider(), logs)
+		id, r := e.create(t)
+
+		left, _ := messages(randomRecords(rand.New(rand.NewPCG(1, 2)), 500, 200, 64), 50)
+		right, _ := messages(randomRecords(rand.New(rand.NewPCG(3, 4)), 400, 200, 64), 50)
+		for i := range right {
+			right[i].side = record.Right
+		}
+		for i := range left {
+			left[i].side = record.Left
+		}
+		records := asRecords(append(slices.Clone(left), right...)...)
+
+		// Ingest: from the first stream's first message to the end of the
+		// last stream, 1 + 2 + 1 seconds. A stream that ends with nothing
+		// accepted ends a stream too, but before the last.
+		time.Sleep(10 * time.Second) // before the first message: not ingest
+		first, err := r.BeginIngest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range left {
+			if err := first.Append(m.side, m.records, m.size); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(time.Second)
+		second, err := r.BeginIngest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range right {
+			if err := second.Append(m.side, m.records, m.size); err != nil {
+				t.Fatal(err)
+			}
+		}
+		empty, err := r.BeginIngest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		empty.Abandon()
+		time.Sleep(2 * time.Second)
+		if err := first.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		if err := second.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Second) // before SealRun: not ingest
+
+		sealed, err := r.Seal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := &vennv1.SealReport{
+			Data:    shapeOf(records),
+			Ingest:  &vennv1.Usage{WallSeconds: 4},
+			Seal:    &vennv1.Usage{WallSeconds: 0}, // nothing to write, so no time passes
+			Sidecar: wantSidecar(),
+		}
+		if !proto.Equal(sealed.GetReport(), want) {
+			t.Errorf("SealReport %v, want %v", sealed.GetReport(), want)
+		}
+		if l, rt := sealed.GetLeft().GetRecords(), sealed.GetRight().GetRecords(); l != want.Data.Left.Records || rt != want.Data.Right.Records {
+			t.Errorf("SideTotals of %d and %d records, the report's %d and %d", l, rt, want.Data.Left.Records, want.Data.Right.Records)
+		}
+		time.Sleep(time.Second)
+		again, err := r.Seal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !proto.Equal(again, sealed) {
+			t.Errorf("a repeated Seal returned %v, want the first's %v", again, sealed)
+		}
+
+		// Classify: from its start to the end of its join, 3 seconds asleep
+		// in the first send.
+		sends := 0
+		got, report, err := classifyReport(t, r, func() error {
+			if sends++; sends == 1 {
+				time.Sleep(3 * time.Second)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := oracle.Diff(oracle.Classify(records), got); d != "" {
+			t.Error(d)
+		}
+		if report == nil {
+			t.Fatal("no ClassifyReport")
+		}
+		if w := report.GetWorkers(); w < 1 || w > reportParallelism {
+			t.Errorf("ClassifyReport's workers %d, want 1 to %d", w, reportParallelism)
+		}
+		if wall := report.GetUsage().GetWallSeconds(); wall != 3 {
+			t.Errorf("ClassifyReport's wall time %v s, want 3", wall)
+		}
+
+		// A Classify that fails sends no report.
+		_, failed, err := classifyReport(t, r, func() error { return errors.New("client went away") })
+		if err == nil || failed != nil {
+			t.Errorf("a failed Classify: %v, with report %v; want an error and no report", err, failed)
+		}
+
+		// The log records carry the run's attributes and its reports.
+		created := logs.find("run created")
+		if len(created) != 1 || created[0]["venn.run_id"].String() != id || created[0]["venn.join.algorithm"].String() != "sort_merge" {
+			t.Errorf("run created records %v, want one with the run's ID and algorithm", created)
+		}
+		for _, c := range []struct {
+			msg    string
+			report proto.Message
+			want   proto.Message
+			kept   string // one of today's fields, which stay
+		}{
+			{"run sealed", &vennv1.SealReport{}, sealed.GetReport(), "venn.seal_seconds"},
+			{"classify finished", &vennv1.ClassifyReport{}, report, "venn.join_workers"},
+		} {
+			recs := logs.find(c.msg)
+			if len(recs) != 1 {
+				t.Errorf("%d %s records, want 1", len(recs), c.msg)
+				continue
+			}
+			attrs := recs[0]
+			if attrs["venn.run_id"].String() != id || attrs["venn.join.algorithm"].String() != "sort_merge" {
+				t.Errorf("%s: %v, want the run's ID and algorithm", c.msg, attrs)
+			}
+			if f, ok := attrs["venn.join.fallback"]; !ok || f.Kind() != slog.KindBool || f.Bool() {
+				t.Errorf("%s: venn.join.fallback %v, want false", c.msg, f)
+			}
+			if _, ok := attrs[c.kept]; !ok {
+				t.Errorf("%s: no %s, which it carried before reports", c.msg, c.kept)
+			}
+			v, ok := attrs[measure.ReportKey]
+			if !ok {
+				t.Errorf("%s: no %s", c.msg, measure.ReportKey)
+				continue
+			}
+			if err := measure.ReadLogValue(v, c.report); err != nil {
+				t.Errorf("%s: read the report back: %v", c.msg, err)
+			} else if !proto.Equal(c.report, c.want) {
+				t.Errorf("%s: report read back %v, want %v", c.msg, c.report, c.want)
+			}
+		}
+	})
+}
+
+// histogram returns the data points of the histogram named name.
+func histogram(t *testing.T, tel *humustest.Telemetry, name string) []metricdata.HistogramDataPoint[float64] {
+	t.Helper()
+	rm, err := tel.Metrics(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []metricdata.HistogramDataPoint[float64]
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != name {
+				continue
+			}
+			switch h := m.Data.(type) {
+			case metricdata.Histogram[float64]:
+				out = append(out, h.DataPoints...)
+			case metricdata.Histogram[int64]:
+				for _, p := range h.DataPoints {
+					out = append(out, metricdata.HistogramDataPoint[float64]{Attributes: p.Attributes, Count: p.Count, Sum: float64(p.Sum)})
+				}
+			default:
+				t.Fatalf("%s is a %T, want a histogram", name, m.Data)
+			}
+		}
+	}
+	return out
+}
+
+// TestReport_run_metrics_once_at_the_runs_end classifies a run three
+// times, after a Classify that failed: the run's end is its first Classify
+// that ended OK, and its metrics are recorded then, once.
+func TestReport_run_metrics_once_at_the_runs_end(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tel := humustest.NewTelemetry()
+		calls := metricstest.Count(meterProvider(t, tel))
+		e := newReportEnv(t, calls, &recorder{})
+		_, r := e.create(t)
+		in, err := r.BeginIngest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		left, right := keys(300), keys(200)
+		if err := in.Append(record.Left, left, 100); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Second)
+		if err := in.Append(record.Right, right, 100); err != nil {
+			t.Fatal(err)
+		}
+		if err := in.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := r.Seal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := classifyReport(t, r, func() error { return errors.New("client went away") }); err == nil {
+			t.Fatal("Classify succeeded, want the send's error")
+		}
+		if n := calls.Of("venn.run.data") + calls.Of("venn.run.duration"); n != 0 {
+			t.Fatalf("a failed Classify recorded the run's end metrics %d times", n)
+		}
+		for i, sleep := range []time.Duration{2 * time.Second, 7 * time.Second, 11 * time.Second} {
+			sends := 0
+			if _, _, err := classifyReport(t, r, func() error {
+				if sends++; sends == 1 {
+					time.Sleep(sleep)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("Classify %d: %v", i+1, err)
+			}
+		}
+
+		if n := calls.Of("venn.run.data"); n != 1 {
+			t.Errorf("venn.run.data recorded %d times for a run classified three times, want once", n)
+		}
+		if n := calls.Of("venn.run.duration"); n != 3 {
+			t.Errorf("venn.run.duration recorded %d times, want once per phase", n)
+		}
+		final := []attribute.KeyValue{
+			metrics.AlgorithmKey.String("sort_merge"),
+			metrics.WorkloadKey.String(""),
+			metrics.FallbackKey.Bool(false),
+			metrics.RatioKey.String("under_1"),
+		}
+		data := sealed.GetReport().GetData()
+		wantData := float64(data.GetLeft().GetKeyBytes() + data.GetLeft().GetValueBytes() + data.GetRight().GetKeyBytes() + data.GetRight().GetValueBytes())
+		points := histogram(t, tel, "venn.run.data")
+		if set := attribute.NewSet(final...); len(points) != 1 || !points[0].Attributes.Equals(&set) || points[0].Count != 1 || points[0].Sum != wantData {
+			t.Errorf("venn.run.data %v, want one run of %v bytes with %v", points, wantData, final)
+		}
+		want := map[string]float64{metrics.PhaseIngest: 5, metrics.PhaseSeal: 0, metrics.PhaseClassify: 2}
+		points = histogram(t, tel, "venn.run.duration")
+		if len(points) != len(want) {
+			t.Errorf("venn.run.duration has %d points, want one per phase: %v", len(points), points)
+		}
+		for phase, secs := range want {
+			set := attribute.NewSet(append(slices.Clone(final), metrics.PhaseKey.String(phase))...)
+			i := slices.IndexFunc(points, func(p metricdata.HistogramDataPoint[float64]) bool { return p.Attributes.Equals(&set) })
+			if i < 0 || points[i].Count != 1 || points[i].Sum != secs {
+				t.Errorf("venn.run.duration{%s}: %v, want one run of %v s, its first OK Classify's", phase, points, secs)
+			}
+		}
+	})
+}
+
+// TestReport_Seal_of_a_run_that_spilled times a SealRun that writes, on
+// the real clock.
+func TestReport_Seal_of_a_run_that_spilled(t *testing.T) {
+	e := newEnv(t, 256<<10)
+	_, r := e.create(t)
+	msgs, records := messages(randomRecords(rand.New(rand.NewPCG(5, 6)), 20_000, 3000, 200), 200)
+	start := time.Now()
+	if err := ingestStreams(r, 3, msgs); err != nil {
+		t.Fatal(err)
+	}
+	ingested := time.Since(start)
+	start = time.Now()
+	sealed, err := r.Seal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealing := time.Since(start)
+	report := sealed.GetReport()
+	if !proto.Equal(report.GetData(), shapeOf(records)) {
+		t.Errorf("data %v, want %v", report.GetData(), shapeOf(records))
+	}
+	if s := report.GetSeal().GetWallSeconds(); s <= 0 || s > sealing.Seconds() {
+		t.Errorf("Seal's wall time %v s, want above 0 and at most the %v SealRun took", s, sealing)
+	}
+	if s := report.GetIngest().GetWallSeconds(); s <= 0 || s > ingested.Seconds() {
+		t.Errorf("ingest's wall time %v s, want above 0 and at most the %v Ingest took", s, ingested)
+	}
+	if got := report.GetSidecar(); got.GetMemoryBudgetBytes() != 256<<10 || got.GetMaxRuns() != 3 || got.GetSpillCodec() != testCodec.String() {
+		t.Errorf("sidecar %v, want newEnv's settings", got)
+	}
+}

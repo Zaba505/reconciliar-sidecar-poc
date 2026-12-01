@@ -56,14 +56,16 @@ type VennClient interface {
 	// closes it with OK. In v1, a stream that fails after any of its records
 	// were accepted fails the run.
 	Ingest(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[IngestRequest, IngestResponse], error)
-	// Ends ingest for both sides and returns control totals. This is the only
-	// point where the sides are synchronized. Idempotent. A run that spilled
-	// writes its last records to disk here; if that fails, with DISK_EXHAUSTED
-	// say, the run stays open with every record, and SealRun may be retried.
+	// Ends ingest for both sides and returns control totals and the run's
+	// report. This is the only point where the sides are synchronized.
+	// Idempotent. A run that spilled writes its last records to disk here; if
+	// that fails, with DISK_EXHAUSTED say, the run stays open with every
+	// record, and SealRun may be retried.
 	SealRun(ctx context.Context, in *SealRunRequest, opts ...grpc.CallOption) (*SealRunResponse, error)
 	// Streams every key of a sealed run, classified as left only, right only
 	// or both, in no particular order. The classification is complete only
-	// when the stream closes with OK. Read-only and repeatable.
+	// when the stream closes with OK. A Classify that does ends with a message
+	// carrying its report and no results. Read-only and repeatable.
 	Classify(ctx context.Context, in *ClassifyRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ClassifyResponse], error)
 	// Deletes a run's data and cancels its open streams. Idempotent. Runs never
 	// expire, so clients must delete every run they create.
@@ -153,14 +155,16 @@ type VennServer interface {
 	// closes it with OK. In v1, a stream that fails after any of its records
 	// were accepted fails the run.
 	Ingest(grpc.ClientStreamingServer[IngestRequest, IngestResponse]) error
-	// Ends ingest for both sides and returns control totals. This is the only
-	// point where the sides are synchronized. Idempotent. A run that spilled
-	// writes its last records to disk here; if that fails, with DISK_EXHAUSTED
-	// say, the run stays open with every record, and SealRun may be retried.
+	// Ends ingest for both sides and returns control totals and the run's
+	// report. This is the only point where the sides are synchronized.
+	// Idempotent. A run that spilled writes its last records to disk here; if
+	// that fails, with DISK_EXHAUSTED say, the run stays open with every
+	// record, and SealRun may be retried.
 	SealRun(context.Context, *SealRunRequest) (*SealRunResponse, error)
 	// Streams every key of a sealed run, classified as left only, right only
 	// or both, in no particular order. The classification is complete only
-	// when the stream closes with OK. Read-only and repeatable.
+	// when the stream closes with OK. A Classify that does ends with a message
+	// carrying its report and no results. Read-only and repeatable.
 	Classify(*ClassifyRequest, grpc.ServerStreamingServer[ClassifyResponse]) error
 	// Deletes a run's data and cancels its open streams. Idempotent. Runs never
 	// expire, so clients must delete every run they create.
