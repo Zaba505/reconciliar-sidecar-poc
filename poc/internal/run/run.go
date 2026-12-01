@@ -198,7 +198,7 @@ func (m *Manager) Create() (string, error) {
 		m:   m,
 		id:  id,
 		dir: filepath.Join(m.cfg.DataDir, "runs", id),
-		rec: measure.New(m.inst, metrics.Run{Algorithm: algorithm}, m.sidecar),
+		rec: measure.New(m.inst, metrics.Run{Algorithm: algorithm}, m.sidecar, m.cfg.OutputBatchBytes),
 		// Until Create counts it, so that a Delete before then doesn't
 		// count an end the run never had a start for.
 		uncounted: true,

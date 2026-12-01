@@ -49,6 +49,7 @@ const (
 	StatKey       = attribute.Key("venn.stat")
 	RegionKey     = attribute.Key("venn.region")
 	PartitionsKey = attribute.Key("venn.partitions")
+	EstimateKey   = attribute.Key("venn.estimate.algorithm")
 )
 
 // The values of venn.data.part, venn.scope and venn.stat.
@@ -192,13 +193,14 @@ type Instruments struct {
 	matchSize     metric.Int64Histogram
 	keySize       metric.Int64Histogram
 	skew          metric.Float64Histogram
+	estimateFit   metric.Float64Histogram
 }
 
 // New creates the sidecar's synchronous instruments on a meter of mp.
 // Observe adds the observable ones once their sources exist.
 func New(mp metric.MeterProvider) (*Instruments, error) {
 	in := &Instruments{meter: mp.Meter(ScopeName)}
-	var errs [18]error
+	var errs [19]error
 	in.runCreated, errs[0] = in.meter.Int64Counter("venn.run.created",
 		metric.WithUnit("{run}"), metric.WithDescription("Runs created."))
 	in.runEnded, errs[1] = in.meter.Int64Counter("venn.run.ended",
@@ -235,6 +237,8 @@ func New(mp metric.MeterProvider) (*Instruments, error) {
 		"The size of each key in a run's key sample, at Seal.")
 	in.skew, errs[17] = Float64Histogram(in.meter, "venn.data.partition.skew", "1",
 		"The largest partition's bytes over the mean, of each side of each run with bytes, at 64, 256 and 1,024 partitions of the hash, at Seal.")
+	in.estimateFit, errs[18] = Float64Histogram(in.meter, "venn.estimate.fit", "1",
+		"The memory each algorithm would need for each run, estimated at Seal, over what it gets with its default settings: below 1, it fits.")
 	if err := errors.Join(errs[:]...); err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}
@@ -440,12 +444,22 @@ type Seal struct {
 	LeftOnly, RightOnly, Both uint64
 	// Every key in the key sample.
 	Sampled []SampledKey
+	// Each algorithm's estimated need over what it gets by default.
+	Fits []EstimateFit
+}
+
+// EstimateFit is the memory an algorithm would need for a run over what it
+// gets with its default settings.
+type EstimateFit struct {
+	Algorithm  string // venn.estimate.algorithm: sort_merge, hash or grace
+	Partitions int    // venn.partitions, for grace; 0 for the others
+	Fit        float64
 }
 
 // RecordSeal records a run's data shape, once, when it is sealed:
 // venn.data.records, venn.data.bytes, venn.data.order.breaks of scope
 // run, venn.ingest.streams, venn.ingest.sides.overlap, venn.data.keys,
-// venn.data.partition.skew, and, per sampled key, venn.data.key.size,
+// venn.data.partition.skew, venn.estimate.fit, and, per sampled key, venn.data.key.size,
 // venn.data.records_per_key and venn.data.match.size: a few calls per
 // sampled key, and none per record.
 func (in *Instruments) RecordSeal(ctx context.Context, f Final, s Seal) {
@@ -469,6 +483,13 @@ func (in *Instruments) RecordSeal(ctx context.Context, f Final, s Seal) {
 		keys   uint64
 	}{{RegionLeftOnly, s.LeftOnly}, {RegionRightOnly, s.RightOnly}, {RegionBoth, s.Both}} {
 		in.dataKeys.Record(ctx, clamp(r.keys), f.attrs(RegionKey.String(r.region)))
+	}
+	for _, e := range s.Fits {
+		kvs := []attribute.KeyValue{EstimateKey.String(e.Algorithm)}
+		if e.Partitions > 0 {
+			kvs = append(kvs, PartitionsKey.Int(e.Partitions))
+		}
+		in.estimateFit.Record(ctx, e.Fit, f.attrs(kvs...))
 	}
 	final := f.attrs()
 	for _, k := range s.Sampled {
