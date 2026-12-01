@@ -8,8 +8,10 @@
 // (docs/proposal/v2/engine.md). Today the run manager (internal/run) calls
 // it: as each Ingest stream begins and ends, as each Ingest message
 // arrives, when the run is sealed, and as each Classify ends. The run
-// manager gathers each stream's data shape (Side) in plain counters local to
-// the stream, so that no instrument is called per record.
+// manager gathers each stream's data shape (Side, and its hash Ranges) in
+// plain counters local to the stream, and adds to the run's key sample
+// (Sample) under a lock it takes once per message, or per 128 of its records
+// that pass the sample's cutoff. No instrument is called per record.
 package measure
 
 import (
@@ -241,9 +243,16 @@ func (r *Recorder) maxConcurrent() uint32 {
 }
 
 // Sealed builds the run's SealReport, and records the metrics of its data
-// shape: sides are its sides' shapes, and wall is the time the SealRun that
+// shape: sides are its sides' shapes, keys its key sample and hash ranges,
+// nil if it had no Ingest message, and wall is the time the SealRun that
 // sealed it took. It is called once, when the run is sealed.
-func (r *Recorder) Sealed(sides [2]Side, wall time.Duration) *vennv1.SealReport {
+func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration) *vennv1.SealReport {
+	var shape KeyShape
+	var ranges [2]Ranges
+	if keys != nil {
+		shape = keys.Shape()
+		ranges = keys.Ranges
+	}
 	r.mu.Lock()
 	// Seal waits for every open stream to end, so the last end follows
 	// the first message; the clamp keeps a negative time out of the
@@ -254,9 +263,16 @@ func (r *Recorder) Sealed(sides [2]Side, wall time.Duration) *vennv1.SealReport 
 	r.seal = wall
 	r.data = sides[record.Left].Bytes() + sides[record.Right].Bytes()
 	r.sealed = true
+	var skews [2][]metrics.PartitionSkew
+	for s := range sides {
+		skews[s] = partitionSkew(&ranges[s])
+	}
 	data := &vennv1.DataShape{
-		Left:                 sideShape(&sides[record.Left]),
-		Right:                sideShape(&sides[record.Right]),
+		Left:                 sideShape(&sides[record.Left], &shape, record.Left, skews[record.Left]),
+		Right:                sideShape(&sides[record.Right], &shape, record.Right, skews[record.Right]),
+		KeysLeftOnly:         shape.LeftOnly,
+		KeysRightOnly:        shape.RightOnly,
+		KeysBoth:             shape.Both,
 		Streams:              uint32(len(r.committed)),
 		StreamsMaxConcurrent: r.maxConcurrent(),
 		SidesOverlap:         r.overlap(),
@@ -279,6 +295,10 @@ func (r *Recorder) Sealed(sides [2]Side, wall time.Duration) *vennv1.SealReport 
 		Streams:       uint64(data.Streams),
 		MaxConcurrent: uint64(data.StreamsMaxConcurrent),
 		Overlap:       data.SidesOverlap,
+		LeftOnly:      shape.LeftOnly,
+		RightOnly:     shape.RightOnly,
+		Both:          shape.Both,
+		Sampled:       shape.Keys,
 	}
 	for s := range sides {
 		seal.Sides[s] = metrics.SealSide{
@@ -288,21 +308,44 @@ func (r *Recorder) Sealed(sides [2]Side, wall time.Duration) *vennv1.SealReport 
 			KeyBytes:    sides[s].KeyBytes,
 			ValueBytes:  sides[s].ValueBytes,
 			OrderBreaks: sides[s].OrderBreaks,
+			Skew:        skews[s],
 		}
 	}
 	r.inst.RecordSeal(context.Background(), final, seal)
 	return report
 }
 
-func sideShape(s *Side) *vennv1.SideShape {
-	return &vennv1.SideShape{
-		Records:     s.Records,
-		KeyBytes:    s.KeyBytes,
-		ValueBytes:  s.ValueBytes,
-		OrderBreaks: s.OrderBreaks,
-		KeySizes:    classes(s.KeySizes[:]),
-		ValueSizes:  classes(s.ValueSizes[:]),
+// sideShape returns side's shape: s, what the key sample estimates, and
+// its partition skew.
+func sideShape(s *Side, keys *KeyShape, side record.Side, skew []metrics.PartitionSkew) *vennv1.SideShape {
+	shape := &vennv1.SideShape{
+		Records:           s.Records,
+		KeyBytes:          s.KeyBytes,
+		ValueBytes:        s.ValueBytes,
+		RecordsPerKeyMean: keys.RecordsPerKeyMean[side],
+		RecordsPerKeyMax:  keys.RecordsPerKeyMax[side],
+		OrderBreaks:       s.OrderBreaks,
+		KeySizes:          classes(s.KeySizes[:]),
+		ValueSizes:        classes(s.ValueSizes[:]),
 	}
+	for _, p := range skew {
+		shape.PartitionSkew = append(shape.PartitionSkew, p.Skew)
+	}
+	return shape
+}
+
+// partitionSkew returns the skew of a side's ranges at each of
+// Partitions, or nil if the side has no bytes.
+func partitionSkew(r *Ranges) []metrics.PartitionSkew {
+	var skew []metrics.PartitionSkew
+	for _, p := range Partitions {
+		s := r.Skew(p)
+		if s == 0 {
+			return nil
+		}
+		skew = append(skew, metrics.PartitionSkew{Partitions: p, Skew: s})
+	}
+	return skew
 }
 
 // classes returns counts per size class up to the last that isn't 0, or

@@ -1,10 +1,14 @@
 package run
 
 import (
+	"cmp"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -13,6 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	vennv1 "poc/gen/venn/v1"
+	"poc/internal/measure"
 	"poc/internal/mem"
 	"poc/internal/metrics"
 	"poc/internal/metrics/metricstest"
@@ -157,6 +162,15 @@ func TestShape_matches_direct_counts(t *testing.T) {
 	}
 	if n, v := observed(t, tel, "venn.ingest.sides.overlap"); n != 1 || v != want.SidesOverlap {
 		t.Errorf("venn.ingest.sides.overlap: %d points of %v, want one of %v", n, v, want.SidesOverlap)
+	}
+	// More keys than the sample holds: the estimates, the same in both.
+	if want.KeysLeftOnly+want.KeysRightOnly+want.KeysBoth <= measure.SampleKeys {
+		t.Fatal("the test's input has too few keys for the estimates")
+	}
+	for region, keys := range map[string]uint64{"left_only": want.KeysLeftOnly, "right_only": want.KeysRightOnly, "both": want.KeysBoth} {
+		if n, v := observed(t, tel, "venn.data.keys", metrics.RegionKey.String(region)); n != 1 || v != float64(keys) {
+			t.Errorf("venn.data.keys{%s}: %d points of %v, want one of %d", region, n, v, keys)
+		}
 	}
 	msgs := append(slices.Clone(first), second...)
 	for _, side := range []record.Side{record.Left, record.Right} {
@@ -317,7 +331,7 @@ func TestShape_arrival(t *testing.T) {
 
 // TestShape_a_streams_counters_are_reserved reserves a stream's counters
 // from the pool when it opens, and releases them when it ends, with the copy
-// of its last key.
+// of its last key. The run's key sample stays reserved until Seal.
 func TestShape_a_streams_counters_are_reserved(t *testing.T) {
 	e := newEnv(t, 1<<30)
 	_, r := e.create(t)
@@ -328,8 +342,10 @@ func TestShape_a_streams_counters_are_reserved(t *testing.T) {
 	if got := e.inUse(); got != streamBytes {
 		t.Errorf("%d bytes in use with a stream open and nothing ingested, want its counters' %d", got, streamBytes)
 	}
-	if streamBytes > 2<<10 {
-		t.Errorf("a stream's counters take %d bytes, want about 1 KiB", streamBytes)
+	// 16 KiB of hash ranges, 2 KiB of records pending for the key sample,
+	// and the rest.
+	if streamBytes > 20<<10 {
+		t.Errorf("a stream's counters take %d bytes, want about 19 KiB", streamBytes)
 	}
 	before := e.inUse()
 	long := string(make([]byte, 1000))
@@ -339,20 +355,28 @@ func TestShape_a_streams_counters_are_reserved(t *testing.T) {
 	if err := in.Append(record.Right, records(record.Right, "b"), 2000); err != nil {
 		t.Fatal(err)
 	}
-	blocks := e.inUse() - before - 1000 - 1
+	// The key sample holds its three keys' 1,002 bytes.
+	sample := measure.KeysBytes + 1002
+	blocks := e.inUse() - before - 1000 - 1 - sample
 	other, err := r.BeginIngest()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := e.inUse(); got != 2*streamBytes+1001+blocks {
-		t.Errorf("%d bytes in use, want two streams' counters, the 1001 bytes of the last keys and the blocks' %d", got, blocks)
+	if got := e.inUse(); got != 2*streamBytes+1001+sample+blocks {
+		t.Errorf("%d bytes in use, want two streams' counters, the 1001 bytes of the last keys, the key sample's %d and the blocks' %d", got, sample, blocks)
 	}
 	if err := in.Commit(); err != nil {
 		t.Fatal(err)
 	}
 	other.Abandon()
+	if got := e.inUse(); got != sample+blocks {
+		t.Errorf("%d bytes in use once both streams ended, want the key sample's %d and the blocks' %d", got, sample, blocks)
+	}
+	if _, err := r.Seal(); err != nil {
+		t.Fatal(err)
+	}
 	if got := e.inUse(); got != blocks {
-		t.Errorf("%d bytes in use once both streams ended, want the blocks' %d", got, blocks)
+		t.Errorf("%d bytes in use once the run was sealed, want the blocks' %d", got, blocks)
 	}
 
 	// A pool too full for a stream's counters refuses the stream, and
@@ -376,6 +400,278 @@ func TestShape_a_streams_counters_are_reserved(t *testing.T) {
 	small.pool.Release(filler)
 	if _, err := r.Seal(); err != nil {
 		t.Errorf("a stream refused for memory must leave the run OPEN: %v", err)
+	}
+}
+
+// TestShape_the_key_sample_is_reserved_with_the_first_Ingest_message
+// reserves a run's key sample and hash ranges with its first Ingest
+// message, which can already fail for memory, so that creating a run never
+// does. The sample is released at Seal, or when the run is deleted.
+func TestShape_the_key_sample_is_reserved_with_the_first_Ingest_message(t *testing.T) {
+	e := newEnv(t, 64<<10)
+	// A full pool: creating runs reserves nothing.
+	filler := e.pool.Limit() - e.pool.Used()
+	if err := e.pool.Reserve(filler); err != nil {
+		t.Fatal(err)
+	}
+	_, r := e.create(t)
+	_, deleted := e.create(t)
+	e.pool.Release(filler)
+	if got := e.inUse(); got != 0 {
+		t.Fatalf("%d bytes in use with two runs created, want none", got)
+	}
+
+	// Two streams' first messages at once reserve one sample.
+	ins := make([]*Ingest, 2)
+	for i := range ins {
+		in, err := r.BeginIngest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer in.Abandon()
+		ins[i] = in
+	}
+	var wg sync.WaitGroup
+	for i, in := range ins {
+		wg.Go(func() {
+			if err := in.Append(record.Side(i), records(record.Side(i), fmt.Sprint(i)), 100); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	for _, in := range ins {
+		if err := in.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Sealing releases one key sample and its two 1-byte keys.
+	before := e.inUse()
+	if _, err := r.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	if got := before - e.inUse(); got != measure.KeysBytes+2 {
+		t.Errorf("Seal released %d bytes, want one key sample's %d and its keys' 2", got, measure.KeysBytes)
+	}
+	if r.keys != nil {
+		t.Error("the sealed run still has its key sample")
+	}
+
+	// Deleting a run releases its sample with the rest.
+	before = e.inUse()
+	sendStream(t, deleted, []message{keyed(record.Left, "a", "b")})
+	if err := e.m.Delete(deleted.id); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.inUse(); got != before {
+		t.Errorf("%d bytes in use once the run that ingested was deleted, want the %d before it did", got, before)
+	}
+
+	// A run that fails is never sealed: it releases its sample when it
+	// fails.
+	_, failed := e.create(t)
+	in, err := failed.BeginIngest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := in.Append(record.Left, records(record.Left, "a"), 100); err != nil {
+		t.Fatal(err)
+	}
+	if failed.keys == nil {
+		t.Fatal("no key sample after the run's first message")
+	}
+	in.Abandon()
+	if failed.keys != nil {
+		t.Error("the failed run still has its key sample")
+	}
+	if _, err := failed.Seal(); reason(err) != vennv1.ErrorReason_ERROR_REASON_RUN_FAILED {
+		t.Fatalf("Seal of the failed run: %v", err)
+	}
+
+	// A first message without room for the sample fails for memory, with
+	// no record accepted, and leaves the run OPEN, with no sample.
+	_, r = e.create(t)
+	in, err = r.BeginIngest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	filler = e.pool.Free() - measure.KeysBytes + 1
+	if err := e.pool.Reserve(filler); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.Append(record.Left, records(record.Left, "a"), 100); !errors.Is(err, mem.ErrExhausted) {
+		t.Fatalf("Append with no room for the key sample: %v, want ErrExhausted", err)
+	}
+	in.Abandon()
+	e.pool.Release(filler)
+	if r.keys != nil {
+		t.Error("the run has a key sample it had no room for")
+	}
+	if _, err := r.Seal(); err != nil {
+		t.Errorf("a message refused for the key sample's memory must leave the run OPEN: %v", err)
+	}
+}
+
+// TestShape_keys_in_hash_order_are_estimated ingests a run's keys in the
+// order of their hashes, so that the key sample's first keys are its last
+// and every later key falls above its cutoff: the run's distinct keys are
+// still estimated, and not taken to be the 1,024 the sample holds.
+func TestShape_keys_in_hash_order_are_estimated(t *testing.T) {
+	const keys = 20_000
+	var recs []oracle.Record
+	for i := range keys {
+		recs = append(recs, oracle.Record{Side: oracle.Side(i % 2), Key: fmt.Appendf(nil, "key %d", i)})
+	}
+	slices.SortFunc(recs, func(a, b oracle.Record) int { return cmp.Compare(record.Hash(a.Key), record.Hash(b.Key)) })
+	e := newEnv(t, 1<<30)
+	_, r := e.create(t)
+	// Messages of 512 records fill the sample exactly at the end of the
+	// second: no later key reaches it.
+	msgs, _ := messages(recs, 512)
+	sendStream(t, r, msgs)
+	sealed, err := r.Seal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := sealed.GetReport().GetData()
+	// Within 4 standard errors of the estimate, 1/sqrt(1,022) each.
+	total := float64(d.GetKeysLeftOnly() + d.GetKeysRightOnly() + d.GetKeysBoth())
+	if bound := 4 / math.Sqrt(measure.SampleKeys-2); math.Abs(total/keys-1) > bound {
+		t.Errorf("%v distinct keys estimated, want %d within %.1f%%", total, keys, 100*bound)
+	}
+}
+
+// TestShape_the_key_metrics_carry_the_reports_figures ingests fewer keys
+// than the sample holds, so that its figures are exact, and checks the
+// metrics of the key sample and the hash ranges against the report, and the
+// Match sizes against the Matches the Classify returns.
+func TestShape_the_key_metrics_carry_the_reports_figures(t *testing.T) {
+	tel := humustest.NewTelemetry()
+	e := newReportEnv(t, meterProvider(t, tel), &recorder{})
+	_, r := e.create(t)
+	rng := rand.New(rand.NewPCG(11, 12))
+	var recs []oracle.Record
+	for i := range 600 {
+		key := fmt.Appendf(nil, "key %d", i)
+		left, right := rng.IntN(4), rng.IntN(3)
+		if left+right == 0 {
+			left = 1
+		}
+		for j := range left + right {
+			side := oracle.Left
+			if j >= left {
+				side = oracle.Right
+			}
+			recs = append(recs, oracle.Record{Side: side, Key: key, Value: make([]byte, rng.IntN(300))})
+		}
+	}
+	// Empty keys, which the sample never holds.
+	recs = append(recs, oracle.Record{Side: oracle.Left}, oracle.Record{Side: oracle.Right, Value: []byte("v")})
+	rng.Shuffle(len(recs), func(i, j int) { recs[i], recs[j] = recs[j], recs[i] })
+	msgs, _ := messages(recs, 50)
+	if err := ingestStreams(r, 2, msgs); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := r.Seal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := sealed.GetReport().GetData()
+	results, err := classifyAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The report's figures are exact, from fewer keys than the sample holds.
+	want := &vennv1.DataShape{Left: &vennv1.SideShape{}, Right: &vennv1.SideShape{}}
+	keysOf(want, recs)
+	if d.GetKeysLeftOnly() != want.KeysLeftOnly || d.GetKeysRightOnly() != want.KeysRightOnly || d.GetKeysBoth() != want.KeysBoth {
+		t.Errorf("keys %d, %d, %d; want %d, %d, %d", d.GetKeysLeftOnly(), d.GetKeysRightOnly(), d.GetKeysBoth(), want.KeysLeftOnly, want.KeysRightOnly, want.KeysBoth)
+	}
+	distinct := d.GetKeysLeftOnly() + d.GetKeysRightOnly() + d.GetKeysBoth()
+	if distinct != 600 {
+		t.Fatalf("%d distinct keys, want 600", distinct)
+	}
+
+	for region, n := range map[string]uint64{"left_only": d.GetKeysLeftOnly(), "right_only": d.GetKeysRightOnly(), "both": d.GetKeysBoth()} {
+		if c, v := observed(t, tel, "venn.data.keys", metrics.RegionKey.String(region)); c != 1 || v != float64(n) {
+			t.Errorf("venn.data.keys{%s}: %d points of %v, want one of %d", region, c, v, n)
+		}
+	}
+	var keyBytes uint64
+	seen := map[string]bool{}
+	for _, rec := range recs {
+		if len(rec.Key) > 0 && !seen[string(rec.Key)] {
+			seen[string(rec.Key)] = true
+			keyBytes += uint64(len(rec.Key))
+		}
+	}
+	if c, v := observed(t, tel, "venn.data.key.size"); c != distinct || v != float64(keyBytes) {
+		t.Errorf("venn.data.key.size: %d points of %v bytes, want one per key, %d, of %d", c, v, distinct, keyBytes)
+	}
+	for _, c := range []struct {
+		side  oracle.Side
+		shape *vennv1.SideShape
+	}{{oracle.Left, d.GetLeft()}, {oracle.Right, d.GetRight()}} {
+		side, shape := record.Side(c.side).String(), c.shape
+		// One point per sampled key, 0 included, whose sum is the side's
+		// records of non-empty keys, and whose largest is the report's.
+		var records uint64
+		for _, rec := range recs {
+			if rec.Side == c.side && len(rec.Key) > 0 {
+				records++
+			}
+		}
+		on := d.GetKeysBoth() + d.GetKeysLeftOnly()
+		if side == "right" {
+			on = d.GetKeysBoth() + d.GetKeysRightOnly()
+		}
+		points := histogram(t, tel, "venn.data.records_per_key")
+		var count uint64
+		var sum, most float64
+		for _, p := range points {
+			if v, _ := p.Attributes.Value(metrics.SideKey); v.AsString() == side {
+				count += p.Count
+				sum += p.Sum
+				if m, ok := p.Max.Value(); ok {
+					most = max(most, m)
+				}
+			}
+		}
+		if count != distinct || sum != float64(records) || most != float64(shape.GetRecordsPerKeyMax()) {
+			t.Errorf("venn.data.records_per_key{%s}: %d points of %v records, the largest %v; want %d of %d, the largest %d", side, count, sum, most, distinct, records, shape.GetRecordsPerKeyMax())
+		}
+		if mean := float64(records) / float64(on); shape.GetRecordsPerKeyMean() != mean {
+			t.Errorf("%s records_per_key_mean %v, want %v", side, shape.GetRecordsPerKeyMean(), mean)
+		}
+		if len(shape.GetPartitionSkew()) != len(measure.Partitions) {
+			t.Fatalf("%s partition_skew %v, want one per partition count", side, shape.GetPartitionSkew())
+		}
+		for i, p := range measure.Partitions {
+			if c, v := observed(t, tel, "venn.data.partition.skew", metrics.SideKey.String(side), metrics.PartitionsKey.Int(p)); c != 1 || v != shape.GetPartitionSkew()[i] {
+				t.Errorf("venn.data.partition.skew{%s, %d}: %d points of %v, want one of %v", side, p, c, v, shape.GetPartitionSkew()[i])
+			}
+		}
+	}
+
+	// Each key on both sides' Match, measured as the Classify sends it.
+	var matches, matchBytes uint64
+	var largest int
+	for _, res := range results {
+		if m := res.GetBoth(); m != nil {
+			matches++
+			matchBytes += uint64(proto.Size(m))
+			largest = max(largest, proto.Size(m))
+		}
+	}
+	var most float64
+	for _, p := range histogram(t, tel, "venn.data.match.size") {
+		if m, ok := p.Max.Value(); ok {
+			most = max(most, m)
+		}
+	}
+	if c, v := observed(t, tel, "venn.data.match.size"); c != d.GetKeysBoth() || c != matches || v != float64(matchBytes) || most != float64(largest) {
+		t.Errorf("venn.data.match.size: %d points of %v bytes, the largest %v; want the %d Matches' %d bytes, the largest %d", c, v, most, matches, matchBytes, largest)
 	}
 }
 
@@ -558,71 +854,106 @@ func TestShape_instrument_calls_dont_grow_with_records(t *testing.T) {
 	if messages := n / per; calls.Of("venn.ingest.message.size") != messages {
 		t.Errorf("venn.ingest.message.size was called %d times for %d messages", calls.Of("venn.ingest.message.size"), messages)
 	}
-	if total > n/per+200 {
-		t.Errorf("%d instrument calls for %d records in %d messages: want one per message and a few per stream", total, n, n/per)
+	// At Seal, a few calls per sampled key: its size, its records on each
+	// side, and its Match's size.
+	if seal := 4 * measure.SampleKeys; total > n/per+seal+200 {
+		t.Errorf("%d instrument calls for %d records in %d messages: want one per message, a few per stream, and %d at most at Seal", total, n, n/per, seal)
 	}
 	t.Logf("%d instrument calls for %d records: %.4f per record", total, n, float64(total)/n)
 }
 
-// BenchmarkIngest_smallest_records ingests records of a 1-byte key and an
-// empty value, the smallest that are joined, where gathering data shape
-// costs the largest share: with it, and counting only what v1 did. Each
-// hashes every key once. Compare their ns/record.
+// BenchmarkIngest_smallest_records ingests records of an empty value, and
+// a key of 1 byte or of 8, the smallest that are joined, where gathering
+// data shape costs the largest share: with it, and counting only what v1
+// did. Each hashes every key once. Compare their ns/record.
+//
+// The 1-byte keys are the key sample's worst case: there are 256 of them,
+// fewer than it holds, so it counts every record. The 8-byte keys are all
+// distinct, the common case of a run of many keys: the sample is soon full,
+// and few records pass its cutoff.
 func BenchmarkIngest_smallest_records(b *testing.B) {
-	for _, bc := range []struct {
-		name    string
-		noShape bool
-	}{{"shape", false}, {"v1", true}} {
-		b.Run(bc.name, func(b *testing.B) {
-			const per = 1000
-			batch := make([]*vennv1.Record, per)
-			for i := range batch {
-				batch[i] = &vennv1.Record{Key: []byte{byte(i)}}
-			}
-			size := int64(proto.Size(&vennv1.RecordBatch{Records: batch}))
-			e := newEnv(b, 1<<30)
-			e.m.noShape = bc.noShape
-			id, err := e.m.Create()
-			if err != nil {
-				b.Fatal(err)
-			}
-			r, err := e.m.Get(id)
-			if err != nil {
-				b.Fatal(err)
-			}
-			in, err := r.BeginIngest()
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer func() { in.Abandon() }()
-			sent := 0
-			b.ResetTimer()
-			for b.Loop() {
-				// A new run every 4 M records keeps the run in memory.
-				if sent >= 4<<20 {
-					b.StopTimer()
-					in.Abandon()
-					if err := e.m.Delete(id); err != nil {
-						b.Fatal(err)
-					}
-					if id, err = e.m.Create(); err != nil {
-						b.Fatal(err)
-					}
-					if r, err = e.m.Get(id); err != nil {
-						b.Fatal(err)
-					}
-					if in, err = r.BeginIngest(); err != nil {
-						b.Fatal(err)
-					}
-					sent = 0
-					b.StartTimer()
-				}
-				if err := in.Append(record.Side(sent/per%2), batch, size); err != nil {
-					b.Fatal(err)
-				}
-				sent += per
-			}
-			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*per), "ns/record")
-		})
+	for _, keys := range []struct {
+		name string
+		size int
+	}{{"1-byte keys", 1}, {"8-byte keys", 8}} {
+		for _, bc := range []struct {
+			name    string
+			noShape bool
+		}{{"shape", false}, {"v1", true}} {
+			b.Run(keys.name+"/"+bc.name, func(b *testing.B) {
+				benchmarkIngest(b, keys.size, bc.noShape)
+			})
+		}
 	}
+}
+
+func benchmarkIngest(b *testing.B, keySize int, noShape bool) {
+	const per = 1000
+	batch := make([]*vennv1.Record, per)
+	for i := range batch {
+		batch[i] = &vennv1.Record{Key: make([]byte, keySize)}
+	}
+	// next gives the batch's records the next keys: 1-byte keys cycle
+	// through 256, and 8-byte keys count up.
+	var count uint64
+	next := func() {
+		for _, r := range batch {
+			if keySize == 1 {
+				r.Key[0] = byte(count)
+			} else {
+				binary.LittleEndian.PutUint64(r.Key, count)
+			}
+			count++
+		}
+	}
+	next()
+	size := int64(proto.Size(&vennv1.RecordBatch{Records: batch}))
+	e := newEnv(b, 1<<30)
+	e.m.noShape = noShape
+	id, err := e.m.Create()
+	if err != nil {
+		b.Fatal(err)
+	}
+	r, err := e.m.Get(id)
+	if err != nil {
+		b.Fatal(err)
+	}
+	in, err := r.BeginIngest()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { in.Abandon() }()
+	sent := 0
+	b.ResetTimer()
+	for b.Loop() {
+		// A new run every 4 M records keeps the run in memory.
+		if sent >= 4<<20 {
+			b.StopTimer()
+			in.Abandon()
+			if err := e.m.Delete(id); err != nil {
+				b.Fatal(err)
+			}
+			if id, err = e.m.Create(); err != nil {
+				b.Fatal(err)
+			}
+			if r, err = e.m.Get(id); err != nil {
+				b.Fatal(err)
+			}
+			if in, err = r.BeginIngest(); err != nil {
+				b.Fatal(err)
+			}
+			sent = 0
+			b.StartTimer()
+		}
+		if err := in.Append(record.Side(sent/per%2), batch, size); err != nil {
+			b.Fatal(err)
+		}
+		sent += per
+		if keySize > 1 {
+			b.StopTimer()
+			next()
+			b.StartTimer()
+		}
+	}
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*per), "ns/record")
 }

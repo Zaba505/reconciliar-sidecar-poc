@@ -17,7 +17,9 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	vennv1 "poc/gen/venn/v1"
+	"poc/internal/buffer"
 	"poc/internal/join"
+	"poc/internal/measure"
 	"poc/internal/mem"
 	"poc/internal/oracle"
 	"poc/internal/record"
@@ -47,10 +49,19 @@ var testCodec = func() spill.Codec {
 	return c
 }()
 
+// shapeBytes is what one run's data shape takes from the pool while it
+// ingests on two streams: its key sample and hash ranges, and two streams'
+// counters. A test env's pool has them on top of its limit, so that the
+// budgets the tests were written for, many of them small enough that every
+// run spills, leave the room for records they always did.
+const shapeBytes = measure.KeysBytes + 2*streamBytes
+
+// newEnvWithDisk returns an env whose pool has limit bytes, and shapeBytes,
+// and whose disk diskLimit.
 func newEnvWithDisk(t testing.TB, limit, diskLimit int64) *env {
 	t.Helper()
 	h := humustest.NewHost(t, humustest.WithFiles(map[string][]byte{"data/.keep": nil}))
-	pool := mem.NewPool(limit)
+	pool := mem.NewPool(limit + shapeBytes)
 	disk := spill.NewDisk(h.FS(), diskLimit)
 	m, err := NewManager(h.FS(), pool, disk, Config{
 		DataDir:          h.Path("data"),
@@ -312,7 +323,10 @@ func TestRun_memory_exhausted(t *testing.T) {
 	}
 	defer in.Abandon()
 	big := []*vennv1.Record{{Key: []byte("a")}, {Key: []byte("b"), Value: make([]byte, 8<<10)}}
-	if err := in.Append(record.Left, big, e.pool.Limit()-e.m.reserved-6<<10); !errors.Is(err, mem.ErrExhausted) {
+	// The message and the run's key sample leave room for a block and a
+	// little more: not for the second record's.
+	size := e.pool.Limit() - e.pool.Used() - measure.KeysBytes - int64(buffer.BlockSize(e.pool.Limit())) - 1<<10
+	if err := in.Append(record.Left, big, size); !errors.Is(err, mem.ErrExhausted) {
 		t.Fatalf("Append past the budget: %v, want ErrExhausted", err)
 	}
 	if e.pool.Used() > e.pool.Limit() {

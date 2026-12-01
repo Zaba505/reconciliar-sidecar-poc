@@ -73,7 +73,7 @@ func TestRecorder_budget_ratio(t *testing.T) {
 		var left, right measure.Side
 		left.KeyBytes, left.ValueBytes = c.data/4, c.data/4
 		right.KeyBytes, right.ValueBytes = c.data/4, c.data-3*(c.data/4)
-		r.Sealed([2]measure.Side{left, right}, 0)
+		r.Sealed([2]measure.Side{left, right}, nil, 0)
 		r.ClassifyOK(t.Context(), measure.Classify{Wall: time.Second})
 		got := ratios(t, tel)
 		if len(got) != 1 || got[c.want] != 1 {

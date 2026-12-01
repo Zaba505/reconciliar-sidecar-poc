@@ -31,22 +31,24 @@ const ScopeName = "poc/internal/metrics"
 
 // The attribute keys of the sidecar's instruments.
 const (
-	AlgorithmKey = attribute.Key("venn.join.algorithm")
-	WorkloadKey  = attribute.Key("venn.workload")
-	OutcomeKey   = attribute.Key("venn.run.outcome")
-	StateKey     = attribute.Key("venn.run.state")
-	SettingKey   = attribute.Key("venn.setting")
-	MethodKey    = attribute.Key("rpc.method")
-	ReasonKey    = attribute.Key("venn.error.reason")
-	FallbackKey  = attribute.Key("venn.join.fallback")
-	RatioKey     = attribute.Key("venn.run.budget_ratio")
-	PhaseKey     = attribute.Key("venn.phase")
-	SideKey      = attribute.Key("venn.side")
-	SmallerKey   = attribute.Key("venn.side.smaller")
-	PartKey      = attribute.Key("venn.data.part")
-	ClassKey     = attribute.Key("venn.size.class")
-	ScopeKey     = attribute.Key("venn.scope")
-	StatKey      = attribute.Key("venn.stat")
+	AlgorithmKey  = attribute.Key("venn.join.algorithm")
+	WorkloadKey   = attribute.Key("venn.workload")
+	OutcomeKey    = attribute.Key("venn.run.outcome")
+	StateKey      = attribute.Key("venn.run.state")
+	SettingKey    = attribute.Key("venn.setting")
+	MethodKey     = attribute.Key("rpc.method")
+	ReasonKey     = attribute.Key("venn.error.reason")
+	FallbackKey   = attribute.Key("venn.join.fallback")
+	RatioKey      = attribute.Key("venn.run.budget_ratio")
+	PhaseKey      = attribute.Key("venn.phase")
+	SideKey       = attribute.Key("venn.side")
+	SmallerKey    = attribute.Key("venn.side.smaller")
+	PartKey       = attribute.Key("venn.data.part")
+	ClassKey      = attribute.Key("venn.size.class")
+	ScopeKey      = attribute.Key("venn.scope")
+	StatKey       = attribute.Key("venn.stat")
+	RegionKey     = attribute.Key("venn.region")
+	PartitionsKey = attribute.Key("venn.partitions")
 )
 
 // The values of venn.data.part, venn.scope and venn.stat.
@@ -57,6 +59,13 @@ const (
 	ScopeRun          = "run"
 	StatTotal         = "total"
 	StatMaxConcurrent = "max_concurrent"
+)
+
+// The values of venn.region.
+const (
+	RegionLeftOnly  = "left_only"
+	RegionRightOnly = "right_only"
+	RegionBoth      = "both"
 )
 
 // Run is the attributes every metric about a run carries.
@@ -178,13 +187,18 @@ type Instruments struct {
 	streams       metric.Int64Histogram
 	sidesOverlap  metric.Float64Histogram
 	messageSize   metric.Int64Histogram
+	dataKeys      metric.Int64Histogram
+	recordsPerKey metric.Int64Histogram
+	matchSize     metric.Int64Histogram
+	keySize       metric.Int64Histogram
+	skew          metric.Float64Histogram
 }
 
 // New creates the sidecar's synchronous instruments on a meter of mp.
 // Observe adds the observable ones once their sources exist.
 func New(mp metric.MeterProvider) (*Instruments, error) {
 	in := &Instruments{meter: mp.Meter(ScopeName)}
-	var errs [13]error
+	var errs [18]error
 	in.runCreated, errs[0] = in.meter.Int64Counter("venn.run.created",
 		metric.WithUnit("{run}"), metric.WithDescription("Runs created."))
 	in.runEnded, errs[1] = in.meter.Int64Counter("venn.run.ended",
@@ -211,6 +225,16 @@ func New(mp metric.MeterProvider) (*Instruments, error) {
 		"The share of each run's bytes that arrived while both sides were arriving, at Seal.")
 	in.messageSize, errs[12] = Int64Histogram(in.meter, "venn.ingest.message.size", "By",
 		"The size of each Ingest message, as decoded.")
+	in.dataKeys, errs[13] = Int64Histogram(in.meter, "venn.data.keys", "{key}",
+		"Each run's distinct non-empty keys on the left only, the right only and both sides, estimated from its key sample at Seal.")
+	in.recordsPerKey, errs[14] = Int64Histogram(in.meter, "venn.data.records_per_key", "{record}",
+		"The records of each side of each key in a run's key sample, 0 included, at Seal.")
+	in.matchSize, errs[15] = Int64Histogram(in.meter, "venn.data.match.size", "By",
+		"The size of the Match of each key on both sides in a run's key sample, as HOT_KEY measures it, at Seal.")
+	in.keySize, errs[16] = Int64Histogram(in.meter, "venn.data.key.size", "By",
+		"The size of each key in a run's key sample, at Seal.")
+	in.skew, errs[17] = Float64Histogram(in.meter, "venn.data.partition.skew", "1",
+		"The largest partition's bytes over the mean, of each side of each run with bytes, at 64, 256 and 1,024 partitions of the hash, at Seal.")
 	if err := errors.Join(errs[:]...); err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}
@@ -383,6 +407,26 @@ type SealSide struct {
 	Records              uint64
 	KeyBytes, ValueBytes uint64
 	OrderBreaks          uint64
+	// The partition skew at each partition count, none for a side with no
+	// bytes.
+	Skew []PartitionSkew
+}
+
+// PartitionSkew is the largest of a number of partitions' bytes over their
+// mean.
+type PartitionSkew struct {
+	Partitions int // venn.partitions
+	Skew       float64
+}
+
+// SampledKey is what a run's key sample counted of one key.
+type SampledKey struct {
+	KeySize    uint64
+	Records    [2]uint64 // per side, in the order of Seal.Sides
+	ValueBytes [2]uint64 // per side
+	// The size of the key's Match, as sort_merge measures it for HOT_KEY.
+	// 0 unless the key is on both sides.
+	MatchSize uint64
 }
 
 // Seal is a run's data shape at Seal.
@@ -392,22 +436,50 @@ type Seal struct {
 	Streams, MaxConcurrent uint64
 	// The share of bytes that arrived while both sides were arriving.
 	Overlap float64
+	// Distinct non-empty keys, estimated from the key sample.
+	LeftOnly, RightOnly, Both uint64
+	// Every key in the key sample.
+	Sampled []SampledKey
 }
 
 // RecordSeal records a run's data shape, once, when it is sealed:
 // venn.data.records, venn.data.bytes, venn.data.order.breaks of scope
-// run, venn.ingest.streams and venn.ingest.sides.overlap.
+// run, venn.ingest.streams, venn.ingest.sides.overlap, venn.data.keys,
+// venn.data.partition.skew, and, per sampled key, venn.data.key.size,
+// venn.data.records_per_key and venn.data.match.size: a few calls per
+// sampled key, and none per record.
 func (in *Instruments) RecordSeal(ctx context.Context, f Final, s Seal) {
-	for _, d := range s.Sides {
+	var perSide [2]metric.MeasurementOption
+	for i, d := range s.Sides {
 		side := []attribute.KeyValue{SideKey.String(d.Side), SmallerKey.Bool(d.Smaller)}
 		in.dataRecords.Record(ctx, clamp(d.Records), f.attrs(side...))
 		in.dataBytes.Record(ctx, clamp(d.KeyBytes), f.attrs(append(side, PartKey.String(PartKeys))...))
 		in.dataBytes.Record(ctx, clamp(d.ValueBytes), f.attrs(append(side, PartKey.String(PartValues))...))
 		in.orderBreaks.Record(ctx, clamp(d.OrderBreaks), f.attrs(SideKey.String(d.Side), ScopeKey.String(ScopeRun)))
+		for _, p := range d.Skew {
+			in.skew.Record(ctx, p.Skew, f.attrs(SideKey.String(d.Side), PartitionsKey.Int(p.Partitions)))
+		}
+		perSide[i] = f.attrs(SideKey.String(d.Side))
 	}
 	in.streams.Record(ctx, clamp(s.Streams), f.attrs(StatKey.String(StatTotal)))
 	in.streams.Record(ctx, clamp(s.MaxConcurrent), f.attrs(StatKey.String(StatMaxConcurrent)))
 	in.sidesOverlap.Record(ctx, s.Overlap, f.attrs())
+	for _, r := range [...]struct {
+		region string
+		keys   uint64
+	}{{RegionLeftOnly, s.LeftOnly}, {RegionRightOnly, s.RightOnly}, {RegionBoth, s.Both}} {
+		in.dataKeys.Record(ctx, clamp(r.keys), f.attrs(RegionKey.String(r.region)))
+	}
+	final := f.attrs()
+	for _, k := range s.Sampled {
+		in.keySize.Record(ctx, clamp(k.KeySize), final)
+		for i, n := range k.Records {
+			in.recordsPerKey.Record(ctx, clamp(n), perSide[i])
+		}
+		if k.MatchSize > 0 {
+			in.matchSize.Record(ctx, clamp(k.MatchSize), final)
+		}
+	}
 }
 
 // clamp returns n as an int64, at most MaxInt64.

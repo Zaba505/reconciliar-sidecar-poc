@@ -49,16 +49,18 @@ In a real pipeline, reading the source can overlap with Ingest, and processing r
 
 ## What measuring costs
 
-Gathering the data shape at Ingest ([proposal v2](proposal/v2/metrics.md#data-shape), [open question 5](proposal/v2/open-questions.md#5-the-cost-of-measuring-at-ingest)) costs about **6 to 10 ns per record** so far, on the smallest records, where its share is largest. That is 4 to 6% of the in-process cost of ingesting them, and within the proposal's budget of 10 to 15 ns. It covers each side's totals, log2 size classes of keys and values, order breaks and arrival; the key sample and the hash ranges are still to come. The POC gathers on every record.
+Gathering the data shape at Ingest ([proposal v2](proposal/v2/metrics.md#data-shape), [open question 5](proposal/v2/open-questions.md#5-the-cost-of-measuring-at-ingest)) costs about **8 ns per record** on the smallest records of a run of many keys, within the proposal's budget of 10 to 15 ns. It costs about **16 ns** where every record is of a key in the key sample, its worst case: at the top of the budget, or a little over it. Both are on the smallest records, where the share is largest. It covers the whole data shape: each side's totals, log2 size classes of keys and values, order breaks, arrival, the key sample and the hash ranges. The POC gathers on every record.
 
-`BenchmarkIngest_smallest_records` in `poc/internal/run` appends messages of 1,000 records of a 1-byte key and an empty value to one stream, with the data shape gathered (`shape`) and counting only what v1 counted (`v1`), starting a new run every 4 M records so that the run stays in memory. Both hash every key once, which is v1's cost already. On the machine above, with `-cpu 1 -benchtime 20000x -count 12`, on 2026-12-01, in two passes:
+What the key sample costs depends on how many records pass its cutoff. Each record costs a comparison of its hash with the cutoff, and an add to its hash range. A record that passes is added to the sample, a message's at a time under one lock, which looks its key up in a table. In a run of many keys the sample fills with its first 1,024 distinct keys, and then fewer and fewer records pass: once D distinct keys have arrived, about 1,024 in every D. In a run of fewer than 1,024 keys, every record passes.
 
-| Variant | ns per record, first pass | ns per record, second pass |
-|---|---|---|
-| `v1` | 167.8 ± 3% | 170.4 ± 0% |
-| `shape` | 177.3 ± 6% | 176.7 ± 6% |
+`BenchmarkIngest_smallest_records` in `poc/internal/run` appends messages of 1,000 records of an empty value to one stream, with the data shape gathered (`shape`) and counting only what v1 counted (`v1`), starting a new run every 4 M records so that the run stays in memory. Its keys are 1 byte, 256 of them, so the sample counts every record; or 8 bytes, each distinct, so the sample is full and few records pass its cutoff. Both variants hash every key once, which is v1's cost already. On the machine above, with `-cpu 1 -benchtime 20000x -count 12`, on 2026-12-01:
 
-Each figure is benchstat's median and its 95% interval. The intervals overlap, so the difference, 9.5 ns in the first pass and 6.3 ns in the second, is a rough figure. The benchmark leaves out gRPC's decoding of the message, which a real Ingest also pays per record, so the share of a real Ingest is smaller. Run it with:
+| Keys | `v1`, ns per record | `shape`, ns per record | Difference |
+|---|---|---|---|
+| 1 byte, 256 of them | 169.3 ± 2% | 185.6 ± 6% | 16.3 ns, 10% |
+| 8 bytes, all distinct | 88.89 ± 0% | 96.75 ± 0% | 7.9 ns, 9% |
+
+Each figure is benchstat's median and its 95% interval. The 1-byte keys' `shape` interval is about ±11 ns, so their difference is a rough figure; the 8-byte keys' intervals are tight. The 1-byte keys cost more per record in both variants because a block of many records of one key takes longer to sort. Before the key sample and the hash ranges, the 1-byte keys' difference was 6 to 10 ns. The benchmark leaves out gRPC's decoding of the message, which a real Ingest also pays per record, so the share of a real Ingest is smaller. Run it with:
 
 ```sh
 cd poc && go test ./internal/run -run '^$' -bench BenchmarkIngest_smallest_records -benchtime 20000x -count 12 -cpu 1
