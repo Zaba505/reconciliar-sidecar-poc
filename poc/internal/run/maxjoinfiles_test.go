@@ -127,7 +127,7 @@ func TestRun_Seal_merges_down_to_max_join_files(t *testing.T) {
 	if got.merges == 0 || got.mergeBytes <= base.mergeBytes {
 		t.Errorf("%v merges of %d bytes with max_join_files %d, want more bytes than max_join_files 0's %d", got.merges, got.mergeBytes, n, base.mergeBytes)
 	}
-	if got.workers < base.workers || got.readBytes < base.readBytes || got == base {
+	if got.workers < base.workers || got.readBytes < base.readBytes || (got.workers == base.workers && got.readBytes == base.readBytes) {
 		t.Errorf("%d workers with read buffers of %d bytes, want more workers or larger buffers than max_join_files 0's %d and %d",
 			got.workers, got.readBytes, base.workers, base.readBytes)
 	}

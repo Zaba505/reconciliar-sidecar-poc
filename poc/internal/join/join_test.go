@@ -301,9 +301,11 @@ func TestRun_property_matches_the_oracle_in_value_order(t *testing.T) {
 		}
 		opts := e.options(rapid.IntRange(1, 4).Draw(rt, "parallelism"), rapid.Int64Range(64, 8192).Draw(rt, "batch"))
 		// sort_merge's max_join_files at its edges: 1, a small value, and
-		// 0, its default. Seal merges a run that is in files only.
-		opts.MaxJoinFiles = rapid.SampledFrom([]int{0, 1, 2, 3}).Draw(rt, "max join files")
-		if spillAtSeal {
+		// 0, its default; or no Compact at all, so that a Join reads more
+		// files than one worker reads with mergeReadBuf. Seal merges a run
+		// that is in files only.
+		opts.MaxJoinFiles = rapid.SampledFrom([]int{-1, 0, 1, 2, 3}).Draw(rt, "max join files")
+		if spillAtSeal && opts.MaxJoinFiles >= 0 {
 			files := len(e.buf.Files())
 			st, err := Compact(context.Background(), e.pool, e.fsys, e.buf, envFiles{e}, opts)
 			if err != nil {
