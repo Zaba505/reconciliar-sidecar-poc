@@ -1,0 +1,27 @@
+Advice from 2026-12-01T13:41:02Z to 2026-12-01T14:41:02Z (1h0m0s), workload payments.
+Mimir counted 1 run. Loki holds 1 run report, from 1 sidecar: venn-sidecar-1.
+
+Memory: not enough runs
+  Not enough runs: 1 run ended in the window, and the sizing rule needs 10.
+  - runs that ended in the window: 1
+
+Spill codec: not enough runs
+  Not enough runs: 1 run ended in the window, and the rule needs 10.
+  - runs that ended in the window: 1
+
+Join parallelism: not enough runs
+  Not enough runs: 1 run ended in the window, and the rule needs 10.
+  - runs that ended in the window: 1
+
+Join algorithm, workload payments, budget ratio under_1: not enough runs
+  Not enough runs: no arm has the 10 runs a comparison needs.
+  {"sort_merge":{"max_join_files":0}}:
+    - runs: 1
+    - sidecars: 1
+    - runs that fell back: 0
+    - wall seconds per GiB: 6.20 s/GiB
+
+Would hash fit?, workload payments: not enough runs
+  Not enough runs: 1 named sort_merge, and the rule needs 10.
+  - runs that named sort_merge: 1
+  - runs that named hash already: 0

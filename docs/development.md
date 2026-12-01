@@ -18,10 +18,15 @@ All commands below run from `poc/`.
 | `make e2e-short` | The same, skipping the multi-GiB tests |
 | `make proto` | Regenerates `gen/` from `../proto` |
 | `make reference` | Re-emits the test generator's reference `.proto` and `.avdl` schemas and regenerates the Go code the byte-exact tests in `e2e/gen/reference` compare values against |
+| `make stack-up`, `make stack-down` | Start and take down the [local observability stack](operations.md#the-local-stack): two sidecars, Mimir, Loki, Tempo and Grafana |
+| `make stack-drive` | Drives reconciliations through the stack's sidecars (`DRIVE_FLAGS`, such as `-runs 40`) |
+| `make advise` | Runs [`venn-advisor`](operations.md#the-advisor) against the stack (`ADVISE_FLAGS`, such as `-window 1h`) |
 
 The e2e tests drive the image through the engine's CLI. Set `VENN_E2E_ENGINE` to choose `podman` or `docker`, and `VENN_E2E_IMAGE` to choose the image (the Makefile sets both). Set `VENN_E2E_DATA_ROOT` to choose where the containers' data directories go (`/var/tmp` by default; not a tmpfs). Every run the tests create names the join algorithm `VENN_E2E_ALGORITHM` names, a member of `JoinAlgorithm`'s `oneof` such as `sort_merge` (the default), with its default settings, and the tests check that CreateRun and SealRun report it. `make e2e` and `make e2e-short` run the suite once for each algorithm in `E2E_ALGORITHMS`, `sort_merge hash` by default; `make e2e E2E_ALGORITHMS=hash` runs one. Every container runs with swap disabled (`--memory-swap` equal to `--memory`), so an OOM kill can't be hidden by swapping.
 
 The test data comes from `e2e/gen`, which marshals realistic records as protobuf, Avro or JSON. To see how large and how compressible its profiles are, or to check them against a file of your own values, run `go run ./e2e/gen/cmd/datastats` (`-h` lists the options).
+
+`venn-advisor`'s golden tests replay Mimir's and Loki's responses recorded from the local stack, in `cmd/venn-advisor/testdata`. Its `README.md` says how each case was made, and how to record a new one: run the advisor with `-record <dir>` against the stack, and then `go test ./cmd/venn-advisor -update` to write its goldens.
 
 ## Repository layout
 
@@ -34,6 +39,8 @@ docs/              documentation
 proto/             venn.v1 API (shared with the proposal)
 poc/               Go module "poc"
   cmd/venn-sidecar/    main
+  cmd/venn-advisor/    the CLI that recommends a configuration from Mimir and Loki
+  internal/advisor/    its queries, rules and output
   internal/app/        Init, settings, telemetry
   internal/api/        gRPC server: validation, state checks, error mapping
   internal/run/        run manager and state machine
@@ -49,7 +56,8 @@ poc/               Go module "poc"
   internal/join/       plan, merge workers, emitter, hot keys, merge at Seal
   internal/oracle/     naive full outer join used by tests
   gen/venn/v1/         generated gRPC code (committed)
-  e2e/                 container tests, harness and data generator
+  e2e/                 container tests, harness and data generator; e2e/gen/cmd/drive drives the stack
+  compose.yaml, stack/ the local observability stack
 ```
 
 ## Reproducing the measurements

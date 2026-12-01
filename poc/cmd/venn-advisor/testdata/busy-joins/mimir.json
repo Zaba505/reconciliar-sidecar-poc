@@ -1,0 +1,336 @@
+{
+  "/prometheus/api/v1/query?query=max%28max_over_time%28go_memory_limit_bytes%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29%29&time=1796135700": {
+    "status": "success",
+    "data": {
+      "resultType": "vector",
+      "result": [
+        {
+          "metric": {},
+          "value": [
+            1796135700,
+            "943718400"
+          ]
+        }
+      ]
+    }
+  },
+  "/prometheus/api/v1/query?query=max%28max_over_time%28go_processor_limit%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29%29&time=1796135700": {
+    "status": "success",
+    "data": {
+      "resultType": "vector",
+      "result": [
+        {
+          "metric": {},
+          "value": [
+            1796135700,
+            "32"
+          ]
+        }
+      ]
+    }
+  },
+  "/prometheus/api/v1/query?query=max+by+%28venn_setting%29+%28max_over_time%28venn_config_ratio%7Bjob%3D%22venn-sidecar%22%2Cvenn_setting%3D~%22memory_budget%7Cjoin_parallelism%22%7D%5B3600s%5D%29%29&time=1796135700": {
+    "status": "success",
+    "data": {
+      "resultType": "vector",
+      "result": [
+        {
+          "metric": {
+            "venn_setting": "join_parallelism"
+          },
+          "value": [
+            1796135700,
+            "4"
+          ]
+        },
+        {
+          "metric": {
+            "venn_setting": "memory_budget"
+          },
+          "value": [
+            1796135700,
+            "751619276"
+          ]
+        }
+      ]
+    }
+  },
+  "/prometheus/api/v1/query?query=sum+by+%28le%29+%28%28last_over_time%28venn_run_data_bytes_bucket%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_run_data_bytes_bucket%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_run_data_bytes_bucket%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_run_data_bytes_bucket%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29%29&time=1796135700": {
+    "status": "success",
+    "data": {
+      "resultType": "vector",
+      "result": [
+        {
+          "metric": {
+            "le": "+Inf"
+          },
+          "value": [
+            1796135700,
+            "80"
+          ]
+        },
+        {
+          "metric": {
+            "le": "1024"
+          },
+          "value": [
+            1796135700,
+            "0"
+          ]
+        },
+        {
+          "metric": {
+            "le": "1048576"
+          },
+          "value": [
+            1796135700,
+            "0"
+          ]
+        },
+        {
+          "metric": {
+            "le": "1073741824"
+          },
+          "value": [
+            1796135700,
+            "80"
+          ]
+        },
+        {
+          "metric": {
+            "le": "1099511627776"
+          },
+          "value": [
+            1796135700,
+            "80"
+          ]
+        },
+        {
+          "metric": {
+            "le": "16384"
+          },
+          "value": [
+            1796135700,
+            "0"
+          ]
+        },
+        {
+          "metric": {
+            "le": "16777216"
+          },
+          "value": [
+            1796135700,
+            "44"
+          ]
+        },
+        {
+          "metric": {
+            "le": "17179869184"
+          },
+          "value": [
+            1796135700,
+            "80"
+          ]
+        },
+        {
+          "metric": {
+            "le": "262144"
+          },
+          "value": [
+            1796135700,
+            "0"
+          ]
+        },
+        {
+          "metric": {
+            "le": "268435456"
+          },
+          "value": [
+            1796135700,
+            "80"
+          ]
+        },
+        {
+          "metric": {
+            "le": "274877906944"
+          },
+          "value": [
+            1796135700,
+            "80"
+          ]
+        },
+        {
+          "metric": {
+            "le": "4096"
+          },
+          "value": [
+            1796135700,
+            "0"
+          ]
+        },
+        {
+          "metric": {
+            "le": "4194304"
+          },
+          "value": [
+            1796135700,
+            "21"
+          ]
+        },
+        {
+          "metric": {
+            "le": "4294967296"
+          },
+          "value": [
+            1796135700,
+            "80"
+          ]
+        },
+        {
+          "metric": {
+            "le": "65536"
+          },
+          "value": [
+            1796135700,
+            "0"
+          ]
+        },
+        {
+          "metric": {
+            "le": "67108864"
+          },
+          "value": [
+            1796135700,
+            "72"
+          ]
+        },
+        {
+          "metric": {
+            "le": "68719476736"
+          },
+          "value": [
+            1796135700,
+            "80"
+          ]
+        }
+      ]
+    }
+  },
+  "/prometheus/api/v1/query?query=sum+by+%28venn_limit_reason%29+%28%28last_over_time%28venn_sort_merge_join_workers_count%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_sort_merge_join_workers_count%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_sort_merge_join_workers_count%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_sort_merge_join_workers_count%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29%29&time=1796135700": {
+    "status": "success",
+    "data": {
+      "resultType": "vector",
+      "result": [
+        {
+          "metric": {
+            "venn_limit_reason": "none"
+          },
+          "value": [
+            1796135700,
+            "40"
+          ]
+        }
+      ]
+    }
+  },
+  "/prometheus/api/v1/query?query=sum+by+%28venn_phase%29+%28%28last_over_time%28venn_run_duration_seconds_sum%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_run_duration_seconds_sum%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_run_duration_seconds_sum%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_run_duration_seconds_sum%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29%29&time=1796135700": {
+    "status": "success",
+    "data": {
+      "resultType": "vector",
+      "result": [
+        {
+          "metric": {
+            "venn_phase": "classify"
+          },
+          "value": [
+            1796135700,
+            "14.561442756000002"
+          ]
+        },
+        {
+          "metric": {
+            "venn_phase": "ingest"
+          },
+          "value": [
+            1796135700,
+            "6.502332611"
+          ]
+        },
+        {
+          "metric": {
+            "venn_phase": "seal"
+          },
+          "value": [
+            1796135700,
+            "0.6320273540000001"
+          ]
+        }
+      ]
+    }
+  },
+  "/prometheus/api/v1/query?query=sum+by+%28venn_phase%2C+venn_activity%29+%28%28last_over_time%28venn_time_seconds_total%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_time_seconds_total%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_time_seconds_total%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_time_seconds_total%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29%29&time=1796135700": {
+    "status": "success",
+    "data": {
+      "resultType": "vector",
+      "result": [
+        {
+          "metric": {
+            "venn_activity": "client",
+            "venn_phase": "classify"
+          },
+          "value": [
+            1796135700,
+            "8.455393998000003"
+          ]
+        },
+        {
+          "metric": {
+            "venn_activity": "client",
+            "venn_phase": "ingest"
+          },
+          "value": [
+            1796135700,
+            "10.682690105"
+          ]
+        },
+        {
+          "metric": {
+            "venn_activity": "compute",
+            "venn_phase": "classify"
+          },
+          "value": [
+            1796135700,
+            "26.443793109000005"
+          ]
+        },
+        {
+          "metric": {
+            "venn_activity": "compute",
+            "venn_phase": "ingest"
+          },
+          "value": [
+            1796135700,
+            "2.0133995340000004"
+          ]
+        },
+        {
+          "metric": {
+            "venn_activity": "compute",
+            "venn_phase": "seal"
+          },
+          "value": [
+            1796135700,
+            "0.6320273540000001"
+          ]
+        }
+      ]
+    }
+  },
+  "/prometheus/api/v1/query?query=sum+by+%28venn_spill_codec%2C+venn_codec_trial%2C+venn_codec_stage%29+%28%28last_over_time%28venn_codec_bytes_total%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29+-+%28last_over_time%28venn_codec_bytes_total%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D+offset+3600s%29+or+last_over_time%28venn_codec_bytes_total%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29+%2A+0%29+%3E%3D+0%29+or+increase%28venn_codec_bytes_total%7Bjob%3D%22venn-sidecar%22%7D%5B3600s%5D%29%29&time=1796135700": {
+    "status": "success",
+    "data": {
+      "resultType": "vector",
+      "result": []
+    }
+  }
+}

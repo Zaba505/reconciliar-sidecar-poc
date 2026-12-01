@@ -59,6 +59,8 @@ make run
 
 This builds the `venn-sidecar:dev` image and runs it with a 1 GiB memory limit. The API listens on `127.0.0.1:7443` with TLS, and the health probe on `127.0.0.1:8081`. To call the API, configure the sidecar, and set `GOMEMLIMIT`, which it needs under load, see [Operations](docs/operations.md).
 
+To see its metrics in Grafana, and have `venn-advisor` recommend a configuration from them, run `make stack-up`, `make stack-drive` and `make advise`: see [The local stack](docs/operations.md#the-local-stack).
+
 ## Docs
 
 | Doc | What it holds |

@@ -1,0 +1,108 @@
+{
+  "start": "2026-12-01T13:41:02Z",
+  "end": "2026-12-01T14:41:02Z",
+  "workload": "payments",
+  "runs": 1,
+  "reports": 1,
+  "sidecars": [
+    "venn-sidecar-1"
+  ],
+  "recommendations": [
+    {
+      "rule": "memory",
+      "confidence": "not enough runs",
+      "reason": "not enough runs: 1 run ended in the window, and the sizing rule needs 10",
+      "evidence": [
+        {
+          "name": "runs",
+          "label": "runs that ended in the window",
+          "value": 1,
+          "unit": "{run}"
+        }
+      ]
+    },
+    {
+      "rule": "spill_codec",
+      "confidence": "not enough runs",
+      "reason": "not enough runs: 1 run ended in the window, and the rule needs 10",
+      "evidence": [
+        {
+          "name": "runs",
+          "label": "runs that ended in the window",
+          "value": 1,
+          "unit": "{run}"
+        }
+      ]
+    },
+    {
+      "rule": "join_parallelism",
+      "confidence": "not enough runs",
+      "reason": "not enough runs: 1 run ended in the window, and the rule needs 10",
+      "evidence": [
+        {
+          "name": "runs",
+          "label": "runs that ended in the window",
+          "value": 1,
+          "unit": "{run}"
+        }
+      ]
+    },
+    {
+      "rule": "join_algorithm",
+      "workload": "payments",
+      "budget_ratio": "under_1",
+      "confidence": "not enough runs",
+      "reason": "not enough runs: no arm has the 10 runs a comparison needs",
+      "evidence": [
+        {
+          "name": "runs",
+          "label": "runs",
+          "arm": "{\"sort_merge\":{\"max_join_files\":0}}",
+          "value": 1,
+          "unit": "{run}"
+        },
+        {
+          "name": "sidecars",
+          "label": "sidecars",
+          "arm": "{\"sort_merge\":{\"max_join_files\":0}}",
+          "value": 1,
+          "unit": "{sidecar}"
+        },
+        {
+          "name": "fallbacks",
+          "label": "runs that fell back",
+          "arm": "{\"sort_merge\":{\"max_join_files\":0}}",
+          "value": 0,
+          "unit": "{run}"
+        },
+        {
+          "name": "cost_per_gib",
+          "label": "wall seconds per GiB",
+          "arm": "{\"sort_merge\":{\"max_join_files\":0}}",
+          "value": 6.196465628579979,
+          "unit": "s/GiBy"
+        }
+      ]
+    },
+    {
+      "rule": "hash_fit",
+      "workload": "payments",
+      "confidence": "not enough runs",
+      "reason": "not enough runs: 1 named sort_merge, and the rule needs 10",
+      "evidence": [
+        {
+          "name": "sort_merge_runs",
+          "label": "runs that named sort_merge",
+          "value": 1,
+          "unit": "{run}"
+        },
+        {
+          "name": "hash_runs",
+          "label": "runs that named hash already",
+          "value": 0,
+          "unit": "{run}"
+        }
+      ]
+    }
+  ]
+}
