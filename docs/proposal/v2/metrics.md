@@ -31,7 +31,13 @@ Both tiers measure the same things in the same way.
 - **Settings are never attributes,** and neither is the run ID: either would make a series per run. The run report carries both.
 - **No instrument call per record.** Work done per record goes into plain counters and small sketches local to an Ingest stream or a join worker. They are flushed into instruments once per message, block, file, task, spill, stream or run.
 - **One hash per record.** The run manager hashes each key once, with v1's XXH3, and passes the hash to the algorithm's `Append` ([Engine interface](engine.md)), so gathering data shape doesn't hash a key a second time.
-- **Series per pod.** The exporter adds the sidecar's resource attributes, such as its pod. Where each pod runs one reconciliation, as a Kubernetes Job with the sidecar beside it would, those attributes bring back about one set of series per run ([open question 8](open-questions.md#8-aggregating-metrics-across-sidecars)).
+- **Series per pod.** The exporter adds the sidecar's resource attributes, such as its pod. Where each pod runs one reconciliation, as a Kubernetes Job with the sidecar beside it would, those attributes bring back about one set of series per run. The sidecar aggregates nothing itself. Whether to add the metrics up across sidecars is for #6's stack ([open question 8](open-questions.md#8-aggregating-metrics-across-sidecars)).
+- **Histogram buckets** are explicit, one set per unit, so that any backend keeps them ([open question 3](open-questions.md#3-histogram-buckets)):
+  - seconds, and costs in `s/GiBy`: from 1 ms to about 70 minutes, doubling (23 boundaries);
+  - bytes: from 1 KiB to 1 TiB, by factors of 4 (16);
+  - byte-seconds: from 1 KiB·s to 1 PiB·s, by factors of 4 (21);
+  - counts: from 1 to about 4 billion, by factors of 4 (17);
+  - ratios (`1`): from 1/8 to 8, doubling (7).
 
 ---
 

@@ -111,7 +111,7 @@ Behind all of this is one [engine interface](engine.md) that every algorithm imp
 | [workload.md](workload.md) | The `workload` label on `CreateRun` |
 | [testing.md](testing.md) | How every algorithm, and every measurement, is tested |
 | [alternatives.md](alternatives.md) | The alternatives considered |
-| [open-questions.md](open-questions.md) | The questions still open, and those settled since the first draft |
+| [open-questions.md](open-questions.md) | The questions left open for production, with the answer the POC is built with, and those settled since the first draft |
 
 ---
 
@@ -143,4 +143,4 @@ The CLI of #6 can start after story 1, on recorded reports and metrics. Its advi
 
 ## Open questions
 
-Nine questions are still open. [open-questions.md](open-questions.md) lists them, and those settled since the first draft, and each document links to those it raises.
+Nine questions stay open for a production version, and none blocks the POC: [open-questions.md](open-questions.md) gives each the safe answer the POC is built with. It also lists those settled since the first draft, and each document links to those it raises.
