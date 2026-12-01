@@ -167,7 +167,7 @@ func TestDiagnostics_Seal_counts_a_merge_it_skipped(t *testing.T) {
 	if err := ingestStreams(r, 2, msgs); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Spill(); err != nil {
+	if err := r.Spill(nil); err != nil {
 		t.Fatal(err)
 	}
 	held := e.pool.Free()

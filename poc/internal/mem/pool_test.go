@@ -86,7 +86,7 @@ func (f *fake) SpillSize() int64 {
 	return f.size
 }
 
-func (f *fake) Spill() error {
+func (f *fake) Spill(*Account) error {
 	if f.err != nil {
 		return f.err
 	}
@@ -232,7 +232,7 @@ func (s *spillable) SpillSize() int64 {
 	return 0
 }
 
-func (s *spillable) Spill() error {
+func (s *spillable) Spill(*Account) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.full {

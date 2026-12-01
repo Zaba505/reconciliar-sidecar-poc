@@ -708,3 +708,35 @@ func TestWriter_writes_directly_where_it_can(t *testing.T) {
 		_ = os.Remove(f.Path)
 	}
 }
+
+func TestDiskAccount_counts_its_own_reservations(t *testing.T) {
+	fsys, _ := newHost(t)
+	d := NewDisk(fsys, 1000)
+	a, b := d.Account(), d.Account()
+	if err := a.Reserve(300); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Reserve(600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reserve(200); !errors.Is(err, ErrDiskExhausted) {
+		t.Fatalf("Reserve past the Disk's limit: %v, want ErrDiskExhausted", err)
+	}
+	a.Release(100)
+	if a.Used() != 200 || a.Peak() != 300 || b.Peak() != 600 || d.Used() != 800 || d.Peak() != 900 {
+		t.Errorf("a holds %d at most %d, b at most %d, the Disk %d at most %d; want 200 and 300, 600, 800 and 900",
+			a.Used(), a.Peak(), b.Peak(), d.Used(), d.Peak())
+	}
+	if n := a.TakePeak(); n != 300 {
+		t.Errorf("first window %d, want 300", n)
+	}
+	if n := a.TakePeak(); n != 200 {
+		t.Errorf("second window %d, want 200: what was held when it began", n)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("Release of more than the account holds didn't panic")
+		}
+	}()
+	a.Release(300)
+}

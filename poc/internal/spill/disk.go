@@ -3,6 +3,7 @@ package spill
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	"github.com/z5labs/humus"
@@ -91,4 +92,69 @@ func (d *Disk) Release(n int64) {
 	if d.used.Add(-n) < 0 {
 		panic(fmt.Sprintf("spill: Release(%d) of more than was reserved", n))
 	}
+}
+
+// DiskAccount is one run's share of a Disk: it passes the run's
+// reservations to the Disk and counts them, so that the run's disk, at its
+// most, is its own. It is safe for concurrent use.
+type DiskAccount struct {
+	d *Disk
+
+	mu     sync.Mutex
+	used   int64
+	peak   int64
+	window int64 // the most held since the last TakePeak; never below used
+}
+
+// Account returns a new DiskAccount of d.
+func (d *Disk) Account() *DiskAccount { return &DiskAccount{d: d} }
+
+// Reserve reserves n bytes of the Disk, as Disk.Reserve does.
+func (a *DiskAccount) Reserve(n int64) error {
+	if err := a.d.Reserve(n); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.used += n
+	a.peak = max(a.peak, a.used)
+	a.window = max(a.window, a.used)
+	return nil
+}
+
+// Release gives back n bytes the DiskAccount reserved.
+func (a *DiskAccount) Release(n int64) {
+	a.mu.Lock()
+	if n > a.used {
+		a.mu.Unlock()
+		panic(fmt.Sprintf("spill: DiskAccount.Release(%d) with only %d reserved", n, a.used))
+	}
+	a.used -= n
+	a.mu.Unlock()
+	a.d.Release(n)
+}
+
+// Used returns the bytes the DiskAccount holds.
+func (a *DiskAccount) Used() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.used
+}
+
+// Peak returns the most bytes the DiskAccount held at once.
+func (a *DiskAccount) Peak() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.peak
+}
+
+// TakePeak returns the most bytes the DiskAccount held at once since the
+// last TakePeak, or since it was made, and starts a new window from what it
+// holds now.
+func (a *DiskAccount) TakePeak() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := a.window
+	a.window = a.used
+	return n
 }

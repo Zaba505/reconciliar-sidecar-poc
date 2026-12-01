@@ -133,13 +133,13 @@ A thin layer in `internal/spill` counts and times each read and write call, and 
 | Metric | Instrument | Unit | Attributes | Recorded | Informs |
 |---|---|---|---|---|---|
 | `venn.memory.spills` | Counter | `{spill}` | `venn.join.algorithm` of the run spilled; `venn.spill.trigger`: `own` (its own reservation), `other` (another run's), `seal`, `classify`; `venn.spill.trigger_algorithm`: the algorithm of the run whose reservation caused it | Each spill | Which runs make which spill: interference between the arms of an experiment |
-| `venn.classify.memory.granted` | Histogram | `1` | | Each Classify, when planned: the memory it was granted over the memory it wanted | How often other runs leave a Classify short |
+| `venn.classify.memory.granted` | Histogram | `1` | Run attributes | Each Classify, when planned: the memory it was granted over the memory it wanted, what it would have planned if no other run held memory | How often other runs leave a Classify short |
 | `venn.run.memory.peak` | Histogram | `By` | Run attributes | At the run's end: the most the run had reserved at once | The memory budget, and `VENN_MAX_RUNS` |
 | `venn.run.memory.usage` | Histogram | `By.s` | Run attributes | At the run's end: what the run had reserved, summed over time | How many runs a pool can hold at once |
 | `venn.run.disk.peak` | Histogram | `By` | Run attributes | At the run's end: the most the run's files held at once | The volume's size. A `hash` run that converts at Seal writes its data twice |
 | `venn.run.concurrency` | Histogram | `{run}` | Run attributes, `venn.phase` | At the run's end: the mean number of other runs active during each phase, weighted by time | Grouping runs by load in a comparison; `VENN_MAX_RUNS` |
 
-**Each run keeps its own account.** The pool keeps one peak for the whole sidecar, and today's "classify finished" log record reports the pool's and the disk's peaks since the process started, not the run's, and the Go runtime's, which the runtime's own metrics now cover. A per-run account, a thin wrapper that passes reservations to the pool and counts the run's own, is given to the run's storage and to its Classify calls. Its disk is counted the same way.
+**Each run keeps its own account.** The pool keeps one peak for the whole sidecar. A per-run account, a thin wrapper that passes reservations to the pool and counts the run's own, is given to the run's storage and to its Classify calls. Its disk is counted the same way. The "classify finished" log record reports the run's own peaks, no longer the pool's and the disk's since the process started, and no longer the Go runtime's, which the runtime's own metrics cover. A run is active from its creation to its deletion, since it holds memory and files and may be spilled throughout.
 
 ## Results
 
