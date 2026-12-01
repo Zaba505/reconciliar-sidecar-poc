@@ -75,12 +75,14 @@ func (s *Server) fail(ctx context.Context, method string, r *run.Run, err error)
 	return err
 }
 
-func (s *Server) CreateRun(ctx context.Context, _ *vennv1.CreateRunRequest) (*vennv1.CreateRunResponse, error) {
-	id, err := s.runs.Create()
+// CreateRun creates a run of the algorithm the request names, and returns
+// the algorithm's settings resolved.
+func (s *Server) CreateRun(ctx context.Context, req *vennv1.CreateRunRequest) (*vennv1.CreateRunResponse, error) {
+	id, settings, err := s.runs.Create(req.GetJoinAlgorithm())
 	if err != nil {
 		return nil, s.fail(ctx, methodCreateRun, nil, err)
 	}
-	return &vennv1.CreateRunResponse{RunId: &vennv1.RunId{Value: id}}, nil
+	return &vennv1.CreateRunResponse{RunId: &vennv1.RunId{Value: id}, JoinAlgorithm: settings}, nil
 }
 
 func (s *Server) SealRun(ctx context.Context, req *vennv1.SealRunRequest) (*vennv1.SealRunResponse, error) {

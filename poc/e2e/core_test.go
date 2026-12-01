@@ -58,20 +58,34 @@ func wantErr(t *testing.T, what string, err error, code codes.Code, reason vennv
 	}
 }
 
+// create creates a run naming the algorithm VENN_E2E_ALGORITHM names, with
+// its default settings, and checks that the response reports it.
 func create(ctx context.Context, t *testing.T, c *harness.Container) *vennv1.RunId {
 	t.Helper()
-	resp, err := c.Client.CreateRun(ctx, &vennv1.CreateRunRequest{})
+	resp, err := c.Client.CreateRun(ctx, harness.CreateRunRequest())
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
+	}
+	if got := harness.AlgorithmOf(resp.GetJoinAlgorithm()); got != harness.Algorithm() {
+		t.Errorf("CreateRun's join_algorithm %v names %q, want %q", resp.GetJoinAlgorithm(), got, harness.Algorithm())
 	}
 	return resp.GetRunId()
 }
 
+// seal seals a run and checks that the response reports the algorithm it
+// named, or sort_merge if it fell back.
 func seal(ctx context.Context, t *testing.T, c *harness.Container, id *vennv1.RunId) *vennv1.SealRunResponse {
 	t.Helper()
 	resp, err := c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
 	if err != nil {
 		t.Fatalf("SealRun: %v", err)
+	}
+	want := harness.Algorithm()
+	if resp.GetFallback() != nil {
+		want = "sort_merge"
+	}
+	if got := harness.AlgorithmOf(resp.GetJoinAlgorithm()); got != want {
+		t.Errorf("SealRun's join_algorithm %v names %q with fallback %v, want %q", resp.GetJoinAlgorithm(), got, resp.GetFallback(), want)
 	}
 	return resp
 }
@@ -353,6 +367,13 @@ func TestErrors(t *testing.T) {
 	ctx := testContext(t)
 	rec := []oracle.Record{{Key: []byte("k"), Value: []byte("v")}}
 
+	// A CreateRun naming no algorithm, as v1's clients sent it.
+	_, err := c.Client.CreateRun(ctx, &vennv1.CreateRunRequest{})
+	wantErr(t, "CreateRun naming no algorithm", err, codes.InvalidArgument, reasonInvalid)
+	if d := harness.ErrorDetail(err).GetDetail(); !strings.Contains(d, "sort_merge") {
+		t.Errorf("CreateRun naming no algorithm: detail %q, want it to list sort_merge", d)
+	}
+
 	id := create(ctx, t, c)
 	for _, bad := range []string{"", "not-a-uuid", strings.ToUpper(id.GetValue())} {
 		badID := &vennv1.RunId{Value: bad}
@@ -367,7 +388,7 @@ func TestErrors(t *testing.T) {
 	}
 
 	unknown := &vennv1.RunId{Value: uuid.Must(uuid.NewV7()).String()}
-	_, err := c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: unknown})
+	_, err = c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: unknown})
 	wantErr(t, "SealRun of an unknown run", err, codes.NotFound, reasonNotFound)
 	err = harness.Ingest(ctx, c.Client, unknown, seq(rec))
 	wantErr(t, "Ingest to an unknown run", err, codes.NotFound, reasonNotFound)
@@ -411,7 +432,7 @@ func TestErrors(t *testing.T) {
 	cancelJoin()
 
 	other := create(ctx, t, c)
-	_, err = c.Client.CreateRun(ctx, &vennv1.CreateRunRequest{})
+	_, err = c.Client.CreateRun(ctx, harness.CreateRunRequest())
 	wantErr(t, "a third CreateRun", err, codes.ResourceExhausted, reasonTooManyRuns)
 
 	err = harness.Ingest(ctx, c.Client, other, seq(rec))

@@ -1,8 +1,8 @@
 // Package run manages runs: their IDs, states and limits, and the
 // operations of each state (§5.2, §6.2). A run's storage, and its join,
 // are its algorithm's, which the manager reaches only through the engine
-// interface (internal/engine): every run uses sort_merge with its defaults
-// until CreateRun names an algorithm (#25).
+// interface (internal/engine). CreateRun names the algorithm, with its
+// settings, which the manager resolves before it creates the run.
 //
 // A run is OPEN until it is sealed (SEALED) or an ingest stream that had
 // records accepted fails (FAILED). The state is guarded by a per-run
@@ -21,18 +21,21 @@ package run
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
 
 	"github.com/google/uuid"
 	"github.com/z5labs/humus"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	vennv1 "poc/gen/venn/v1"
 	"poc/internal/engine"
@@ -56,6 +59,35 @@ func errorf(reason vennv1.ErrorReason, format string, args ...any) *Error {
 	return &Error{Reason: reason, Detail: fmt.Sprintf(format, args...)}
 }
 
+// SettingsKey is the attribute of "run created" that carries the run's
+// algorithm with its settings resolved, as CreateRunResponse returns them:
+// their JSON form, a string, such as {"sort_merge":{}}. Not a group, as the
+// reports are, because a group drops a message with no field set, as
+// sort_merge's settings are, and with it the algorithm.
+const SettingsKey = "venn.join.settings"
+
+// SettingsErrorKey is the attribute of "run created", in place of
+// SettingsKey, that says why the settings couldn't be logged.
+const SettingsErrorKey = "venn.join.settings_error"
+
+// settingsAttr returns the attribute of "run created" that carries
+// settings: SettingsKey, their JSON form with the fields' names in
+// venn.proto and every setting, zero or not. If they can't be marshalled,
+// it is SettingsErrorKey instead, carrying why, so that a reader of the
+// logs never takes the error for the settings.
+func settingsAttr(settings *vennv1.JoinAlgorithm) slog.Attr {
+	b, err := protojson.MarshalOptions{UseProtoNames: true, EmitUnpopulated: true}.Marshal(settings)
+	if err != nil {
+		return slog.String(SettingsErrorKey, err.Error())
+	}
+	// protojson varies its spacing from build to build.
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, b); err != nil {
+		return slog.String(SettingsErrorKey, err.Error())
+	}
+	return slog.String(SettingsKey, buf.String())
+}
+
 // ErrAborted ends the open streams of a run that was deleted.
 var ErrAborted = errors.New("the run was deleted")
 
@@ -65,7 +97,7 @@ func ParseID(id *vennv1.RunId) (string, error) {
 	s := id.GetValue()
 	u, err := uuid.Parse(s)
 	if err != nil || u.Version() != 7 || u.Variant() != uuid.RFC4122 || u.String() != s {
-		return "", errorf(vennv1.ErrorReason_ERROR_REASON_INVALID_REQUEST, "run_id is not a UUIDv7 in canonical lowercase form")
+		return "", invalid("run_id is not a UUIDv7 in canonical lowercase form")
 	}
 	return s, nil
 }
@@ -103,10 +135,9 @@ type Manager struct {
 	// spill is the write buffer of every spill, reserved for the Manager's
 	// life.
 	spill *engine.SpillBuffer
-	// algo is the algorithm of every run, with settings, until CreateRun
-	// names one (#25): sort_merge with its defaults.
-	algo     engine.Algorithm
-	settings *vennv1.JoinAlgorithm
+	// algos is every algorithm the sidecar has, by name: one per member of
+	// JoinAlgorithm's oneof.
+	algos map[string]engine.Algorithm
 
 	// activity counts the runs, from their creation to their deletion, for
 	// each phase's concurrency.
@@ -129,10 +160,9 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 	if inst == nil {
 		inst = metrics.Discard()
 	}
-	algo := sortmerge.Algorithm{}
-	settings, err := algo.Resolve(sortmerge.Defaults())
-	if err != nil {
-		return nil, err
+	algos := map[string]engine.Algorithm{}
+	for _, a := range []engine.Algorithm{sortmerge.Algorithm{}} {
+		algos[a.Name()] = a
 	}
 	wb, err := engine.NewSpillBuffer(pool, cfg.SpillCodec, sortmerge.BlockSize(pool.Limit()))
 	if err != nil {
@@ -149,7 +179,7 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 		DataDirDirectIo:   cfg.Dir.DirectIO,
 	}
 	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, inst: inst, sidecar: sidecar, hash: record.Hash, spill: wb,
-		algo: algo, settings: settings, activity: &measure.Activity{}, runs: map[string]*Run{}}
+		algos: algos, activity: &measure.Activity{}, runs: map[string]*Run{}}
 	pool.SetSource(m.spillable)
 	return m, nil
 }
@@ -198,16 +228,65 @@ func (m *Manager) Counts() metrics.RunCounts {
 	return c
 }
 
-// Create creates an OPEN run and returns its ID. It counts the run in
+// Algorithms returns the names of the algorithms the sidecar has, sorted.
+func (m *Manager) Algorithms() []string { return slices.Sorted(maps.Keys(m.algos)) }
+
+// resolve returns the algorithm settings names and its settings, resolved:
+// with every setting left unset filled in with its default. It returns an
+// INVALID_REQUEST Error if settings names no algorithm, or one the sidecar
+// doesn't have, listing those it has, or if the algorithm refuses its
+// settings, naming the field.
+func (m *Manager) resolve(settings *vennv1.JoinAlgorithm) (engine.Algorithm, *vennv1.JoinAlgorithm, error) {
+	has := strings.Join(m.Algorithms(), ", ")
+	if settings == nil {
+		return nil, nil, invalid("join_algorithm is required: name one of the algorithms this sidecar has: %s", has)
+	}
+	msg := settings.ProtoReflect()
+	fd := msg.WhichOneof(msg.Descriptor().Oneofs().ByName("algorithm"))
+	if fd == nil {
+		// A member of the oneof this sidecar doesn't have arrives as an
+		// unknown field, with no member set.
+		if err := engine.CheckUnknown("join_algorithm", settings); err != nil {
+			if se, ok := errors.AsType[*engine.SettingError](err); ok {
+				return nil, nil, invalid("join_algorithm names algorithm %s, which this sidecar doesn't have: it has %s", se.Field, has)
+			}
+			return nil, nil, invalid("join_algorithm names an algorithm this sidecar doesn't have (%v): it has %s", err, has)
+		}
+		return nil, nil, invalid("join_algorithm names no algorithm: name one of the algorithms this sidecar has: %s", has)
+	}
+	algo, ok := m.algos[string(fd.Name())]
+	if !ok {
+		return nil, nil, invalid("join_algorithm names %s, which this sidecar doesn't have: it has %s", fd.Name(), has)
+	}
+	resolved, err := algo.Resolve(settings)
+	if err != nil {
+		// The error names the field: "sort_merge settings: field 7 is
+		// unknown to this sidecar".
+		return nil, nil, invalid("%v", err)
+	}
+	return algo, resolved, nil
+}
+
+func invalid(format string, args ...any) *Error {
+	return errorf(vennv1.ErrorReason_ERROR_REASON_INVALID_REQUEST, format, args...)
+}
+
+// Create creates an OPEN run of the algorithm settings names, and returns
+// its ID and the settings resolved. Settings the sidecar refuses are an
+// INVALID_REQUEST Error, before anything is created. It counts the run in
 // venn.run.created and logs "run created", and its deletion counts it in
 // venn.run.ended.
-func (m *Manager) Create() (string, error) {
+func (m *Manager) Create(settings *vennv1.JoinAlgorithm) (string, *vennv1.JoinAlgorithm, error) {
+	algo, resolved, err := m.resolve(settings)
+	if err != nil {
+		return "", nil, err
+	}
 	u, err := uuid.NewV7()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	id := u.String()
-	rec := measure.New(m.inst, metrics.Run{Algorithm: m.algo.Name()}, m.sidecar, m.cfg.OutputBatchBytes, m.activity)
+	rec := measure.New(m.inst, metrics.Run{Algorithm: algo.Name()}, m.sidecar, m.cfg.OutputBatchBytes, m.activity)
 	dacct := m.disk.Account()
 	r := &Run{
 		m:     m,
@@ -221,7 +300,7 @@ func (m *Manager) Create() (string, error) {
 		cancels:   map[int]context.CancelCauseFunc{},
 	}
 	r.acct = m.pool.NewAccount(r)
-	r.store = m.algo.NewRun(engine.Env{
+	r.store = algo.NewRun(engine.Env{
 		Memory:   r.acct,
 		Disk:     dacct,
 		Dir:      r.dir,
@@ -229,12 +308,12 @@ func (m *Manager) Create() (string, error) {
 		Settings: m.settingsOf,
 		Recorder: rec,
 		Spilling: r.spilling,
-	}, m.settings)
+	}, resolved)
 
 	m.mu.Lock()
 	if len(m.runs) >= m.cfg.MaxRuns {
 		m.mu.Unlock()
-		return "", errorf(vennv1.ErrorReason_ERROR_REASON_TOO_MANY_RUNS, "%d runs exist, the most VENN_MAX_RUNS allows", len(m.runs))
+		return "", nil, errorf(vennv1.ErrorReason_ERROR_REASON_TOO_MANY_RUNS, "%d runs exist, the most VENN_MAX_RUNS allows", len(m.runs))
 	}
 	m.runs[id] = r
 	m.activity.Add(1)
@@ -242,16 +321,17 @@ func (m *Manager) Create() (string, error) {
 
 	if err := r.dir.Create(); err != nil {
 		_ = m.Delete(id)
-		return "", fmt.Errorf("create run directory: %w", err)
+		return "", nil, fmt.Errorf("create run directory: %w", err)
 	}
 	r.mu.Lock()
 	if !r.deleted { // else Close deleted it already, and it is gone
 		r.uncounted = false
 		m.inst.RunCreated(context.Background(), r.Attrs())
-		m.log.Info("run created", "venn.run_id", id, "venn.join.algorithm", r.Attrs().Algorithm)
+		m.log.Info("run created", "venn.run_id", id, "venn.join.algorithm", r.Attrs().Algorithm,
+			settingsAttr(resolved))
 	}
 	r.mu.Unlock()
-	return id, nil
+	return id, resolved, nil
 }
 
 // Get returns the run with id, which ParseID returned, or a RUN_NOT_FOUND
@@ -1062,6 +1142,8 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 		Left:             &vennv1.SideTotals{Records: r.totals[record.Left].Records, EmptyKeyRecords: r.totals[record.Left].empty},
 		Right:            &vennv1.SideTotals{Records: r.totals[record.Right].Records, EmptyKeyRecords: r.totals[record.Right].empty},
 		CommittedIngests: r.committed,
+		JoinAlgorithm:    j.Algorithm(),
+		Fallback:         j.Fallback(),
 		Report:           report,
 	}
 	return r.sealed, nil

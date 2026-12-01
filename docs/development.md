@@ -19,7 +19,7 @@ All commands below run from `poc/`.
 | `make proto` | Regenerates `gen/` from `../proto` |
 | `make reference` | Re-emits the test generator's reference `.proto` and `.avdl` schemas and regenerates the Go code the byte-exact tests in `e2e/gen/reference` compare values against |
 
-The e2e tests drive the image through the engine's CLI. Set `VENN_E2E_ENGINE` to choose `podman` or `docker`, and `VENN_E2E_IMAGE` to choose the image (the Makefile sets both). Set `VENN_E2E_DATA_ROOT` to choose where the containers' data directories go (`/var/tmp` by default; not a tmpfs). Every container runs with swap disabled (`--memory-swap` equal to `--memory`), so an OOM kill can't be hidden by swapping.
+The e2e tests drive the image through the engine's CLI. Set `VENN_E2E_ENGINE` to choose `podman` or `docker`, and `VENN_E2E_IMAGE` to choose the image (the Makefile sets both). Set `VENN_E2E_DATA_ROOT` to choose where the containers' data directories go (`/var/tmp` by default; not a tmpfs). Every run the tests create names the join algorithm `VENN_E2E_ALGORITHM` names, a member of `JoinAlgorithm`'s `oneof` such as `sort_merge` (the default), with its default settings, and the tests check that CreateRun and SealRun report it. `make e2e` and `make e2e-short` run the suite once for each algorithm in `E2E_ALGORITHMS`, only `sort_merge` for now. Every container runs with swap disabled (`--memory-swap` equal to `--memory`), so an OOM kill can't be hidden by swapping.
 
 The test data comes from `e2e/gen`, which marshals realistic records as protobuf, Avro or JSON. To see how large and how compressible its profiles are, or to check them against a file of your own values, run `go run ./e2e/gen/cmd/datastats` (`-h` lists the options).
 

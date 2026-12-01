@@ -58,7 +58,7 @@ func TestInit_serves_probes_and_the_API(t *testing.T) {
 		}
 
 		api := vennv1.NewVennClient(grpcservertest.NewClient(t, e.host, "localhost:7443", e.ca.Pool()))
-		if _, err := api.CreateRun(t.Context(), &vennv1.CreateRunRequest{}); err != nil {
+		if _, err := api.CreateRun(t.Context(), createRequest()); err != nil {
 			t.Errorf("CreateRun over TLS: %v", err)
 		}
 

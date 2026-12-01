@@ -22,10 +22,21 @@ The server has no reflection, so pass [grpcurl](https://github.com/fullstorydev/
 
 ```sh
 grpcurl -cacert .local/tls/ca.pem -import-path ../proto -proto venn/v1/venn.proto \
-  -d '{}' localhost:7443 venn.v1.Venn/CreateRun
+  -d '{"join_algorithm": {"sort_merge": {}}}' localhost:7443 venn.v1.Venn/CreateRun
 ```
 
 A run goes `CreateRun` → one or more `Ingest` streams → `SealRun` → `Classify` (repeatable) → `DeleteRun`.
+
+### The join algorithm
+
+Every `CreateRun` names the join algorithm its run uses, with its settings, in `join_algorithm`, a `oneof` with one member per algorithm. The sidecar has no default. It has one algorithm so far, `sort_merge`, which has no settings yet, so `{"sort_merge": {}}` names it.
+
+- **Required.** A request without `join_algorithm`, or with one naming no algorithm, is `INVALID_REQUEST`, and so is one naming an algorithm this sidecar doesn't have: a newer client's member of the `oneof` arrives unset, as an unknown field. The detail lists the algorithms the sidecar has.
+- **Settings.** Every setting is optional, and unset (0) means the sidecar's default. A settings message carrying a field the sidecar doesn't know, as a newer client's setting arrives, is `INVALID_REQUEST`, naming the field's number, rather than ignored. A setting out of range is `INVALID_REQUEST`, naming the field.
+- **`CreateRunResponse.join_algorithm`** is the algorithm the request named, with every setting it left unset filled in with its default, so that a client can record exactly what ran and repeat it.
+- **`SealRunResponse.join_algorithm`** is the algorithm every Classify of the run uses, and **`fallback`** says why the run fell back to `sort_merge`, set only if it did. `sort_merge` never falls back.
+
+This is not additive: an empty `CreateRunRequest`, which the sidecar accepted before, is now `INVALID_REQUEST`. `venn.v1` has no release yet, so it stays `venn.v1` ([Why it stays `venn.v1`](proposal/v2/api.md#why-it-stays-vennv1)).
 
 ## Configuration
 
@@ -57,7 +68,7 @@ With `VENN_METRICS_EXPORTER=console` the sidecar writes its metrics to stdout as
 
 No metric carries a run ID or a setting's value, since either would make a series per run; the [run report](#the-run-report) carries both. Every metric about a run carries the run's attributes:
 
-- `venn.join.algorithm`: the run's join algorithm. Every run is `sort_merge` for now.
+- `venn.join.algorithm`: the join algorithm CreateRun named. The sidecar has only `sort_merge` for now.
 - `venn.workload`: the client's label for the run. Empty for now.
 
 Histograms recorded once per run, at Seal or at the run's end, also carry two attributes that are final by then:
@@ -283,4 +294,4 @@ It goes in three places:
 
 - **`SealRunResponse.report`.** A repeated SealRun of a sealed run returns the same report.
 - **The last `ClassifyResponse`** of every Classify that ends `OK`, not only the first. Workers send their batches concurrently, so the report is a message of its own, sent after every batch, with no results. A Classify that fails sends no report. A client that counts messages should count batches of results instead.
-- **The log.** The "run sealed" and "classify finished" records carry their report as `venn.report`, a JSON object whose keys are the fields' names in `venn.proto`, beside `venn.run_id`, `venn.join.algorithm` and `venn.join.fallback`. Every scalar of each message the report sets is there, zero or not; a message the report doesn't set, an empty map and an empty list are left out. The object is the message's JSON form, which `protojson` reads back: a count above 2^63 − 1 is written as a decimal string, and a NaN or an infinity as `"NaN"`, `"Infinity"` or `"-Infinity"`, as `protojson` writes them. A new "run created" record carries `venn.run_id` and `venn.join.algorithm`. The records keep the fields they had before reports, but for two changes: "classify finished"'s `venn.pool_peak_bytes` and `venn.disk_peak_bytes` are the run's own peaks since its creation, no longer the pool's and the disk's since the process started; and its `venn.go_peak_bytes`, which was the whole process's, is gone, since [the Go runtime's](#the-go-runtimes) metrics record it.
+- **The log.** The "run sealed" and "classify finished" records carry their report as `venn.report`, a JSON object whose keys are the fields' names in `venn.proto`, beside `venn.run_id`, `venn.join.algorithm` and `venn.join.fallback`. Every scalar of each message the report sets is there, zero or not; a message the report doesn't set, an empty map and an empty list are left out. The object is the message's JSON form, which `protojson` reads back: a count above 2^63 − 1 is written as a decimal string, and a NaN or an infinity as `"NaN"`, `"Infinity"` or `"-Infinity"`, as `protojson` writes them. A new "run created" record carries `venn.run_id`, `venn.join.algorithm` and `venn.join.settings`, the algorithm with its settings resolved, as `CreateRunResponse.join_algorithm` returns them: their JSON form, as a string, such as `{"sort_merge":{}}`, with the fields' names in `venn.proto` and every setting, zero or not. If they can't be written, the record carries `venn.join.settings_error`, saying why, in its place. The records keep the fields they had before reports, but for two changes: "classify finished"'s `venn.pool_peak_bytes` and `venn.disk_peak_bytes` are the run's own peaks since its creation, no longer the pool's and the disk's since the process started; and its `venn.go_peak_bytes`, which was the whole process's, is gone, since [the Go runtime's](#the-go-runtimes) metrics record it.

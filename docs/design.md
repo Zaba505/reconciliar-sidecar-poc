@@ -52,7 +52,7 @@ flowchart LR
 
 ## The engine interface
 
-Every join algorithm implements one interface, in `internal/engine` ([Proposal v2, Engine interface](proposal/v2/engine.md)), behind which it stores a run and joins it. The sidecar has one algorithm so far, `sort_merge`, and until CreateRun names one ([#25](https://github.com/Zaba505/reconciliar-sidecar-poc/issues/25)) every run uses it with its defaults.
+Every join algorithm implements one interface, in `internal/engine` ([Proposal v2, Engine interface](proposal/v2/engine.md)), behind which it stores a run and joins it. The sidecar has one algorithm so far, `sort_merge`. Every CreateRun names the algorithm its run uses, with its settings, in `join_algorithm`, and SealRun reports the one every Classify of the run uses.
 
 | Type | What it is |
 |---|---|

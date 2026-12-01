@@ -16,6 +16,10 @@ E2E_FLAGS := -tags e2e -count=1 -timeout 45m
 
 RUN_MEMORY ?= 1g
 
+# The join algorithms make e2e runs the suite with, once each: every run a
+# test creates names the algorithm, through VENN_E2E_ALGORITHM.
+E2E_ALGORITHMS ?= sort_merge
+
 # make reference installs its pinned generators in TOOLS and puts it first
 # on PATH, so an older avroc elsewhere can't change the code it generates.
 TOOLS := $(CURDIR)/.local/tools
@@ -69,10 +73,16 @@ preflight:
 	fi
 
 e2e: preflight image
-	$(E2E_ENV) go test $(E2E_FLAGS) ./e2e/...
+	@for a in $(E2E_ALGORITHMS); do \
+		echo "e2e: VENN_E2E_ALGORITHM=$$a"; \
+		$(E2E_ENV) VENN_E2E_ALGORITHM=$$a go test $(E2E_FLAGS) ./e2e/... || exit 1; \
+	done
 
 e2e-short: preflight image
-	$(E2E_ENV) go test $(E2E_FLAGS) -short ./e2e/...
+	@for a in $(E2E_ALGORITHMS); do \
+		echo "e2e-short: VENN_E2E_ALGORITHM=$$a"; \
+		$(E2E_ENV) VENN_E2E_ALGORITHM=$$a go test $(E2E_FLAGS) -short ./e2e/... || exit 1; \
+	done
 
 run: image
 	go run ./e2e/harness/cmd/gencert -dir .local/tls
