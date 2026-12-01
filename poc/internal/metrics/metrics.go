@@ -62,6 +62,66 @@ const (
 	CodecOpKey    = attribute.Key("venn.codec.op")
 	TriggerKey    = attribute.Key("venn.spill.trigger")
 	TriggerAlgKey = attribute.Key("venn.spill.trigger_algorithm")
+	ActivityKey   = attribute.Key("venn.activity")
+	WaitCauseKey  = attribute.Key("venn.memory.wait.cause")
+	CostKindKey   = attribute.Key("venn.cost.kind")
+)
+
+// The activities of venn.time, as Times indexes them
+// (docs/proposal/v2/metrics.md, Time).
+const (
+	// Compute is the time spent copying, hashing, sorting, merging,
+	// building, probing and emitting, timed by the clock: what is left of
+	// a phase's time once every other activity is taken out.
+	Compute = iota
+	// DiskRead and DiskWrite are the time inside the run files' read and
+	// write calls.
+	DiskRead
+	DiskWrite
+	// Codec is the time compressing and decompressing the run files'
+	// blocks, a codec trial's included.
+	Codec
+	// Client is the time Ingest waits for the client's next message, and a
+	// Classify waits to send.
+	Client
+	// MemoryWaitOwn and MemoryWaitOther are the time waiting for a
+	// reservation from the pool, while it spilled only the run's own
+	// buffers or another run's too.
+	MemoryWaitOwn
+	MemoryWaitOther
+	// Queue is the time a spill waits for the sidecar's one write buffer.
+	Queue
+	// Activities is the number of activities.
+	Activities
+)
+
+// ActivityNames are the keys of a run report's Usage.seconds, one per
+// activity, in the order of Times.
+var ActivityNames = [Activities]string{
+	"compute", "disk_read", "disk_write", "codec", "client",
+	"memory_wait_own_spill", "memory_wait_other_spill", "queue",
+}
+
+// activityAttrs are the venn.activity, and for a memory wait the
+// venn.memory.wait.cause, of each activity in venn.time.
+var activityAttrs = [Activities][]attribute.KeyValue{
+	{ActivityKey.String("compute")},
+	{ActivityKey.String("disk_read")},
+	{ActivityKey.String("disk_write")},
+	{ActivityKey.String("codec")},
+	{ActivityKey.String("client")},
+	{ActivityKey.String("memory_wait"), WaitCauseKey.String("own_spill")},
+	{ActivityKey.String("memory_wait"), WaitCauseKey.String("other_spill")},
+	{ActivityKey.String("queue")},
+}
+
+// Times is time by activity.
+type Times [Activities]time.Duration
+
+// The values of venn.cost.kind.
+const (
+	CostWall    = "wall"
+	CostCompute = "compute"
 )
 
 // The values of venn.spill.trigger: what made a spill of a run.
@@ -202,6 +262,9 @@ type RunEnd struct {
 	// The mean number of other runs active during each phase: ingest,
 	// seal, classify.
 	Concurrency [3]float64
+	// The run's compute time in each phase: ingest, seal, and its first
+	// Classify that ended OK.
+	Compute [3]time.Duration
 }
 
 // IO is what a run's calls to its files did in one phase since the last
@@ -328,13 +391,18 @@ type Instruments struct {
 	runMemoryUsage metric.Float64Histogram
 	runDiskPeak    metric.Int64Histogram
 	runConcurrency metric.Float64Histogram
+
+	// Time.
+	spent      metric.Float64Counter // venn.time
+	runCompute metric.Float64Histogram
+	runCost    metric.Float64Histogram
 }
 
 // New creates the sidecar's synchronous instruments on a meter of mp.
 // Observe adds the observable ones once their sources exist.
 func New(mp metric.MeterProvider) (*Instruments, error) {
 	in := &Instruments{meter: mp.Meter(ScopeName)}
-	var errs [44]error
+	var errs [47]error
 	in.runCreated, errs[0] = in.meter.Int64Counter("venn.run.created",
 		metric.WithUnit("{run}"), metric.WithDescription("Runs created."))
 	in.runEnded, errs[1] = in.meter.Int64Counter("venn.run.ended",
@@ -423,6 +491,12 @@ func New(mp metric.MeterProvider) (*Instruments, error) {
 		"The most bytes each run's files held at once, at its end.")
 	in.runConcurrency, errs[43] = Float64Histogram(in.meter, "venn.run.concurrency", "{run}",
 		"The mean number of other runs active during each phase of each run, weighted by time, at its end.")
+	in.spent, errs[44] = in.meter.Float64Counter("venn.time",
+		metric.WithUnit("s"), metric.WithDescription("Where each phase of every run spent its time, by activity, and for memory_wait by whether the spills it waited on were the run's own or other runs'. Flushed at the end of each stream, spill, Seal and join task."))
+	in.runCompute, errs[45] = Float64Histogram(in.meter, "venn.run.compute", "s",
+		"Each run's compute time in each phase, at its end: the compute activity of venn.time.")
+	in.runCost, errs[46] = Float64Histogram(in.meter, "venn.run.cost", "s/GiBy",
+		"Each run's wall or compute time in each phase over its data in GiB, at its end.")
 	if err := errors.Join(errs[:]...); err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}
@@ -541,7 +615,8 @@ func (in *Instruments) Workers(ctx context.Context, delta int64) {
 // RecordRunEnd records what a run measured, at its end: the end of its first
 // Classify that ended OK. venn.run.data, venn.run.duration, venn.run.io,
 // venn.run.files, venn.run.memory.peak, venn.run.memory.usage,
-// venn.run.disk.peak and venn.run.concurrency. It is called once per run.
+// venn.run.disk.peak, venn.run.concurrency, venn.run.compute and, for a run
+// with data, venn.run.cost. It is called once per run.
 func (in *Instruments) RecordRunEnd(ctx context.Context, f Final, e RunEnd) {
 	in.runData.Record(ctx, clamp(e.Data), f.attrs())
 	for _, p := range [...]struct {
@@ -557,8 +632,33 @@ func (in *Instruments) RecordRunEnd(ctx context.Context, f Final, e RunEnd) {
 	in.runMemoryPeak.Record(ctx, max(e.MemoryPeak, 0), f.attrs())
 	in.runMemoryUsage.Record(ctx, max(e.MemoryUsage, 0), f.attrs())
 	in.runDiskPeak.Record(ctx, max(e.DiskPeak, 0), f.attrs())
-	for i, phase := range [...]string{PhaseIngest, PhaseSeal, PhaseClassify} {
-		in.runConcurrency.Record(ctx, max(e.Concurrency[i], 0), f.attrs(PhaseKey.String(phase)))
+	gib := float64(e.Data) / (1 << 30)
+	for i, p := range [...]struct {
+		phase string
+		wall  time.Duration
+	}{{PhaseIngest, e.Ingest}, {PhaseSeal, e.Seal}, {PhaseClassify, e.Classify}} {
+		phase := PhaseKey.String(p.phase)
+		in.runConcurrency.Record(ctx, max(e.Concurrency[i], 0), f.attrs(phase))
+		compute := max(e.Compute[i], 0).Seconds()
+		in.runCompute.Record(ctx, compute, f.attrs(phase))
+		// A run of no data has no cost per GiB.
+		if e.Data > 0 {
+			in.runCost.Record(ctx, max(p.wall, 0).Seconds()/gib, f.attrs(phase, CostKindKey.String(CostWall)))
+			in.runCost.Record(ctx, compute/gib, f.attrs(phase, CostKindKey.String(CostCompute)))
+		}
+	}
+}
+
+// AddTime adds t, the time a run spent in phase by activity since the last
+// call, to venn.time. It is called at the end of each stream, spill, Seal
+// and join task, and once a file is closed: a few calls of the instrument,
+// and none per record.
+func (in *Instruments) AddTime(ctx context.Context, r Run, phase string, t *Times) {
+	p := PhaseKey.String(phase)
+	for a, d := range t {
+		if d > 0 {
+			in.spent.Add(ctx, d.Seconds(), r.attrs(append([]attribute.KeyValue{p}, activityAttrs[a]...)...))
+		}
 	}
 }
 

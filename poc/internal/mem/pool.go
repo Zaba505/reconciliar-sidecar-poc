@@ -221,6 +221,10 @@ type Wait struct {
 	// The spills it waited on: of its own Account's Spillable, and of
 	// others.
 	Own, Other int
+	// Spilling is the part of Time the reserving goroutine spent spilling
+	// its own Account's Spillable. That is the run's own work, which its
+	// spill counts as such, not a wait.
+	Spilling time.Duration
 }
 
 // reserve is Reserve on behalf of by, or of nobody if by is nil, and
@@ -248,7 +252,7 @@ func (p *Pool) reserve(n int64, by *Account) (w Wait, err error) {
 		return w, nil
 	}
 	var spilled []Spillable
-	spilled, err = p.spill(min(p.limit*lowWaterPercent/100, p.limit-n), by)
+	spilled, w.Spilling, err = p.spill(min(p.limit*lowWaterPercent/100, p.limit-n), by)
 	p.spilled = spilled
 	p.spillGen.Add(1)
 	w.count(spilled, by)
@@ -309,8 +313,9 @@ func (p *Pool) exhausted(n int64) error {
 // spill spills the largest spillable buffers until usage, less the idle
 // buffers, is at most target, or nothing is left to spill, telling each
 // that by's reservation needs the memory. It stops at the first failed
-// spill. It returns those it spilled.
-func (p *Pool) spill(target int64, by *Account) ([]Spillable, error) {
+// spill. It returns those it spilled, and the time it spent spilling by's
+// owner.
+func (p *Pool) spill(target int64, by *Account) (spilled []Spillable, own time.Duration, err error) {
 	type candidate struct {
 		s    Spillable
 		size int64
@@ -322,17 +327,21 @@ func (p *Pool) spill(target int64, by *Account) ([]Spillable, error) {
 		}
 	}
 	slices.SortStableFunc(cands, func(a, b candidate) int { return cmp.Compare(b.size, a.size) })
-	var spilled []Spillable
 	for _, c := range cands {
 		if p.inUse() <= target {
-			return spilled, nil
+			return spilled, own, nil
 		}
-		if err := c.s.Spill(by); err != nil {
-			return spilled, err
+		start := time.Now()
+		err := c.s.Spill(by)
+		if by != nil && by.owner != nil && c.s == by.owner {
+			own += time.Since(start)
+		}
+		if err != nil {
+			return spilled, own, err
 		}
 		spilled = append(spilled, c.s)
 	}
-	return spilled, nil
+	return spilled, own, nil
 }
 
 // Reclaimable returns the bytes a reservation could make room for without

@@ -15,8 +15,10 @@
 // results in Results, plain counters per worker merged once per task. The
 // calls to the run's files are counted by package spill, in plain counters
 // per file or join task, which it hands to the run's IO sinks (IO,
-// ClassifyIO) once the file is closed or the task done. No instrument is
-// called per record, per result, or per read or write.
+// ClassifyIO) once the file is closed or the task done. Each of the run's
+// goroutines counts where its time went in a Time, which it hands to the
+// same sinks at the end of each stream, spill, Seal or join task. No
+// instrument is called per record, per result, or per read or write.
 package measure
 
 import (
@@ -120,6 +122,10 @@ type Recorder struct {
 	// those of other runs its reservations made.
 	io                   [phases]spill.IO
 	spills, causedSpills [phases]uint32
+	// Where each phase's time went, but for its calls', and what of each
+	// phase's time venn.time has recorded.
+	time     [phases]Time
+	recorded [phases]metrics.Times
 	// The footprints of ingest and seal, once sealed.
 	footprints [seal + 1]Footprint
 }
@@ -321,8 +327,8 @@ func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration, diagnos
 	report := &vennv1.SealReport{
 		Data:        data,
 		NeedBytes:   needs.Map(),
-		Ingest:      usage(r.ingest, &r.io[ingest], r.spills[ingest], r.causedSpills[ingest], ingestFP),
-		Seal:        usage(wall, &r.io[seal], r.spills[seal], r.causedSpills[seal], sealFP),
+		Ingest:      usage(r.ingest, &r.io[ingest], &r.time[ingest], r.spills[ingest], r.causedSpills[ingest], ingestFP),
+		Seal:        usage(wall, &r.io[seal], &r.time[seal], r.spills[seal], r.causedSpills[seal], sealFP),
 		Sidecar:     proto.CloneOf(r.sidecar),
 		Diagnostics: diagnostics,
 	}
@@ -412,6 +418,8 @@ type Classify struct {
 	// What its calls to the run's files did, from its ClassifyIO; nil if
 	// it made none.
 	IO *spill.IO
+	// Where its time went, but for its calls', from its ClassifyIO.
+	Time Time
 	// The spills of the run while it ran, and those of other runs its
 	// reservations made, from its ClassifyIO.
 	Spills, SpillsCaused uint32
@@ -427,7 +435,7 @@ type Classify struct {
 func (r *Recorder) Classified(c Classify) *vennv1.ClassifyReport {
 	return &vennv1.ClassifyReport{
 		Results:       c.Results.Proto(),
-		Usage:         usage(c.Wall, c.IO, c.Spills, c.SpillsCaused, c.Footprint),
+		Usage:         usage(c.Wall, c.IO, &c.Time, c.Spills, c.SpillsCaused, c.Footprint),
 		Workers:       uint32(max(c.Workers, 0)),
 		MemoryGranted: c.MemoryGranted,
 		Diagnostics:   c.Diagnostics,
@@ -448,7 +456,12 @@ func (r *Recorder) ClassifyOK(ctx context.Context, c Classify) {
 	r.ended = true
 	end := metrics.RunEnd{Data: r.data, Ingest: r.ingest, Seal: r.seal, Classify: c.Wall,
 		MemoryPeak: c.Account.MemoryPeak, DiskPeak: c.Account.DiskPeak, MemoryUsage: c.Account.MemorySeconds,
-		Concurrency: [3]float64{r.footprints[ingest].Concurrency, r.footprints[seal].Concurrency, c.Footprint.Concurrency}}
+		Concurrency: [3]float64{r.footprints[ingest].Concurrency, r.footprints[seal].Concurrency, c.Footprint.Concurrency},
+		Compute: [3]time.Duration{
+			Times(&r.time[ingest], &r.io[ingest])[metrics.Compute],
+			Times(&r.time[seal], &r.io[seal])[metrics.Compute],
+			Times(&c.Time, c.IO)[metrics.Compute],
+		}}
 	for p := range r.io {
 		end.IO[spill.Read] += r.io[p].Bytes[spill.Read]
 		end.IO[spill.Write] += r.io[p].Bytes[spill.Write]

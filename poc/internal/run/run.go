@@ -335,6 +335,10 @@ type Run struct {
 	// The run's memory and files at their most before Seal, over every
 	// SealRun that failed too, guarded by sealMu.
 	ingestMem, ingestDisk int64
+	// waited is the time the run's reservations had waited, by cause, when
+	// a span of the run last took it.
+	waitMu sync.Mutex
+	waited [2]time.Duration
 
 	// files is held for reading while a file of the run is written, and for
 	// writing while delete removes the run's directory, so that nothing
@@ -486,6 +490,23 @@ func (r *Run) isDeleted() bool {
 // SpillSize returns the memory spilling the run would release now.
 func (r *Run) SpillSize() int64 { return r.buf.SpillSize() }
 
+// takeWaits returns the time the run's reservations waited since the last
+// takeWaits, by cause: mem.WaitOwn, mem.WaitOther. A span of the run takes
+// them when it ends, once its reservations are done: every reservation of
+// the run's is made in one of its spans, and its phases follow one
+// another, so the waits a span takes are of its phase.
+func (r *Run) takeWaits() [2]time.Duration {
+	w := r.acct.Waits()
+	r.waitMu.Lock()
+	defer r.waitMu.Unlock()
+	var d [2]time.Duration
+	for c := range d {
+		d[c] = w[c].Time - r.waited[c]
+		r.waited[c] = w[c].Time
+	}
+	return d
+}
+
 // takePeaks returns the run's memory and files at their most since the
 // last takePeaks, and starts a new window: a phase's.
 func (r *Run) takePeaks() measure.Peaks {
@@ -531,7 +552,14 @@ func (r *Run) causeOf(by *mem.Account) spillCause {
 
 // spill writes the run's blocks as one new run file, unless the run was
 // deleted. cause, called with r.mu held, returns what made the spill.
+//
+// Its time is the run's, in the phase it spills in. A spill its own
+// reservation, or its Seal, makes is in one of the run's spans, which
+// counts it; the reservation doesn't count it as a wait. A spill another
+// run's reservation makes is on that run's goroutine, and counts its time
+// as the run's own beside its spans.
 func (r *Run) spill(cause func() spillCause) error {
+	start := time.Now()
 	r.files.RLock()
 	defer r.files.RUnlock()
 	r.mu.Lock()
@@ -540,7 +568,13 @@ func (r *Run) spill(cause func() spillCause) error {
 	if deleted {
 		return nil
 	}
-	return r.buf.Spill(func(bytes int64, m *merge.Merger) (*spill.File, error) { return r.write(bytes, m, sink, c) })
+	var t measure.Time
+	err := r.buf.Spill(func(bytes int64, m *merge.Merger) (*spill.File, error) { return r.write(bytes, m, sink, c, &t.Queue) })
+	if c.trigger == metrics.TriggerOther {
+		t.Off = time.Since(start)
+	}
+	sink.AddTime(&t)
+	return err
 }
 
 // sink returns where the run's calls to its files and its spills are
@@ -574,16 +608,19 @@ func (r *Run) path() string {
 // write writes a spill of bytes bytes, the records of m, through the
 // Manager's write buffer, and counts its calls and the spill, which cause
 // made, in sink, and in the sink of the other run that made it, if any. It
-// reserves the most the file may take on disk, and keeps what it takes.
-// r.files is held for reading.
-func (r *Run) write(bytes int64, m *merge.Merger, sink measure.Sink, cause spillCause) (*spill.File, error) {
+// reserves the most the file may take on disk, and keeps what it takes. It
+// adds the time it waited for the write buffer to queue. r.files is held
+// for reading.
+func (r *Run) write(bytes int64, m *merge.Merger, sink measure.Sink, cause spillCause, queue *time.Duration) (*spill.File, error) {
 	disk := r.dacct
 	most := r.m.format.MaxBytes(bytes)
 	if err := disk.Reserve(most); err != nil {
 		return nil, err
 	}
+	waiting := time.Now()
 	r.m.wmu.Lock()
 	defer r.m.wmu.Unlock()
+	*queue += time.Since(waiting)
 	start := time.Now()
 	defer func() { r.spillNanos.Add(int64(time.Since(start))) }()
 	w, err := spill.Create(r.m.fsys, r.path(), r.m.wbuf, r.m.enc)
@@ -689,6 +726,11 @@ type Ingest struct {
 	failRun   bool // the disk limit was hit
 	done      bool // committed or abandoned
 	released  bool // the stream's reservation was released
+	// begun is when the stream began, and client the time it waited for
+	// the client's messages since, until timed, once its time is counted.
+	begun  time.Time
+	client time.Duration
+	timed  bool
 }
 
 // candidate is a record of a message, the i-th, of hash hash, whose hash
@@ -712,9 +754,17 @@ func (r *Run) BeginIngest() (*Ingest, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The stream's time begins before its counters are reserved, so that
+	// the reservation's wait is in its span. A stream that doesn't open
+	// counts that time too.
+	begun := time.Now()
+	notOpened := func() {
+		r.rec.IO(metrics.PhaseIngest).AddTime(&measure.Time{Span: time.Since(begun), Wait: r.takeWaits()})
+	}
 	// Reserving may spill this run, which takes r.mu: never reserve while
 	// holding it.
 	if err := r.acct.Reserve(streamBytes); err != nil {
+		notOpened()
 		if errors.Is(err, spill.ErrDiskExhausted) {
 			r.mu.Lock()
 			if r.state == Open && !r.deleted {
@@ -730,12 +780,31 @@ func (r *Run) BeginIngest() (*Ingest, error) {
 	if err := r.stateErr(Open); err != nil {
 		r.mu.Unlock()
 		r.acct.Release(streamBytes)
+		notOpened()
 		return nil, err
 	}
 	r.streams++
-	in := &Ingest{r: r, stream: r.rec.StreamBegan()}
+	in := &Ingest{r: r, stream: r.rec.StreamBegan(), begun: begun}
 	r.mu.Unlock()
 	return in, nil
+}
+
+// Waited adds d to the time the stream waited for the client's next
+// message. The caller times each receive after the first, whose wait came
+// before the stream began.
+func (in *Ingest) Waited(d time.Duration) { in.client += d }
+
+// countTime counts the stream's time in the run's ingest, once: its span
+// from its beginning, the part it waited for the client, and the waits of
+// the run's reservations since a span last took them. It is called before
+// the stream's end lets the run be sealed.
+func (in *Ingest) countTime() {
+	if in.timed {
+		return
+	}
+	in.timed = true
+	r := in.r
+	r.rec.IO(metrics.PhaseIngest).AddTime(&measure.Time{Span: time.Since(in.begun), Client: in.client, Wait: r.takeWaits()})
 }
 
 // release gives back the stream's reservation, once.
@@ -985,6 +1054,7 @@ func (in *Ingest) failOnDisk(err error) {
 // stream's metrics and closes it.
 func (in *Ingest) Commit() error {
 	r := in.r
+	in.countTime()
 	r.mu.Lock()
 	if r.deleted {
 		r.mu.Unlock()
@@ -1024,6 +1094,7 @@ func (in *Ingest) Abandon() {
 	}
 	in.done = true
 	r := in.r
+	in.countTime()
 	r.mu.Lock()
 	r.streams--
 	r.rec.StreamEnded()
@@ -1068,6 +1139,10 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 	from := r.rec.Mark()
 	start := time.Now()
 	merged, err := r.seal()
+	wall := time.Since(start)
+	// Seal runs on one goroutine: its span is its wall time, whether it
+	// sealed the run or not.
+	r.rec.IO(metrics.PhaseSeal).AddTime(&measure.Time{Span: wall, Wait: r.takeWaits()})
 	sealFP := measure.Footprint{Peaks: r.takePeaks(), Concurrency: measure.Concurrency(from, r.rec.Mark())}
 	// Every merge Seal considered, whether or not the run sealed.
 	r.rec.SortMerge().SealMerges(context.Background(), merged.Merges, merged.Skipped)
@@ -1088,7 +1163,6 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 		r.ingestDisk = max(r.ingestDisk, sealFP.DiskPeak)
 		return nil, err
 	}
-	wall := time.Since(start)
 	report := r.rec.Sealed([2]measure.Side{r.totals[record.Left].Side, r.totals[record.Right].Side}, r.keys, wall,
 		r.rec.SortMerge().SealDiagnostics(merged.Merges, merged.Skipped), measure.Peaks{MemoryPeak: r.ingestMem, DiskPeak: r.ingestDisk}, sealFP)
 	// The sample's figures are in the report: no Ingest can follow.
@@ -1214,6 +1288,9 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 	opts.ReadStreams = func(ctx context.Context, streams int) {
 		r.rec.ReadStreams(ctx, metrics.PhaseClassify, streams)
 	}
+	opts.Time = func(span, send time.Duration) {
+		cio.AddTime(&measure.Time{Span: span, Client: send, Wait: r.takeWaits()})
+	}
 	stats, err := join.Run(ctx, r.acct, r.m.fsys, r.buf, opts, send)
 	if err != nil {
 		return err
@@ -1222,7 +1299,7 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 	io := cio.Totals()
 	spills, caused := cio.Spills()
 	measured := measure.Classify{
-		Wall: wall, Workers: stats.Workers, Diagnostics: stats.Diagnostics(), Results: stats.Results, IO: &io,
+		Wall: wall, Workers: stats.Workers, Diagnostics: stats.Diagnostics(), Results: stats.Results, IO: &io, Time: cio.Time(),
 		Spills: spills, SpillsCaused: caused,
 		Footprint:     measure.Footprint{Peaks: r.takePeaks(), Concurrency: measure.Concurrency(from, r.rec.Mark())},
 		MemoryGranted: stats.Granted,

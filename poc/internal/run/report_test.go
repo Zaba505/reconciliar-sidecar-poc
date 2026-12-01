@@ -472,9 +472,12 @@ func TestReport_Seal_and_Classify(t *testing.T) {
 		want := &vennv1.SealReport{
 			Data:      data,
 			NeedBytes: sealed.GetReport().GetNeedBytes(),
-			Ingest:    &vennv1.Usage{WallSeconds: 4, MemoryPeakBytes: ingestPeak},
-			Seal:      &vennv1.Usage{WallSeconds: 0, MemoryPeakBytes: sealPeak}, // nothing to write, so no time passes
-			Sidecar:   wantSidecar(),
+			// The streams' spans, 3 seconds each, overlapped: the bubble's
+			// clock moved while the test slept between their messages, which
+			// is compute to a stream that doesn't know it waited.
+			Ingest:  &vennv1.Usage{WallSeconds: 4, Seconds: secondsOf(metrics.Times{metrics.Compute: 6 * time.Second}), MemoryPeakBytes: ingestPeak},
+			Seal:    &vennv1.Usage{WallSeconds: 0, Seconds: secondsOf(metrics.Times{}), MemoryPeakBytes: sealPeak}, // nothing to write, so no time passes
+			Sidecar: wantSidecar(),
 			// The bubble's clock stands still while blocks are sorted, and
 			// the run neither spilled nor merged.
 			Diagnostics: map[string]float64{

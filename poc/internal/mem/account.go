@@ -82,13 +82,14 @@ func (a *Account) Reserve(n int64) error {
 	w, err := a.pool.reserve(n, a)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	waited := max(w.Time-w.Spilling, 0)
 	switch {
 	case w.Other > 0:
 		a.waits[WaitOther].N++
-		a.waits[WaitOther].Time += w.Time
+		a.waits[WaitOther].Time += waited
 	case w.Own > 0:
 		a.waits[WaitOwn].N++
-		a.waits[WaitOwn].Time += w.Time
+		a.waits[WaitOwn].Time += waited
 	}
 	if err == nil {
 		a.add(n)
@@ -199,7 +200,9 @@ func (a *Account) ByteSeconds() float64 {
 // time they waited, by cause: WaitOwn, those that waited on spills of the
 // Account's owner only, and WaitOther, those that waited on a spill of
 // another run. A reservation that waited for another goroutine's spill
-// counts what that spill spilled.
+// counts what that spill spilled. The time a reservation spent spilling
+// the owner itself is not counted: that is the owner's own work, which its
+// spill counts, and only the rest of the reservation's time is a wait.
 func (a *Account) Waits() [2]Waits {
 	a.mu.Lock()
 	defer a.mu.Unlock()

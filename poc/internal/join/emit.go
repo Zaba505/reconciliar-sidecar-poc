@@ -3,6 +3,7 @@ package join
 import (
 	"context"
 	"errors"
+	"time"
 	"unsafe"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -108,7 +109,8 @@ type emitter struct {
 	wire      int64 // the batch's encoded size
 	structs   int64 // the memory of the batch's structs
 	batches   int64
-	sentBytes int64 // of the batches sent, encoded, until takeSent
+	sentBytes int64         // of the batches sent, encoded, until takeSent
+	waited    time.Duration // for batches to be sent, until takeWaited
 
 	// The results' totals, counted before the filter, until takeResults.
 	res measure.Results
@@ -507,9 +509,19 @@ func (e *emitter) takeSent() int64 {
 	return n
 }
 
+// takeWaited returns the time the emitter waited for its batches to be
+// sent since the last call.
+func (e *emitter) takeWaited() time.Duration {
+	d := e.waited
+	e.waited = 0
+	return d
+}
+
 // flush sends the batch, if it holds results, once ctx is checked, and
 // waits until it is sent: its memory is then free to be used again, all
-// but the chunks of the group in progress.
+// but the chunks of the group in progress. The time from handing the batch
+// over to its being sent is a wait for the client: for the sender, while it
+// sends other workers' batches, and for the send itself.
 func (e *emitter) flush() error {
 	if err := e.ctx.Err(); err != nil {
 		return context.Cause(e.ctx)
@@ -518,12 +530,16 @@ func (e *emitter) flush() error {
 		return nil
 	}
 	resp := &vennv1.ClassifyResponse{Results: e.results}
+	start := time.Now()
 	select {
 	case e.sends <- sendRequest{resp, e.sent}:
 	case <-e.ctx.Done():
+		e.waited += time.Since(start)
 		return context.Cause(e.ctx)
 	}
-	if err := <-e.sent; err != nil {
+	err := <-e.sent
+	e.waited += time.Since(start)
+	if err != nil {
 		return err
 	}
 	e.batches++

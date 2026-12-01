@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -164,7 +165,9 @@ func (s *Server) ingest(stream grpc.ClientStreamingServer[vennv1.IngestRequest, 
 		if err := in.Append(side, batch.GetRecords(), int64(proto.Size(msg))); err != nil {
 			return r, err
 		}
+		waiting := time.Now()
 		msg, err = rx.next(ctx)
+		in.Waited(time.Since(waiting))
 		if errors.Is(err, io.EOF) {
 			break
 		}

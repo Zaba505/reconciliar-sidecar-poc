@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/z5labs/humus"
@@ -68,6 +69,9 @@ var instruments = []instrument{
 	{name: "venn.run.io", kind: "Histogram", unit: "By", attrs: slices.Concat(finalAttrs, []string{"disk.io.direction"})},
 	{name: "venn.run.files", kind: "Histogram", unit: "{file}", attrs: finalAttrs},
 	{name: "venn.disk.read_streams", kind: "Histogram", unit: "{stream}", attrs: slices.Concat(runAttrs, []string{"venn.phase"})},
+	{name: "venn.time", kind: "Counter", unit: "s", attrs: slices.Concat(runAttrs, []string{"venn.phase", "venn.activity"}), optional: []string{"venn.memory.wait.cause"}},
+	{name: "venn.run.compute", kind: "Histogram", unit: "s", attrs: slices.Concat(finalAttrs, []string{"venn.phase"})},
+	{name: "venn.run.cost", kind: "Histogram", unit: "s/GiBy", attrs: slices.Concat(finalAttrs, []string{"venn.phase", "venn.cost.kind"})},
 }
 
 // runtimeMetrics are some of the Go runtime's metrics the sidecar exports.
@@ -82,7 +86,9 @@ func exercise(t *testing.T, a *testApp) []string {
 	ctx := t.Context()
 
 	classified := a.create(t)
-	if err := a.ingest(ctx, batches(classified, testRecords(300), 50)...); err != nil {
+	// A client that takes a moment to make each message, so that the
+	// bubble's clock moves and venn.time has some.
+	if err := a.ingestSlowly(ctx, time.Millisecond, batches(classified, testRecords(300), 50)...); err != nil {
 		t.Fatalf("Ingest: %v", err)
 	}
 	if _, err := a.client.SealRun(ctx, &vennv1.SealRunRequest{RunId: classified}); err != nil {
