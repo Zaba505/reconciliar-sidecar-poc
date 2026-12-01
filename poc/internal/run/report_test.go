@@ -255,7 +255,9 @@ func needsOf(d *vennv1.DataShape, recs []oracle.Record, workers int, batch int64
 	for _, r := range recs {
 		if r.Side == build {
 			blocks += float64(record.Len(len(r.Key), len(r.Value)) + 16)
-			records++
+			if len(r.Key) > 0 { // in the table, so linked
+				records++
+			}
 		}
 	}
 	sample, distinct := sampleOf(recs)

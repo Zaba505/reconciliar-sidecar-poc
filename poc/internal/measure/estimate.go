@@ -65,14 +65,14 @@ func (s *Side) BlockBytes() uint64 {
 // of it. The build side is the smaller.
 type Table struct {
 	BuildBlocks  float64 // the build side's records and entries, as its blocks hold them
-	BuildRecords float64 // the build side's records, empty keys included
+	BuildRecords float64 // the build side's records of non-empty keys, which the build chain links
 	BuildKeys    float64 // the build side's distinct non-empty keys
 	HeldRecords  float64 // the larger side's records whose key is on both sides
 	HeldBytes    float64 // their values' bytes
 }
 
 // Bytes returns what the table holds: the build side's blocks, a link per
-// record of the build side, an entry per distinct key of it, and a header
+// record of the build side in the table, an entry per distinct key of it, and a header
 // and the value of each value held from the larger side.
 func (t Table) Bytes() float64 {
 	return t.BuildBlocks + BuildLinkBytes*t.BuildRecords + TableKeyBytes*t.BuildKeys + HeldHeaderBytes*t.HeldRecords + t.HeldBytes
@@ -106,8 +106,10 @@ func TableOf(sides *[2]Side, keys *KeyShape) Table {
 	build := Smaller(sides)
 	larger := 1 - build
 	t := Table{
-		BuildBlocks:  float64(sides[build].BlockBytes()),
-		BuildRecords: float64(sides[build].Records),
+		BuildBlocks: float64(sides[build].BlockBytes()),
+		// Empty keys never go in the table: their records are in the
+		// blocks, and in no chain. Size class 0 counts them.
+		BuildRecords: float64(sides[build].Records - sides[build].KeySizes[0]),
 		BuildKeys:    float64(keys.Both),
 	}
 	if build == record.Left {
@@ -207,7 +209,7 @@ func ceil(x float64) uint64 {
 }
 
 // Map returns n as SealReport.need_bytes holds it.
-func (n *Needs) Map() map[string]uint64 {
+func (n Needs) Map() map[string]uint64 {
 	m := map[string]uint64{NeedSortMerge: n.SortMerge, NeedHash: n.Hash}
 	for j, p := range Partitions {
 		m[GraceKey(p)] = n.Grace[j]
@@ -218,7 +220,7 @@ func (n *Needs) Map() map[string]uint64 {
 // Fits returns each need over what its algorithm gets with its default
 // settings from a memory budget of budget bytes: the whole budget for
 // sort_merge, and half of it for hash and grace. Below 1, it fits.
-func (n *Needs) Fits(budget uint64) []metrics.EstimateFit {
+func (n Needs) Fits(budget uint64) []metrics.EstimateFit {
 	whole := float64(max(budget, 1))
 	half := whole / 2
 	fits := []metrics.EstimateFit{

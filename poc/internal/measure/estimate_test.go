@@ -103,11 +103,12 @@ func TestTableOf_known_answers(t *testing.T) {
 			Table{BuildBlocks: 57, BuildRecords: 2, BuildKeys: 2, HeldRecords: 1, HeldBytes: 4},
 			57 + 4*2 + 53*2 + 24 + 4},
 		// No key on both sides holds nothing of the larger side. The empty
-		// key's record is in the blocks, 26 bytes, but not the table.
+		// key's record is in the blocks, 26 bytes, but not in the table, so
+		// it has no link.
 		{"no keys on both sides",
 			cat(keyed(record.Left, "a", 1), keyed(record.Left, "", 0), keyed(record.Right, "b", 2), keyed(record.Right, "c", 0)),
-			Table{BuildBlocks: 28 + 26, BuildRecords: 2, BuildKeys: 1},
-			54 + 4*2 + 53},
+			Table{BuildBlocks: 28 + 26, BuildRecords: 1, BuildKeys: 1},
+			54 + 4 + 53},
 		{"no records", nil, Table{}, 0},
 	}
 	for _, c := range cases {
@@ -124,10 +125,9 @@ func TestTableOf_known_answers(t *testing.T) {
 func TestEstimate_known_answers(t *testing.T) {
 	recs := append(append(keyed(record.Left, "a", 10), keyed(record.Left, "b", 0)...), keyed(record.Right, "a", 100, 50)...)
 	recs = append(recs, keyed(record.Right, "c", 200)...)
-	sides, _, shape := sidesOf(recs)
 	// The table: 178 bytes of the build side, and 198 held.
 	const build, held = 64 + 4*2 + 53*2, 24*2 + 150
-	data := float64(sides[0].Bytes() + sides[1].Bytes())
+	data := float64(12 + 353)
 	sortMerge := uint64(math.Ceil(math.Sqrt(0.3 * (1 << 20) * 2 * data)))
 
 	// The build side's bytes all in the first range, so in the first
@@ -142,20 +142,67 @@ func TestEstimate_known_answers(t *testing.T) {
 	var apart [2]Ranges
 	apart[record.Left][0] = 12
 	apart[record.Right][HashRanges-1] = 353
-	for _, c := range []struct {
+	// The same run with its sides swapped, the right the smaller: the same
+	// needs, the build side's ranges being the right's.
+	mirrored := make([]rec, len(recs))
+	for i, r := range recs {
+		r.side = 1 - r.side
+		mirrored[i] = r
+	}
+	swap := func(r [2]Ranges) [2]Ranges { return [2]Ranges{r[1], r[0]} }
+	cases := []struct {
 		name   string
+		recs   []rec
 		ranges [2]Ranges
 		grace  func(p int) float64
 	}{
-		{"the build side in one partition", even, func(p int) float64 { return build + held/float64(p) }},
-		{"the sides in different partitions", apart, func(int) float64 { return held }},
+		{"the build side in one partition", recs, even, func(p int) float64 { return build + held/float64(p) }},
+		{"the sides in different partitions", recs, apart, func(int) float64 { return held }},
 		// No bytes: only empty keys and values, all in the first partition.
-		{"no bytes", [2]Ranges{}, func(int) float64 { return build + held }},
-	} {
+		{"no bytes", recs, [2]Ranges{}, func(int) float64 { return build + held }},
+		{"the right smaller, in one partition", mirrored, swap(even), func(p int) float64 { return build + held/float64(p) }},
+		{"the right smaller, the sides in different partitions", mirrored, swap(apart), func(int) float64 { return held }},
+	}
+	for _, c := range cases {
+		sides, _, shape := sidesOf(c.recs)
 		got := Estimate(&sides, &shape, &c.ranges, workers)
 		want := Needs{SortMerge: sortMerge, Hash: build + held + buffers}
 		for j, p := range Partitions {
 			want.Grace[j] = uint64(math.Ceil(c.grace(p) + buffers))
+		}
+		if got != want {
+			t.Errorf("%s: Estimate = %+v, want %+v", c.name, got, want)
+		}
+	}
+
+	// A tie builds the left: a of 3 bytes and b of none, 57 bytes of blocks,
+	// and a's 4-byte value on the right held; 5 bytes a side, the right's in
+	// the last partition. And a run with no key on both sides holds nothing
+	// of the larger side, which the largest partition is then empty of.
+	tie := append(append(keyed(record.Left, "a", 3), keyed(record.Left, "b", 0)...), keyed(record.Right, "a", 4)...)
+	oneSided := append(append(keyed(record.Left, "a", 1), keyed(record.Left, "", 0)...), keyed(record.Right, "b", 2)...)
+	var tieRanges, oneRanges [2]Ranges
+	tieRanges[record.Left][0], tieRanges[record.Right][HashRanges-1] = 5, 5
+	oneRanges[record.Left][0], oneRanges[record.Right][HashRanges-1] = 2, 3
+	for _, c := range []struct {
+		name           string
+		recs           []rec
+		ranges         [2]Ranges
+		data           float64
+		build, held    float64
+		graceAtLargest float64
+	}{
+		{"a tie", tie, tieRanges, 10, 57 + 4*2 + 53*2, 24 + 4, 57 + 4*2 + 53*2},
+		{"no keys on both sides", oneSided, oneRanges, 5, 28 + 26 + 4 + 53, 0, 28 + 26 + 4 + 53},
+	} {
+		sides, _, shape := sidesOf(c.recs)
+		got := Estimate(&sides, &shape, &c.ranges, workers)
+		want := Needs{
+			SortMerge: uint64(math.Ceil(math.Sqrt(0.3 * (1 << 20) * 2 * c.data))),
+			Hash:      uint64(c.build + c.held + buffers),
+		}
+		for j := range Partitions {
+			want.Grace[j] = uint64(max(c.graceAtLargest, c.held) + buffers)
 		}
 		if got != want {
 			t.Errorf("%s: Estimate = %+v, want %+v", c.name, got, want)
@@ -236,6 +283,9 @@ func TestEstimate_within_the_samples_error(t *testing.T) {
 				exact.HeldRecords += float64(k.records[larger])
 				exact.HeldBytes += float64(k.values[larger])
 			}
+		}
+		if len(heldRecs) == 0 {
+			t.Fatalf("seed %d: no keys on both sides, which leaves the held figures unchecked", seed)
 		}
 		est := TableOf(&sides, &shape)
 
