@@ -34,6 +34,7 @@ import (
 	vennv1 "poc/gen/venn/v1"
 	"poc/internal/buffer"
 	"poc/internal/join"
+	"poc/internal/measure"
 	"poc/internal/mem"
 	"poc/internal/merge"
 	"poc/internal/metrics"
@@ -75,6 +76,7 @@ type Config struct {
 	JoinParallelism  int
 	MaxMatchBytes    int64                // 0 means a worker's share of the budget
 	SpillCodec       spill.Codec          // of run files' blocks; None writes no blocks
+	InstanceID       string               // the sidecar's service.instance.id, for run reports
 	Logger           *slog.Logger         // nil discards
 	Metrics          *metrics.Instruments // nil records nothing
 }
@@ -91,6 +93,8 @@ type Manager struct {
 	cfg  Config
 	log  *slog.Logger
 	inst *metrics.Instruments
+	// sidecar is the sidecar every run report carries. Nothing changes it.
+	sidecar *vennv1.Sidecar
 
 	// wbuf is the write buffer of every spill, and enc its encoder,
 	// reserved for the Manager's life. The pool spills one run at a time,
@@ -125,7 +129,15 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 	if err := pool.Reserve(reserved); err != nil {
 		return nil, fmt.Errorf("reserve the spill write buffer: %w", err)
 	}
-	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, inst: inst, wbuf: spill.AlignedBuffer(size),
+	sidecar := &vennv1.Sidecar{
+		Id:                cfg.InstanceID,
+		MemoryBudgetBytes: uint64(pool.Limit()),
+		DiskLimitBytes:    uint64(disk.Limit()),
+		JoinParallelism:   uint32(cfg.JoinParallelism),
+		MaxRuns:           uint32(cfg.MaxRuns),
+		SpillCodec:        format.Codec.String(),
+	}
+	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, inst: inst, sidecar: sidecar, wbuf: spill.AlignedBuffer(size),
 		format: format, enc: spill.NewEncoder(format), reserved: reserved, runs: map[string]*Run{}}
 	pool.SetSource(m.spillable)
 	return m, nil
@@ -167,7 +179,8 @@ func (m *Manager) Counts() metrics.RunCounts {
 }
 
 // Create creates an OPEN run and returns its ID. It counts the run in
-// venn.run.created, and its deletion counts it in venn.run.ended.
+// venn.run.created and logs "run created", and its deletion counts it in
+// venn.run.ended.
 func (m *Manager) Create() (string, error) {
 	u, err := uuid.NewV7()
 	if err != nil {
@@ -175,10 +188,10 @@ func (m *Manager) Create() (string, error) {
 	}
 	id := u.String()
 	r := &Run{
-		m:     m,
-		id:    id,
-		dir:   filepath.Join(m.cfg.DataDir, "runs", id),
-		attrs: metrics.Run{Algorithm: algorithm},
+		m:   m,
+		id:  id,
+		dir: filepath.Join(m.cfg.DataDir, "runs", id),
+		rec: measure.New(m.inst, metrics.Run{Algorithm: algorithm}, m.sidecar),
 		// Until Create counts it, so that a Delete before then doesn't
 		// count an end the run never had a start for.
 		uncounted: true,
@@ -201,7 +214,8 @@ func (m *Manager) Create() (string, error) {
 	r.mu.Lock()
 	if !r.deleted { // else Close deleted it already, and it is gone
 		r.uncounted = false
-		m.inst.RunCreated(context.Background(), r.attrs)
+		m.inst.RunCreated(context.Background(), r.Attrs())
+		m.log.Info("run created", "venn.run_id", id, "venn.join.algorithm", r.Attrs().Algorithm)
 	}
 	r.mu.Unlock()
 	return id, nil
@@ -268,19 +282,21 @@ const (
 	Failed
 )
 
-// sideTotals counts one side's records.
+// sideTotals counts one side's records: all of them, their bytes, and
+// those with an empty key.
 type sideTotals struct {
-	records, empty uint64
+	measure.Side
+	empty uint64
 }
 
 // Run is one run. It is safe for concurrent use. It is the Spillable the
 // pool spills its records through.
 type Run struct {
-	m     *Manager
-	id    string
-	dir   string
-	attrs metrics.Run
-	buf   *buffer.Buffer
+	m   *Manager
+	id  string
+	dir string
+	rec *measure.Recorder // the run's attributes, report and end metrics
+	buf *buffer.Buffer
 
 	// files is held for reading while a file of the run is written, and for
 	// writing while delete removes the run's directory, so that nothing
@@ -316,7 +332,7 @@ type Run struct {
 }
 
 // Attrs returns the attributes of every metric about the run.
-func (r *Run) Attrs() metrics.Run { return r.attrs }
+func (r *Run) Attrs() metrics.Run { return r.rec.Attrs() }
 
 // WithContext returns a context derived from parent that is also
 // cancelled, with cause ErrAborted, when the run is deleted. The run's
@@ -407,7 +423,7 @@ func (r *Run) ended() {
 	case r.state == Failed || r.classifyBegan:
 		outcome = metrics.Failed
 	}
-	r.m.inst.RunEnded(context.Background(), r.attrs, outcome)
+	r.m.inst.RunEnded(context.Background(), r.Attrs(), outcome)
 }
 
 func (r *Run) isDeleted() bool {
@@ -526,6 +542,7 @@ func (r *Run) BeginIngest() (*Ingest, error) {
 		return nil, err
 	}
 	r.streams++
+	r.rec.StreamBegan()
 	return &Ingest{r: r}, nil
 }
 
@@ -554,7 +571,7 @@ func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64)
 		return records[i].GetKey(), records[i].GetValue()
 	})
 	for _, rec := range records[:n] {
-		in.totals[side].records++
+		in.totals[side].Add(rec.GetKey(), rec.GetValue())
 		if len(rec.GetKey()) == 0 {
 			in.totals[side].empty++
 		}
@@ -591,12 +608,13 @@ func (in *Ingest) Commit() error {
 		return err
 	}
 	for s := range r.totals {
-		r.totals[s].records += in.totals[s].records
+		r.totals[s].Merge(in.totals[s].Side)
 		r.totals[s].empty += in.totals[s].empty
 	}
 	r.committed++
 	r.streams--
 	in.done = true
+	r.rec.StreamEnded()
 	return nil
 }
 
@@ -612,13 +630,14 @@ func (in *Ingest) Abandon() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.streams--
+	r.rec.StreamEnded()
 	if (in.accepted || in.failRun) && r.state == Open {
 		r.state = Failed
 	}
 }
 
-// Seal seals an OPEN run and returns its totals. Sealing a SEALED run
-// returns the same totals.
+// Seal seals an OPEN run and returns its totals and its report. Sealing a
+// SEALED run returns the same totals and report.
 //
 // A run that spilled writes the records it still holds in memory as its
 // last file, and merges files if a Classify couldn't read them all at once.
@@ -656,9 +675,14 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 		r.buf.Unseal()
 		return nil, err
 	}
+	wall := time.Since(start)
+	sides := [2]measure.Side{r.totals[record.Left].Side, r.totals[record.Right].Side}
+	report := r.rec.Sealed(sides, wall)
 	files := r.buf.Files()
 	r.m.log.Info("run sealed",
 		"venn.run_id", r.id,
+		"venn.join.algorithm", r.Attrs().Algorithm,
+		"venn.join.fallback", false,
 		"venn.run_files", len(files),
 		"venn.spills", r.spills.Load(),
 		"venn.merges", merged.Merges,
@@ -668,13 +692,15 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 		"venn.spill_raw_bytes", r.spillRaw.Load(),
 		"venn.spill_file_bytes", r.spillBytes.Load(),
 		"venn.spill_seconds", time.Duration(r.spillNanos.Load()).Seconds(),
-		"venn.seal_seconds", time.Since(start).Seconds(),
+		"venn.seal_seconds", wall.Seconds(),
+		slog.Any(measure.ReportKey, measure.LogValue(report)),
 	)
 	r.state = Sealed
 	r.sealed = &vennv1.SealRunResponse{
-		Left:             &vennv1.SideTotals{Records: r.totals[record.Left].records, EmptyKeyRecords: r.totals[record.Left].empty},
-		Right:            &vennv1.SideTotals{Records: r.totals[record.Right].records, EmptyKeyRecords: r.totals[record.Right].empty},
+		Left:             &vennv1.SideTotals{Records: r.totals[record.Left].Records, EmptyKeyRecords: r.totals[record.Left].empty},
+		Right:            &vennv1.SideTotals{Records: r.totals[record.Right].Records, EmptyKeyRecords: r.totals[record.Right].empty},
 		CommittedIngests: r.committed,
+		Report:           report,
 	}
 	return r.sealed, nil
 }
@@ -715,8 +741,11 @@ func (r *Run) joinOptions(filter join.Filter, totals [2]uint64) join.Options {
 }
 
 // Classify streams the results of a SEALED run to send: the full outer
-// join of its sides. Only one Classify runs at a time. Deleting the run
-// ends it with ErrAborted.
+// join of its sides, in batches, then a message of its own carrying the
+// Classify's report and no results. Workers send their batches
+// concurrently, so the report is sent only once every batch has been. A
+// Classify that fails sends no report. Only one Classify runs at a time.
+// Deleting the run ends it with ErrAborted.
 func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv1.ClassifyResponse) error) (err error) {
 	r.mu.Lock()
 	if err := r.stateErr(Sealed); err != nil {
@@ -729,7 +758,7 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 	}
 	r.classifying = true
 	r.classifyBegan = true
-	totals := [2]uint64{r.totals[record.Left].records, r.totals[record.Right].records}
+	totals := [2]uint64{r.totals[record.Left].Records, r.totals[record.Right].Records}
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -754,8 +783,16 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 	if err != nil {
 		return err
 	}
+	measured := measure.Classify{Wall: time.Since(start), Workers: stats.Workers}
+	report := r.rec.Classified(measured)
+	if err := send(&vennv1.ClassifyResponse{Report: report}); err != nil {
+		return err
+	}
+	r.rec.ClassifyOK(ctx, measured)
 	r.m.log.InfoContext(ctx, "classify finished",
 		"venn.run_id", r.id,
+		"venn.join.algorithm", r.Attrs().Algorithm,
+		"venn.join.fallback", false,
 		"venn.join_files", stats.Files,
 		"venn.join_blocks", stats.Blocks,
 		"venn.join_workers", stats.Workers,
@@ -765,11 +802,12 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 		"venn.join_bytes_read", stats.BytesRead,
 		"venn.join_batches", stats.Batches,
 		"venn.join_streamed_keys", stats.Streamed,
-		"venn.join_seconds", time.Since(start).Seconds(),
+		"venn.join_seconds", measured.Wall.Seconds(),
 		"venn.max_match_bytes", stats.MaxMatch,
 		"venn.pool_peak_bytes", r.m.pool.Peak(),
 		"venn.go_peak_bytes", goPeak(),
 		"venn.disk_peak_bytes", r.m.disk.Peak(),
+		slog.Any(measure.ReportKey, measure.LogValue(report)),
 	)
 	return nil
 }

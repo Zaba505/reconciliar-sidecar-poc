@@ -55,10 +55,19 @@ The sidecar is configured through environment variables. A bad value stops it at
 
 With `VENN_METRICS_EXPORTER=console` the sidecar writes its metrics to stdout as JSON, among the log records. With `otlp` it sends them over OTLP/gRPC to a collector at `localhost:4317`. Either way they are exported once a minute and at shutdown. They follow the [Conventions](proposal/v2/metrics.md#conventions) of proposal v2: names under `venn.`, UCUM units, and histograms with explicit boundaries, one set per unit.
 
-No metric carries a run ID or a setting's value, since either would make a series per run. Every metric about a run carries the run's attributes:
+No metric carries a run ID or a setting's value, since either would make a series per run; the [run report](#the-run-report) carries both. Every metric about a run carries the run's attributes:
 
 - `venn.join.algorithm`: the run's join algorithm. Every run is `sort_merge` for now.
 - `venn.workload`: the client's label for the run. Empty for now.
+
+Histograms recorded once per run, at Seal or at the run's end, also carry two attributes that are final by then:
+
+- `venn.join.fallback`: `true` if the run fell back to another algorithm. Always `false` for now.
+- `venn.run.budget_ratio`: the run's data, the key and value bytes of both sides, over the memory budget: `under_1`, `1_to_10`, `10_to_100` or `over_100`. Each class includes its lower bound, so a run of exactly the budget is `1_to_10`. Compare runs' costs within one class, since a small run's fixed costs weigh more.
+
+Today both such histograms, `venn.run.data` and `venn.run.duration`, are recorded at the run's end; those recorded at Seal come with the data shape.
+
+A run's **end** is the end of its first Classify that ends `OK`, so that a run counts once however often it is classified. A run deleted without one has no end; `venn.run.ended` still counts it.
 
 ### The sidecar's own
 
@@ -75,8 +84,10 @@ No metric carries a run ID or a setting's value, since either would make a serie
 | `venn.run.created` | Counter | `{run}` | Run attributes | At CreateRun |
 | `venn.run.ended` | Counter | `{run}` | Run attributes; `venn.run.outcome`: `classified` (a Classify ended `OK`), `failed` (the run went `FAILED`, or every Classify of it failed), `unclassified` (deleted without a Classify) | Once per run: at DeleteRun, or at shutdown for the runs still there. A run deleted during a Classify is counted when that Classify ends |
 | `venn.errors` | Counter | `{error}` | `rpc.method`, as otelgrpc names it (`venn.v1.Venn/Ingest`); `venn.error.reason`, the `ErrorDetail` reason (`MEMORY_EXHAUSTED`); run attributes when the run is known | Each RPC that ends with an `ErrorDetail` |
+| `venn.run.data` | Histogram | `By` | Run attributes, `venn.join.fallback`, `venn.run.budget_ratio` | At the run's end: the key and value bytes of both sides, the denominator of every cost per GiB |
+| `venn.run.duration` | Histogram | `s` | The same; `venn.phase`: `ingest`, `seal`, `classify` | At the run's end, one per phase: `ingest` from the first Ingest message to the end of the last stream; `seal`, the SealRun that sealed the run; `classify`, its first Classify that ended `OK` |
 
-Histogram boundaries, for the histograms later metrics add:
+Histogram boundaries, one set per unit:
 
 | Unit | Boundaries |
 |---|---|
@@ -91,3 +102,22 @@ Histogram boundaries, for the histograms later metrics add:
 humus v0.16.0 doesn't start OpenTelemetry's runtime instrumentation, so the sidecar does. It exports, among others, `go.memory.used`, `go.memory.limit` (with `GOMEMLIMIT` set), `go.memory.gc.goal`, `go.memory.allocated`, `go.goroutine.count`, `go.processor.limit` and `go.schedule.duration`, the time goroutines waited for a CPU. Read the [platform's metrics](proposal/v2/metrics.md#sidecar-wide-and-what-comes-from-the-platform) beside them: the container's memory, CPU and throttling come from cAdvisor, not from the sidecar.
 
 The API server's RPC metrics, by method and status code, come from otelgrpc, which humus instruments it with. `venn.errors` adds the `ErrorDetail` reason and the run attributes, which those can't carry.
+
+## The run report
+
+Each run's figures, kept together, are returned to the client and logged with the run ID, so that a client can keep them beside the settings or the experiment's arm it ran with ([Run report](proposal/v2/run-report.md)). The messages are in [`venn.proto`](../proto/venn/v1/venn.proto), and every field is optional: a client that doesn't read them can ignore them. Figures the sidecar doesn't gather yet are left unset; today a report carries:
+
+| Report | Field | What it holds |
+|---|---|---|
+| `SealReport` | `data.left`, `data.right` | Each side's `records`, `key_bytes` and `value_bytes`, empty keys included |
+| | `ingest.wall_seconds` | From the first Ingest message to the end of the last stream, committed or not |
+| | `seal.wall_seconds` | The SealRun that sealed the run: writing what a run that spilled still held, and merging its files |
+| | `sidecar` | The sidecar that served the run: `id`, its `service.instance.id`, which is `HOSTNAME`, the pod's name in Kubernetes; `memory_budget_bytes`, `disk_limit_bytes`, `join_parallelism`, `max_runs`, and `spill_codec`, the codec its run files are written with |
+| `ClassifyReport` | `usage.wall_seconds` | From the Classify's start to the end of its join |
+| | `workers` | The join workers it ran, at most `VENN_JOIN_PARALLELISM` |
+
+It goes in three places:
+
+- **`SealRunResponse.report`.** A repeated SealRun of a sealed run returns the same report.
+- **The last `ClassifyResponse`** of every Classify that ends `OK`, not only the first. Workers send their batches concurrently, so the report is a message of its own, sent after every batch, with no results. A Classify that fails sends no report. A client that counts messages should count batches of results instead.
+- **The log.** The "run sealed" and "classify finished" records carry their report as `venn.report`, a JSON object whose keys are the fields' names in `venn.proto`, beside `venn.run_id`, `venn.join.algorithm` and `venn.join.fallback`. Every scalar of each message the report sets is there, zero or not; a message the report doesn't set, an empty map and an empty list are left out. The object is the message's JSON form, which `protojson` reads back: a count above 2^63 − 1 is written as a decimal string, and a NaN or an infinity as `"NaN"`, `"Infinity"` or `"-Infinity"`, as `protojson` writes them. A new "run created" record carries `venn.run_id` and `venn.join.algorithm`. The records keep the fields they had before reports.

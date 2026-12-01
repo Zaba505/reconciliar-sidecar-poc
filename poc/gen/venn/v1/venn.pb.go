@@ -577,8 +577,11 @@ type SealRunResponse struct {
 	Left             *SideTotals            `protobuf:"bytes,1,opt,name=left,proto3" json:"left,omitempty"`
 	Right            *SideTotals            `protobuf:"bytes,2,opt,name=right,proto3" json:"right,omitempty"`
 	CommittedIngests uint32                 `protobuf:"varint,3,opt,name=committed_ingests,json=committedIngests,proto3" json:"committed_ingests,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The run's figures. A repeated SealRun of a sealed run returns the same
+	// report.
+	Report        *SealReport `protobuf:"bytes,6,opt,name=report,proto3" json:"report,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SealRunResponse) Reset() {
@@ -630,6 +633,13 @@ func (x *SealRunResponse) GetCommittedIngests() uint32 {
 		return x.CommittedIngests
 	}
 	return 0
+}
+
+func (x *SealRunResponse) GetReport() *SealReport {
+	if x != nil {
+		return x.Report
+	}
+	return nil
 }
 
 type SideTotals struct {
@@ -737,10 +747,13 @@ func (x *ClassifyRequest) GetRegions() []Region {
 	return nil
 }
 
-// A batch of results, about 1 MiB.
+// A batch of results, about 1 MiB, or the report that ends the stream.
 type ClassifyResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Results       []*ClassifyResult      `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Results []*ClassifyResult      `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
+	// Set only on the last message of a Classify that ends OK, which carries
+	// no results. A Classify that fails sends no report.
+	Report        *ClassifyReport `protobuf:"bytes,2,opt,name=report,proto3" json:"report,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -778,6 +791,13 @@ func (*ClassifyResponse) Descriptor() ([]byte, []int) {
 func (x *ClassifyResponse) GetResults() []*ClassifyResult {
 	if x != nil {
 		return x.Results
+	}
+	return nil
+}
+
+func (x *ClassifyResponse) GetReport() *ClassifyReport {
+	if x != nil {
+		return x.Report
 	}
 	return nil
 }
@@ -944,6 +964,823 @@ func (x *Match) GetRight() [][]byte {
 	return nil
 }
 
+type SealReport struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Data  *DataShape             `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	// The memory each algorithm would need for this run, estimated from its
+	// data shape. Keys: "sort_merge" (the budget a full-speed join needs),
+	// "hash", "grace_64", "grace_256", "grace_1024".
+	NeedBytes map[string]uint64 `protobuf:"bytes,2,rep,name=need_bytes,json=needBytes,proto3" json:"need_bytes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	Ingest    *Usage            `protobuf:"bytes,3,opt,name=ingest,proto3" json:"ingest,omitempty"`
+	Seal      *Usage            `protobuf:"bytes,4,opt,name=seal,proto3" json:"seal,omitempty"`
+	Sidecar   *Sidecar          `protobuf:"bytes,5,opt,name=sidecar,proto3" json:"sidecar,omitempty"`
+	// The algorithm's own figures, such as "sort_merge.sort_seconds" or
+	// "hash.need_bytes", the probe pass's measure.
+	Diagnostics   map[string]float64 `protobuf:"bytes,6,rep,name=diagnostics,proto3" json:"diagnostics,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"fixed64,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SealReport) Reset() {
+	*x = SealReport{}
+	mi := &file_venn_v1_venn_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SealReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SealReport) ProtoMessage() {}
+
+func (x *SealReport) ProtoReflect() protoreflect.Message {
+	mi := &file_venn_v1_venn_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SealReport.ProtoReflect.Descriptor instead.
+func (*SealReport) Descriptor() ([]byte, []int) {
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *SealReport) GetData() *DataShape {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *SealReport) GetNeedBytes() map[string]uint64 {
+	if x != nil {
+		return x.NeedBytes
+	}
+	return nil
+}
+
+func (x *SealReport) GetIngest() *Usage {
+	if x != nil {
+		return x.Ingest
+	}
+	return nil
+}
+
+func (x *SealReport) GetSeal() *Usage {
+	if x != nil {
+		return x.Seal
+	}
+	return nil
+}
+
+func (x *SealReport) GetSidecar() *Sidecar {
+	if x != nil {
+		return x.Sidecar
+	}
+	return nil
+}
+
+func (x *SealReport) GetDiagnostics() map[string]float64 {
+	if x != nil {
+		return x.Diagnostics
+	}
+	return nil
+}
+
+type ClassifyReport struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Counted before the request's region filter, so they don't depend on it.
+	Results *ResultTotals `protobuf:"bytes,1,opt,name=results,proto3" json:"results,omitempty"`
+	Usage   *Usage        `protobuf:"bytes,2,opt,name=usage,proto3" json:"usage,omitempty"`
+	Workers uint32        `protobuf:"varint,3,opt,name=workers,proto3" json:"workers,omitempty"`
+	// The memory the Classify was granted, over what it wanted.
+	MemoryGranted float64            `protobuf:"fixed64,4,opt,name=memory_granted,json=memoryGranted,proto3" json:"memory_granted,omitempty"`
+	Diagnostics   map[string]float64 `protobuf:"bytes,5,rep,name=diagnostics,proto3" json:"diagnostics,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"fixed64,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClassifyReport) Reset() {
+	*x = ClassifyReport{}
+	mi := &file_venn_v1_venn_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClassifyReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClassifyReport) ProtoMessage() {}
+
+func (x *ClassifyReport) ProtoReflect() protoreflect.Message {
+	mi := &file_venn_v1_venn_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClassifyReport.ProtoReflect.Descriptor instead.
+func (*ClassifyReport) Descriptor() ([]byte, []int) {
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *ClassifyReport) GetResults() *ResultTotals {
+	if x != nil {
+		return x.Results
+	}
+	return nil
+}
+
+func (x *ClassifyReport) GetUsage() *Usage {
+	if x != nil {
+		return x.Usage
+	}
+	return nil
+}
+
+func (x *ClassifyReport) GetWorkers() uint32 {
+	if x != nil {
+		return x.Workers
+	}
+	return 0
+}
+
+func (x *ClassifyReport) GetMemoryGranted() float64 {
+	if x != nil {
+		return x.MemoryGranted
+	}
+	return 0
+}
+
+func (x *ClassifyReport) GetDiagnostics() map[string]float64 {
+	if x != nil {
+		return x.Diagnostics
+	}
+	return nil
+}
+
+// The sidecar that served the run, and what it was configured with.
+type Sidecar struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Its instance ID, the same as its telemetry's service.instance.id: the
+	// pod's name where it has one.
+	Id                string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	MemoryBudgetBytes uint64 `protobuf:"varint,2,opt,name=memory_budget_bytes,json=memoryBudgetBytes,proto3" json:"memory_budget_bytes,omitempty"`
+	DiskLimitBytes    uint64 `protobuf:"varint,3,opt,name=disk_limit_bytes,json=diskLimitBytes,proto3" json:"disk_limit_bytes,omitempty"`
+	JoinParallelism   uint32 `protobuf:"varint,4,opt,name=join_parallelism,json=joinParallelism,proto3" json:"join_parallelism,omitempty"`
+	MaxRuns           uint32 `protobuf:"varint,5,opt,name=max_runs,json=maxRuns,proto3" json:"max_runs,omitempty"`
+	SpillCodec        string `protobuf:"bytes,6,opt,name=spill_codec,json=spillCodec,proto3" json:"spill_codec,omitempty"`
+	// The data directory's file system, such as "nfs" or "xfs", and whether
+	// it accepts direct writes.
+	DataDirFsType   string `protobuf:"bytes,7,opt,name=data_dir_fs_type,json=dataDirFsType,proto3" json:"data_dir_fs_type,omitempty"`
+	DataDirDirectIo bool   `protobuf:"varint,8,opt,name=data_dir_direct_io,json=dataDirDirectIo,proto3" json:"data_dir_direct_io,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *Sidecar) Reset() {
+	*x = Sidecar{}
+	mi := &file_venn_v1_venn_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Sidecar) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Sidecar) ProtoMessage() {}
+
+func (x *Sidecar) ProtoReflect() protoreflect.Message {
+	mi := &file_venn_v1_venn_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Sidecar.ProtoReflect.Descriptor instead.
+func (*Sidecar) Descriptor() ([]byte, []int) {
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *Sidecar) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *Sidecar) GetMemoryBudgetBytes() uint64 {
+	if x != nil {
+		return x.MemoryBudgetBytes
+	}
+	return 0
+}
+
+func (x *Sidecar) GetDiskLimitBytes() uint64 {
+	if x != nil {
+		return x.DiskLimitBytes
+	}
+	return 0
+}
+
+func (x *Sidecar) GetJoinParallelism() uint32 {
+	if x != nil {
+		return x.JoinParallelism
+	}
+	return 0
+}
+
+func (x *Sidecar) GetMaxRuns() uint32 {
+	if x != nil {
+		return x.MaxRuns
+	}
+	return 0
+}
+
+func (x *Sidecar) GetSpillCodec() string {
+	if x != nil {
+		return x.SpillCodec
+	}
+	return ""
+}
+
+func (x *Sidecar) GetDataDirFsType() string {
+	if x != nil {
+		return x.DataDirFsType
+	}
+	return ""
+}
+
+func (x *Sidecar) GetDataDirDirectIo() bool {
+	if x != nil {
+		return x.DataDirDirectIo
+	}
+	return false
+}
+
+type DataShape struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Left  *SideShape             `protobuf:"bytes,1,opt,name=left,proto3" json:"left,omitempty"`
+	Right *SideShape             `protobuf:"bytes,2,opt,name=right,proto3" json:"right,omitempty"`
+	// Distinct non-empty keys, estimated from a sample of 1,024 keys.
+	KeysLeftOnly         uint64 `protobuf:"varint,3,opt,name=keys_left_only,json=keysLeftOnly,proto3" json:"keys_left_only,omitempty"`
+	KeysRightOnly        uint64 `protobuf:"varint,4,opt,name=keys_right_only,json=keysRightOnly,proto3" json:"keys_right_only,omitempty"`
+	KeysBoth             uint64 `protobuf:"varint,5,opt,name=keys_both,json=keysBoth,proto3" json:"keys_both,omitempty"`
+	Streams              uint32 `protobuf:"varint,6,opt,name=streams,proto3" json:"streams,omitempty"`
+	StreamsMaxConcurrent uint32 `protobuf:"varint,7,opt,name=streams_max_concurrent,json=streamsMaxConcurrent,proto3" json:"streams_max_concurrent,omitempty"`
+	// The share of bytes that arrived while both sides were arriving.
+	SidesOverlap  float64 `protobuf:"fixed64,8,opt,name=sides_overlap,json=sidesOverlap,proto3" json:"sides_overlap,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DataShape) Reset() {
+	*x = DataShape{}
+	mi := &file_venn_v1_venn_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DataShape) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DataShape) ProtoMessage() {}
+
+func (x *DataShape) ProtoReflect() protoreflect.Message {
+	mi := &file_venn_v1_venn_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DataShape.ProtoReflect.Descriptor instead.
+func (*DataShape) Descriptor() ([]byte, []int) {
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *DataShape) GetLeft() *SideShape {
+	if x != nil {
+		return x.Left
+	}
+	return nil
+}
+
+func (x *DataShape) GetRight() *SideShape {
+	if x != nil {
+		return x.Right
+	}
+	return nil
+}
+
+func (x *DataShape) GetKeysLeftOnly() uint64 {
+	if x != nil {
+		return x.KeysLeftOnly
+	}
+	return 0
+}
+
+func (x *DataShape) GetKeysRightOnly() uint64 {
+	if x != nil {
+		return x.KeysRightOnly
+	}
+	return 0
+}
+
+func (x *DataShape) GetKeysBoth() uint64 {
+	if x != nil {
+		return x.KeysBoth
+	}
+	return 0
+}
+
+func (x *DataShape) GetStreams() uint32 {
+	if x != nil {
+		return x.Streams
+	}
+	return 0
+}
+
+func (x *DataShape) GetStreamsMaxConcurrent() uint32 {
+	if x != nil {
+		return x.StreamsMaxConcurrent
+	}
+	return 0
+}
+
+func (x *DataShape) GetSidesOverlap() float64 {
+	if x != nil {
+		return x.SidesOverlap
+	}
+	return 0
+}
+
+type SideShape struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Records    uint64                 `protobuf:"varint,1,opt,name=records,proto3" json:"records,omitempty"`
+	KeyBytes   uint64                 `protobuf:"varint,2,opt,name=key_bytes,json=keyBytes,proto3" json:"key_bytes,omitempty"`
+	ValueBytes uint64                 `protobuf:"varint,3,opt,name=value_bytes,json=valueBytes,proto3" json:"value_bytes,omitempty"`
+	// Records per non-empty key, from the sample.
+	RecordsPerKeyMean float64 `protobuf:"fixed64,4,opt,name=records_per_key_mean,json=recordsPerKeyMean,proto3" json:"records_per_key_mean,omitempty"`
+	RecordsPerKeyMax  uint64  `protobuf:"varint,5,opt,name=records_per_key_max,json=recordsPerKeyMax,proto3" json:"records_per_key_max,omitempty"`
+	// Records whose key sorted before the previous key on its stream.
+	OrderBreaks uint64 `protobuf:"varint,6,opt,name=order_breaks,json=orderBreaks,proto3" json:"order_breaks,omitempty"`
+	// Values per log2 size class: element i counts values of 2^(i-1) up to
+	// 2^i - 1 bytes, and element 0 empty values.
+	ValueSizes []uint64 `protobuf:"varint,7,rep,packed,name=value_sizes,json=valueSizes,proto3" json:"value_sizes,omitempty"`
+	// Keys per log2 size class, in the same classes.
+	KeySizes []uint64 `protobuf:"varint,8,rep,packed,name=key_sizes,json=keySizes,proto3" json:"key_sizes,omitempty"`
+	// The largest partition's bytes over the mean, at 64, 256 and 1,024.
+	PartitionSkew []float64 `protobuf:"fixed64,9,rep,packed,name=partition_skew,json=partitionSkew,proto3" json:"partition_skew,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SideShape) Reset() {
+	*x = SideShape{}
+	mi := &file_venn_v1_venn_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SideShape) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SideShape) ProtoMessage() {}
+
+func (x *SideShape) ProtoReflect() protoreflect.Message {
+	mi := &file_venn_v1_venn_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SideShape.ProtoReflect.Descriptor instead.
+func (*SideShape) Descriptor() ([]byte, []int) {
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *SideShape) GetRecords() uint64 {
+	if x != nil {
+		return x.Records
+	}
+	return 0
+}
+
+func (x *SideShape) GetKeyBytes() uint64 {
+	if x != nil {
+		return x.KeyBytes
+	}
+	return 0
+}
+
+func (x *SideShape) GetValueBytes() uint64 {
+	if x != nil {
+		return x.ValueBytes
+	}
+	return 0
+}
+
+func (x *SideShape) GetRecordsPerKeyMean() float64 {
+	if x != nil {
+		return x.RecordsPerKeyMean
+	}
+	return 0
+}
+
+func (x *SideShape) GetRecordsPerKeyMax() uint64 {
+	if x != nil {
+		return x.RecordsPerKeyMax
+	}
+	return 0
+}
+
+func (x *SideShape) GetOrderBreaks() uint64 {
+	if x != nil {
+		return x.OrderBreaks
+	}
+	return 0
+}
+
+func (x *SideShape) GetValueSizes() []uint64 {
+	if x != nil {
+		return x.ValueSizes
+	}
+	return nil
+}
+
+func (x *SideShape) GetKeySizes() []uint64 {
+	if x != nil {
+		return x.KeySizes
+	}
+	return nil
+}
+
+func (x *SideShape) GetPartitionSkew() []float64 {
+	if x != nil {
+		return x.PartitionSkew
+	}
+	return nil
+}
+
+type ResultTotals struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Matches           uint64                 `protobuf:"varint,1,opt,name=matches,proto3" json:"matches,omitempty"`
+	LargestMatchBytes uint64                 `protobuf:"varint,2,opt,name=largest_match_bytes,json=largestMatchBytes,proto3" json:"largest_match_bytes,omitempty"`
+	LeftOnly          *RegionTotals          `protobuf:"bytes,3,opt,name=left_only,json=leftOnly,proto3" json:"left_only,omitempty"`
+	RightOnly         *RegionTotals          `protobuf:"bytes,4,opt,name=right_only,json=rightOnly,proto3" json:"right_only,omitempty"`
+	// The values of each side in Matches.
+	BothLeft      *RegionTotals `protobuf:"bytes,5,opt,name=both_left,json=bothLeft,proto3" json:"both_left,omitempty"`
+	BothRight     *RegionTotals `protobuf:"bytes,6,opt,name=both_right,json=bothRight,proto3" json:"both_right,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResultTotals) Reset() {
+	*x = ResultTotals{}
+	mi := &file_venn_v1_venn_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResultTotals) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResultTotals) ProtoMessage() {}
+
+func (x *ResultTotals) ProtoReflect() protoreflect.Message {
+	mi := &file_venn_v1_venn_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResultTotals.ProtoReflect.Descriptor instead.
+func (*ResultTotals) Descriptor() ([]byte, []int) {
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *ResultTotals) GetMatches() uint64 {
+	if x != nil {
+		return x.Matches
+	}
+	return 0
+}
+
+func (x *ResultTotals) GetLargestMatchBytes() uint64 {
+	if x != nil {
+		return x.LargestMatchBytes
+	}
+	return 0
+}
+
+func (x *ResultTotals) GetLeftOnly() *RegionTotals {
+	if x != nil {
+		return x.LeftOnly
+	}
+	return nil
+}
+
+func (x *ResultTotals) GetRightOnly() *RegionTotals {
+	if x != nil {
+		return x.RightOnly
+	}
+	return nil
+}
+
+func (x *ResultTotals) GetBothLeft() *RegionTotals {
+	if x != nil {
+		return x.BothLeft
+	}
+	return nil
+}
+
+func (x *ResultTotals) GetBothRight() *RegionTotals {
+	if x != nil {
+		return x.BothRight
+	}
+	return nil
+}
+
+type RegionTotals struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Records       uint64                 `protobuf:"varint,1,opt,name=records,proto3" json:"records,omitempty"`
+	ValueBytes    uint64                 `protobuf:"varint,2,opt,name=value_bytes,json=valueBytes,proto3" json:"value_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RegionTotals) Reset() {
+	*x = RegionTotals{}
+	mi := &file_venn_v1_venn_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RegionTotals) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RegionTotals) ProtoMessage() {}
+
+func (x *RegionTotals) ProtoReflect() protoreflect.Message {
+	mi := &file_venn_v1_venn_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RegionTotals.ProtoReflect.Descriptor instead.
+func (*RegionTotals) Descriptor() ([]byte, []int) {
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *RegionTotals) GetRecords() uint64 {
+	if x != nil {
+		return x.Records
+	}
+	return 0
+}
+
+func (x *RegionTotals) GetValueBytes() uint64 {
+	if x != nil {
+		return x.ValueBytes
+	}
+	return 0
+}
+
+// What one phase of a run used.
+type Usage struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	WallSeconds float64                `protobuf:"fixed64,1,opt,name=wall_seconds,json=wallSeconds,proto3" json:"wall_seconds,omitempty"`
+	// Seconds by activity: "compute", "disk_read", "disk_write", "codec",
+	// "client", "memory_wait_own_spill", "memory_wait_other_spill", "queue".
+	// Their sum over wall_seconds is the parallelism the phase got.
+	Seconds      map[string]float64 `protobuf:"bytes,2,rep,name=seconds,proto3" json:"seconds,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"fixed64,2,opt,name=value"`
+	Read         *IoTotals          `protobuf:"bytes,3,opt,name=read,proto3" json:"read,omitempty"`
+	Write        *IoTotals          `protobuf:"bytes,4,opt,name=write,proto3" json:"write,omitempty"`
+	FilesCreated uint32             `protobuf:"varint,5,opt,name=files_created,json=filesCreated,proto3" json:"files_created,omitempty"`
+	// Spills of this run, and spills of other runs its reservations caused.
+	Spills       uint32 `protobuf:"varint,6,opt,name=spills,proto3" json:"spills,omitempty"`
+	SpillsCaused uint32 `protobuf:"varint,7,opt,name=spills_caused,json=spillsCaused,proto3" json:"spills_caused,omitempty"`
+	// The run's own reservations and files, at their most.
+	MemoryPeakBytes uint64 `protobuf:"varint,8,opt,name=memory_peak_bytes,json=memoryPeakBytes,proto3" json:"memory_peak_bytes,omitempty"`
+	DiskPeakBytes   uint64 `protobuf:"varint,9,opt,name=disk_peak_bytes,json=diskPeakBytes,proto3" json:"disk_peak_bytes,omitempty"`
+	// Other runs active, on average, weighted by time.
+	Concurrency   float64 `protobuf:"fixed64,10,opt,name=concurrency,proto3" json:"concurrency,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Usage) Reset() {
+	*x = Usage{}
+	mi := &file_venn_v1_venn_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Usage) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Usage) ProtoMessage() {}
+
+func (x *Usage) ProtoReflect() protoreflect.Message {
+	mi := &file_venn_v1_venn_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Usage.ProtoReflect.Descriptor instead.
+func (*Usage) Descriptor() ([]byte, []int) {
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *Usage) GetWallSeconds() float64 {
+	if x != nil {
+		return x.WallSeconds
+	}
+	return 0
+}
+
+func (x *Usage) GetSeconds() map[string]float64 {
+	if x != nil {
+		return x.Seconds
+	}
+	return nil
+}
+
+func (x *Usage) GetRead() *IoTotals {
+	if x != nil {
+		return x.Read
+	}
+	return nil
+}
+
+func (x *Usage) GetWrite() *IoTotals {
+	if x != nil {
+		return x.Write
+	}
+	return nil
+}
+
+func (x *Usage) GetFilesCreated() uint32 {
+	if x != nil {
+		return x.FilesCreated
+	}
+	return 0
+}
+
+func (x *Usage) GetSpills() uint32 {
+	if x != nil {
+		return x.Spills
+	}
+	return 0
+}
+
+func (x *Usage) GetSpillsCaused() uint32 {
+	if x != nil {
+		return x.SpillsCaused
+	}
+	return 0
+}
+
+func (x *Usage) GetMemoryPeakBytes() uint64 {
+	if x != nil {
+		return x.MemoryPeakBytes
+	}
+	return 0
+}
+
+func (x *Usage) GetDiskPeakBytes() uint64 {
+	if x != nil {
+		return x.DiskPeakBytes
+	}
+	return 0
+}
+
+func (x *Usage) GetConcurrency() float64 {
+	if x != nil {
+		return x.Concurrency
+	}
+	return 0
+}
+
+type IoTotals struct {
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	Bytes                uint64                 `protobuf:"varint,1,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	Operations           uint64                 `protobuf:"varint,2,opt,name=operations,proto3" json:"operations,omitempty"`
+	SequentialOperations uint64                 `protobuf:"varint,3,opt,name=sequential_operations,json=sequentialOperations,proto3" json:"sequential_operations,omitempty"`
+	// Time inside the calls.
+	Seconds       float64 `protobuf:"fixed64,4,opt,name=seconds,proto3" json:"seconds,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *IoTotals) Reset() {
+	*x = IoTotals{}
+	mi := &file_venn_v1_venn_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IoTotals) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IoTotals) ProtoMessage() {}
+
+func (x *IoTotals) ProtoReflect() protoreflect.Message {
+	mi := &file_venn_v1_venn_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IoTotals.ProtoReflect.Descriptor instead.
+func (*IoTotals) Descriptor() ([]byte, []int) {
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *IoTotals) GetBytes() uint64 {
+	if x != nil {
+		return x.Bytes
+	}
+	return 0
+}
+
+func (x *IoTotals) GetOperations() uint64 {
+	if x != nil {
+		return x.Operations
+	}
+	return 0
+}
+
+func (x *IoTotals) GetSequentialOperations() uint64 {
+	if x != nil {
+		return x.SequentialOperations
+	}
+	return 0
+}
+
+func (x *IoTotals) GetSeconds() float64 {
+	if x != nil {
+		return x.Seconds
+	}
+	return 0
+}
+
 type DeleteRunRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RunId         *RunId                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
@@ -953,7 +1790,7 @@ type DeleteRunRequest struct {
 
 func (x *DeleteRunRequest) Reset() {
 	*x = DeleteRunRequest{}
-	mi := &file_venn_v1_venn_proto_msgTypes[14]
+	mi := &file_venn_v1_venn_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -965,7 +1802,7 @@ func (x *DeleteRunRequest) String() string {
 func (*DeleteRunRequest) ProtoMessage() {}
 
 func (x *DeleteRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[14]
+	mi := &file_venn_v1_venn_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -978,7 +1815,7 @@ func (x *DeleteRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRunRequest.ProtoReflect.Descriptor instead.
 func (*DeleteRunRequest) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{14}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *DeleteRunRequest) GetRunId() *RunId {
@@ -996,7 +1833,7 @@ type DeleteRunResponse struct {
 
 func (x *DeleteRunResponse) Reset() {
 	*x = DeleteRunResponse{}
-	mi := &file_venn_v1_venn_proto_msgTypes[15]
+	mi := &file_venn_v1_venn_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1008,7 +1845,7 @@ func (x *DeleteRunResponse) String() string {
 func (*DeleteRunResponse) ProtoMessage() {}
 
 func (x *DeleteRunResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[15]
+	mi := &file_venn_v1_venn_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1021,7 +1858,7 @@ func (x *DeleteRunResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRunResponse.ProtoReflect.Descriptor instead.
 func (*DeleteRunResponse) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{15}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{24}
 }
 
 type ErrorDetail struct {
@@ -1035,7 +1872,7 @@ type ErrorDetail struct {
 
 func (x *ErrorDetail) Reset() {
 	*x = ErrorDetail{}
-	mi := &file_venn_v1_venn_proto_msgTypes[16]
+	mi := &file_venn_v1_venn_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1047,7 +1884,7 @@ func (x *ErrorDetail) String() string {
 func (*ErrorDetail) ProtoMessage() {}
 
 func (x *ErrorDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[16]
+	mi := &file_venn_v1_venn_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1060,7 +1897,7 @@ func (x *ErrorDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ErrorDetail.ProtoReflect.Descriptor instead.
 func (*ErrorDetail) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{16}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *ErrorDetail) GetReason() ErrorReason {
@@ -1095,7 +1932,7 @@ type HotKey struct {
 
 func (x *HotKey) Reset() {
 	*x = HotKey{}
-	mi := &file_venn_v1_venn_proto_msgTypes[17]
+	mi := &file_venn_v1_venn_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1107,7 +1944,7 @@ func (x *HotKey) String() string {
 func (*HotKey) ProtoMessage() {}
 
 func (x *HotKey) ProtoReflect() protoreflect.Message {
-	mi := &file_venn_v1_venn_proto_msgTypes[17]
+	mi := &file_venn_v1_venn_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1120,7 +1957,7 @@ func (x *HotKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HotKey.ProtoReflect.Descriptor instead.
 func (*HotKey) Descriptor() ([]byte, []int) {
-	return file_venn_v1_venn_proto_rawDescGZIP(), []int{17}
+	return file_venn_v1_venn_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *HotKey) GetKey() []byte {
@@ -1166,20 +2003,22 @@ const file_venn_v1_venn_proto_rawDesc = "" +
 	"\x05batch\"\x10\n" +
 	"\x0eIngestResponse\"7\n" +
 	"\x0eSealRunRequest\x12%\n" +
-	"\x06run_id\x18\x01 \x01(\v2\x0e.venn.v1.RunIdR\x05runId\"\x92\x01\n" +
+	"\x06run_id\x18\x01 \x01(\v2\x0e.venn.v1.RunIdR\x05runId\"\xbf\x01\n" +
 	"\x0fSealRunResponse\x12'\n" +
 	"\x04left\x18\x01 \x01(\v2\x13.venn.v1.SideTotalsR\x04left\x12)\n" +
 	"\x05right\x18\x02 \x01(\v2\x13.venn.v1.SideTotalsR\x05right\x12+\n" +
-	"\x11committed_ingests\x18\x03 \x01(\rR\x10committedIngests\"R\n" +
+	"\x11committed_ingests\x18\x03 \x01(\rR\x10committedIngests\x12+\n" +
+	"\x06report\x18\x06 \x01(\v2\x13.venn.v1.SealReportR\x06report\"R\n" +
 	"\n" +
 	"SideTotals\x12\x18\n" +
 	"\arecords\x18\x01 \x01(\x04R\arecords\x12*\n" +
 	"\x11empty_key_records\x18\x02 \x01(\x04R\x0femptyKeyRecords\"c\n" +
 	"\x0fClassifyRequest\x12%\n" +
 	"\x06run_id\x18\x01 \x01(\v2\x0e.venn.v1.RunIdR\x05runId\x12)\n" +
-	"\aregions\x18\x02 \x03(\x0e2\x0f.venn.v1.RegionR\aregions\"E\n" +
+	"\aregions\x18\x02 \x03(\x0e2\x0f.venn.v1.RegionR\aregions\"v\n" +
 	"\x10ClassifyResponse\x121\n" +
-	"\aresults\x18\x01 \x03(\v2\x17.venn.v1.ClassifyResultR\aresults\"\xa2\x01\n" +
+	"\aresults\x18\x01 \x03(\v2\x17.venn.v1.ClassifyResultR\aresults\x12/\n" +
+	"\x06report\x18\x02 \x01(\v2\x17.venn.v1.ClassifyReportR\x06report\"\xa2\x01\n" +
 	"\x0eClassifyResult\x12.\n" +
 	"\tleft_only\x18\x01 \x01(\v2\x0f.venn.v1.RecordH\x00R\bleftOnly\x120\n" +
 	"\n" +
@@ -1189,7 +2028,97 @@ const file_venn_v1_venn_proto_rawDesc = "" +
 	"\x05Match\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x12\n" +
 	"\x04left\x18\x02 \x03(\fR\x04left\x12\x14\n" +
-	"\x05right\x18\x03 \x03(\fR\x05right\"9\n" +
+	"\x05right\x18\x03 \x03(\fR\x05right\"\xb5\x03\n" +
+	"\n" +
+	"SealReport\x12&\n" +
+	"\x04data\x18\x01 \x01(\v2\x12.venn.v1.DataShapeR\x04data\x12A\n" +
+	"\n" +
+	"need_bytes\x18\x02 \x03(\v2\".venn.v1.SealReport.NeedBytesEntryR\tneedBytes\x12&\n" +
+	"\x06ingest\x18\x03 \x01(\v2\x0e.venn.v1.UsageR\x06ingest\x12\"\n" +
+	"\x04seal\x18\x04 \x01(\v2\x0e.venn.v1.UsageR\x04seal\x12*\n" +
+	"\asidecar\x18\x05 \x01(\v2\x10.venn.v1.SidecarR\asidecar\x12F\n" +
+	"\vdiagnostics\x18\x06 \x03(\v2$.venn.v1.SealReport.DiagnosticsEntryR\vdiagnostics\x1a<\n" +
+	"\x0eNeedBytesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\x1a>\n" +
+	"\x10DiagnosticsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x01R\x05value:\x028\x01\"\xb4\x02\n" +
+	"\x0eClassifyReport\x12/\n" +
+	"\aresults\x18\x01 \x01(\v2\x15.venn.v1.ResultTotalsR\aresults\x12$\n" +
+	"\x05usage\x18\x02 \x01(\v2\x0e.venn.v1.UsageR\x05usage\x12\x18\n" +
+	"\aworkers\x18\x03 \x01(\rR\aworkers\x12%\n" +
+	"\x0ememory_granted\x18\x04 \x01(\x01R\rmemoryGranted\x12J\n" +
+	"\vdiagnostics\x18\x05 \x03(\v2(.venn.v1.ClassifyReport.DiagnosticsEntryR\vdiagnostics\x1a>\n" +
+	"\x10DiagnosticsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x01R\x05value:\x028\x01\"\xb0\x02\n" +
+	"\aSidecar\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12.\n" +
+	"\x13memory_budget_bytes\x18\x02 \x01(\x04R\x11memoryBudgetBytes\x12(\n" +
+	"\x10disk_limit_bytes\x18\x03 \x01(\x04R\x0ediskLimitBytes\x12)\n" +
+	"\x10join_parallelism\x18\x04 \x01(\rR\x0fjoinParallelism\x12\x19\n" +
+	"\bmax_runs\x18\x05 \x01(\rR\amaxRuns\x12\x1f\n" +
+	"\vspill_codec\x18\x06 \x01(\tR\n" +
+	"spillCodec\x12'\n" +
+	"\x10data_dir_fs_type\x18\a \x01(\tR\rdataDirFsType\x12+\n" +
+	"\x12data_dir_direct_io\x18\b \x01(\bR\x0fdataDirDirectIo\"\xbd\x02\n" +
+	"\tDataShape\x12&\n" +
+	"\x04left\x18\x01 \x01(\v2\x12.venn.v1.SideShapeR\x04left\x12(\n" +
+	"\x05right\x18\x02 \x01(\v2\x12.venn.v1.SideShapeR\x05right\x12$\n" +
+	"\x0ekeys_left_only\x18\x03 \x01(\x04R\fkeysLeftOnly\x12&\n" +
+	"\x0fkeys_right_only\x18\x04 \x01(\x04R\rkeysRightOnly\x12\x1b\n" +
+	"\tkeys_both\x18\x05 \x01(\x04R\bkeysBoth\x12\x18\n" +
+	"\astreams\x18\x06 \x01(\rR\astreams\x124\n" +
+	"\x16streams_max_concurrent\x18\a \x01(\rR\x14streamsMaxConcurrent\x12#\n" +
+	"\rsides_overlap\x18\b \x01(\x01R\fsidesOverlap\"\xcb\x02\n" +
+	"\tSideShape\x12\x18\n" +
+	"\arecords\x18\x01 \x01(\x04R\arecords\x12\x1b\n" +
+	"\tkey_bytes\x18\x02 \x01(\x04R\bkeyBytes\x12\x1f\n" +
+	"\vvalue_bytes\x18\x03 \x01(\x04R\n" +
+	"valueBytes\x12/\n" +
+	"\x14records_per_key_mean\x18\x04 \x01(\x01R\x11recordsPerKeyMean\x12-\n" +
+	"\x13records_per_key_max\x18\x05 \x01(\x04R\x10recordsPerKeyMax\x12!\n" +
+	"\forder_breaks\x18\x06 \x01(\x04R\vorderBreaks\x12\x1f\n" +
+	"\vvalue_sizes\x18\a \x03(\x04R\n" +
+	"valueSizes\x12\x1b\n" +
+	"\tkey_sizes\x18\b \x03(\x04R\bkeySizes\x12%\n" +
+	"\x0epartition_skew\x18\t \x03(\x01R\rpartitionSkew\"\xac\x02\n" +
+	"\fResultTotals\x12\x18\n" +
+	"\amatches\x18\x01 \x01(\x04R\amatches\x12.\n" +
+	"\x13largest_match_bytes\x18\x02 \x01(\x04R\x11largestMatchBytes\x122\n" +
+	"\tleft_only\x18\x03 \x01(\v2\x15.venn.v1.RegionTotalsR\bleftOnly\x124\n" +
+	"\n" +
+	"right_only\x18\x04 \x01(\v2\x15.venn.v1.RegionTotalsR\trightOnly\x122\n" +
+	"\tboth_left\x18\x05 \x01(\v2\x15.venn.v1.RegionTotalsR\bbothLeft\x124\n" +
+	"\n" +
+	"both_right\x18\x06 \x01(\v2\x15.venn.v1.RegionTotalsR\tbothRight\"I\n" +
+	"\fRegionTotals\x12\x18\n" +
+	"\arecords\x18\x01 \x01(\x04R\arecords\x12\x1f\n" +
+	"\vvalue_bytes\x18\x02 \x01(\x04R\n" +
+	"valueBytes\"\xc5\x03\n" +
+	"\x05Usage\x12!\n" +
+	"\fwall_seconds\x18\x01 \x01(\x01R\vwallSeconds\x125\n" +
+	"\aseconds\x18\x02 \x03(\v2\x1b.venn.v1.Usage.SecondsEntryR\aseconds\x12%\n" +
+	"\x04read\x18\x03 \x01(\v2\x11.venn.v1.IoTotalsR\x04read\x12'\n" +
+	"\x05write\x18\x04 \x01(\v2\x11.venn.v1.IoTotalsR\x05write\x12#\n" +
+	"\rfiles_created\x18\x05 \x01(\rR\ffilesCreated\x12\x16\n" +
+	"\x06spills\x18\x06 \x01(\rR\x06spills\x12#\n" +
+	"\rspills_caused\x18\a \x01(\rR\fspillsCaused\x12*\n" +
+	"\x11memory_peak_bytes\x18\b \x01(\x04R\x0fmemoryPeakBytes\x12&\n" +
+	"\x0fdisk_peak_bytes\x18\t \x01(\x04R\rdiskPeakBytes\x12 \n" +
+	"\vconcurrency\x18\n" +
+	" \x01(\x01R\vconcurrency\x1a:\n" +
+	"\fSecondsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x01R\x05value:\x028\x01\"\x8f\x01\n" +
+	"\bIoTotals\x12\x14\n" +
+	"\x05bytes\x18\x01 \x01(\x04R\x05bytes\x12\x1e\n" +
+	"\n" +
+	"operations\x18\x02 \x01(\x04R\n" +
+	"operations\x123\n" +
+	"\x15sequential_operations\x18\x03 \x01(\x04R\x14sequentialOperations\x12\x18\n" +
+	"\aseconds\x18\x04 \x01(\x01R\aseconds\"9\n" +
 	"\x10DeleteRunRequest\x12%\n" +
 	"\x06run_id\x18\x01 \x01(\v2\x0e.venn.v1.RunIdR\x05runId\"\x13\n" +
 	"\x11DeleteRunResponse\"}\n" +
@@ -1239,7 +2168,7 @@ func file_venn_v1_venn_proto_rawDescGZIP() []byte {
 }
 
 var file_venn_v1_venn_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_venn_v1_venn_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
+var file_venn_v1_venn_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
 var file_venn_v1_venn_proto_goTypes = []any{
 	(Region)(0),               // 0: venn.v1.Region
 	(ErrorReason)(0),          // 1: venn.v1.ErrorReason
@@ -1257,10 +2186,23 @@ var file_venn_v1_venn_proto_goTypes = []any{
 	(*ClassifyResponse)(nil),  // 13: venn.v1.ClassifyResponse
 	(*ClassifyResult)(nil),    // 14: venn.v1.ClassifyResult
 	(*Match)(nil),             // 15: venn.v1.Match
-	(*DeleteRunRequest)(nil),  // 16: venn.v1.DeleteRunRequest
-	(*DeleteRunResponse)(nil), // 17: venn.v1.DeleteRunResponse
-	(*ErrorDetail)(nil),       // 18: venn.v1.ErrorDetail
-	(*HotKey)(nil),            // 19: venn.v1.HotKey
+	(*SealReport)(nil),        // 16: venn.v1.SealReport
+	(*ClassifyReport)(nil),    // 17: venn.v1.ClassifyReport
+	(*Sidecar)(nil),           // 18: venn.v1.Sidecar
+	(*DataShape)(nil),         // 19: venn.v1.DataShape
+	(*SideShape)(nil),         // 20: venn.v1.SideShape
+	(*ResultTotals)(nil),      // 21: venn.v1.ResultTotals
+	(*RegionTotals)(nil),      // 22: venn.v1.RegionTotals
+	(*Usage)(nil),             // 23: venn.v1.Usage
+	(*IoTotals)(nil),          // 24: venn.v1.IoTotals
+	(*DeleteRunRequest)(nil),  // 25: venn.v1.DeleteRunRequest
+	(*DeleteRunResponse)(nil), // 26: venn.v1.DeleteRunResponse
+	(*ErrorDetail)(nil),       // 27: venn.v1.ErrorDetail
+	(*HotKey)(nil),            // 28: venn.v1.HotKey
+	nil,                       // 29: venn.v1.SealReport.NeedBytesEntry
+	nil,                       // 30: venn.v1.SealReport.DiagnosticsEntry
+	nil,                       // 31: venn.v1.ClassifyReport.DiagnosticsEntry
+	nil,                       // 32: venn.v1.Usage.SecondsEntry
 }
 var file_venn_v1_venn_proto_depIdxs = []int32{
 	3,  // 0: venn.v1.RecordBatch.records:type_name -> venn.v1.Record
@@ -1271,30 +2213,50 @@ var file_venn_v1_venn_proto_depIdxs = []int32{
 	2,  // 5: venn.v1.SealRunRequest.run_id:type_name -> venn.v1.RunId
 	11, // 6: venn.v1.SealRunResponse.left:type_name -> venn.v1.SideTotals
 	11, // 7: venn.v1.SealRunResponse.right:type_name -> venn.v1.SideTotals
-	2,  // 8: venn.v1.ClassifyRequest.run_id:type_name -> venn.v1.RunId
-	0,  // 9: venn.v1.ClassifyRequest.regions:type_name -> venn.v1.Region
-	14, // 10: venn.v1.ClassifyResponse.results:type_name -> venn.v1.ClassifyResult
-	3,  // 11: venn.v1.ClassifyResult.left_only:type_name -> venn.v1.Record
-	3,  // 12: venn.v1.ClassifyResult.right_only:type_name -> venn.v1.Record
-	15, // 13: venn.v1.ClassifyResult.both:type_name -> venn.v1.Match
-	2,  // 14: venn.v1.DeleteRunRequest.run_id:type_name -> venn.v1.RunId
-	1,  // 15: venn.v1.ErrorDetail.reason:type_name -> venn.v1.ErrorReason
-	19, // 16: venn.v1.ErrorDetail.hot_key:type_name -> venn.v1.HotKey
-	5,  // 17: venn.v1.Venn.CreateRun:input_type -> venn.v1.CreateRunRequest
-	7,  // 18: venn.v1.Venn.Ingest:input_type -> venn.v1.IngestRequest
-	9,  // 19: venn.v1.Venn.SealRun:input_type -> venn.v1.SealRunRequest
-	12, // 20: venn.v1.Venn.Classify:input_type -> venn.v1.ClassifyRequest
-	16, // 21: venn.v1.Venn.DeleteRun:input_type -> venn.v1.DeleteRunRequest
-	6,  // 22: venn.v1.Venn.CreateRun:output_type -> venn.v1.CreateRunResponse
-	8,  // 23: venn.v1.Venn.Ingest:output_type -> venn.v1.IngestResponse
-	10, // 24: venn.v1.Venn.SealRun:output_type -> venn.v1.SealRunResponse
-	13, // 25: venn.v1.Venn.Classify:output_type -> venn.v1.ClassifyResponse
-	17, // 26: venn.v1.Venn.DeleteRun:output_type -> venn.v1.DeleteRunResponse
-	22, // [22:27] is the sub-list for method output_type
-	17, // [17:22] is the sub-list for method input_type
-	17, // [17:17] is the sub-list for extension type_name
-	17, // [17:17] is the sub-list for extension extendee
-	0,  // [0:17] is the sub-list for field type_name
+	16, // 8: venn.v1.SealRunResponse.report:type_name -> venn.v1.SealReport
+	2,  // 9: venn.v1.ClassifyRequest.run_id:type_name -> venn.v1.RunId
+	0,  // 10: venn.v1.ClassifyRequest.regions:type_name -> venn.v1.Region
+	14, // 11: venn.v1.ClassifyResponse.results:type_name -> venn.v1.ClassifyResult
+	17, // 12: venn.v1.ClassifyResponse.report:type_name -> venn.v1.ClassifyReport
+	3,  // 13: venn.v1.ClassifyResult.left_only:type_name -> venn.v1.Record
+	3,  // 14: venn.v1.ClassifyResult.right_only:type_name -> venn.v1.Record
+	15, // 15: venn.v1.ClassifyResult.both:type_name -> venn.v1.Match
+	19, // 16: venn.v1.SealReport.data:type_name -> venn.v1.DataShape
+	29, // 17: venn.v1.SealReport.need_bytes:type_name -> venn.v1.SealReport.NeedBytesEntry
+	23, // 18: venn.v1.SealReport.ingest:type_name -> venn.v1.Usage
+	23, // 19: venn.v1.SealReport.seal:type_name -> venn.v1.Usage
+	18, // 20: venn.v1.SealReport.sidecar:type_name -> venn.v1.Sidecar
+	30, // 21: venn.v1.SealReport.diagnostics:type_name -> venn.v1.SealReport.DiagnosticsEntry
+	21, // 22: venn.v1.ClassifyReport.results:type_name -> venn.v1.ResultTotals
+	23, // 23: venn.v1.ClassifyReport.usage:type_name -> venn.v1.Usage
+	31, // 24: venn.v1.ClassifyReport.diagnostics:type_name -> venn.v1.ClassifyReport.DiagnosticsEntry
+	20, // 25: venn.v1.DataShape.left:type_name -> venn.v1.SideShape
+	20, // 26: venn.v1.DataShape.right:type_name -> venn.v1.SideShape
+	22, // 27: venn.v1.ResultTotals.left_only:type_name -> venn.v1.RegionTotals
+	22, // 28: venn.v1.ResultTotals.right_only:type_name -> venn.v1.RegionTotals
+	22, // 29: venn.v1.ResultTotals.both_left:type_name -> venn.v1.RegionTotals
+	22, // 30: venn.v1.ResultTotals.both_right:type_name -> venn.v1.RegionTotals
+	32, // 31: venn.v1.Usage.seconds:type_name -> venn.v1.Usage.SecondsEntry
+	24, // 32: venn.v1.Usage.read:type_name -> venn.v1.IoTotals
+	24, // 33: venn.v1.Usage.write:type_name -> venn.v1.IoTotals
+	2,  // 34: venn.v1.DeleteRunRequest.run_id:type_name -> venn.v1.RunId
+	1,  // 35: venn.v1.ErrorDetail.reason:type_name -> venn.v1.ErrorReason
+	28, // 36: venn.v1.ErrorDetail.hot_key:type_name -> venn.v1.HotKey
+	5,  // 37: venn.v1.Venn.CreateRun:input_type -> venn.v1.CreateRunRequest
+	7,  // 38: venn.v1.Venn.Ingest:input_type -> venn.v1.IngestRequest
+	9,  // 39: venn.v1.Venn.SealRun:input_type -> venn.v1.SealRunRequest
+	12, // 40: venn.v1.Venn.Classify:input_type -> venn.v1.ClassifyRequest
+	25, // 41: venn.v1.Venn.DeleteRun:input_type -> venn.v1.DeleteRunRequest
+	6,  // 42: venn.v1.Venn.CreateRun:output_type -> venn.v1.CreateRunResponse
+	8,  // 43: venn.v1.Venn.Ingest:output_type -> venn.v1.IngestResponse
+	10, // 44: venn.v1.Venn.SealRun:output_type -> venn.v1.SealRunResponse
+	13, // 45: venn.v1.Venn.Classify:output_type -> venn.v1.ClassifyResponse
+	26, // 46: venn.v1.Venn.DeleteRun:output_type -> venn.v1.DeleteRunResponse
+	42, // [42:47] is the sub-list for method output_type
+	37, // [37:42] is the sub-list for method input_type
+	37, // [37:37] is the sub-list for extension type_name
+	37, // [37:37] is the sub-list for extension extendee
+	0,  // [0:37] is the sub-list for field type_name
 }
 
 func init() { file_venn_v1_venn_proto_init() }
@@ -1317,7 +2279,7 @@ func file_venn_v1_venn_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_venn_v1_venn_proto_rawDesc), len(file_venn_v1_venn_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   18,
+			NumMessages:   31,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

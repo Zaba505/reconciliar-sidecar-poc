@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -39,7 +41,8 @@ var logLevels = map[string]log.Severity{
 
 // Telemetry is the sidecar's telemetry.Builder. Logs go to stdout as JSON.
 // VENN_METRICS_EXPORTER sets where metrics go, and VENN_LOG_LEVEL the
-// lowest severity logged.
+// lowest severity logged. The resource is service.name and
+// service.instance.id (instanceID).
 func Telemetry(ctx context.Context, p bedrock.Process, dial telemetry.Dialer) (telemetry.SDK, error) {
 	s, err := telemetrySettings(ctx, p.Environment)
 	if err != nil {
@@ -67,8 +70,9 @@ const (
 // Like humus, it pins every choice the SDK would otherwise read from an
 // OTEL_ variable: the temporality, the histogram aggregation, which keeps
 // each histogram's explicit boundaries, and the exemplar filter. The
-// resource is service.name alone, as humus's is with no ResourceOptions,
-// which telemetrySettings sets none of.
+// resource is built as humus builds its own: from s.ResourceOptions, which
+// telemetrySettings sets to service.instance.id alone, and then
+// service.name.
 func newTelemetry(ctx context.Context, s telemetry.Settings, dial telemetry.Dialer, stdout io.Writer) (telemetry.SDK, error) {
 	exporter := s.Metrics
 	s.Metrics = telemetry.ExporterNone
@@ -88,7 +92,12 @@ func newTelemetry(ctx context.Context, s telemetry.Settings, dial telemetry.Dial
 		_ = sdk.Shutdown(ctx)
 		return telemetry.SDK{}, fmt.Errorf("telemetry: building metrics: %w", err)
 	}
-	res := resource.NewSchemaless(semconv.ServiceName(s.ServiceName))
+	res, err := resource.New(ctx, append(slices.Clone(s.ResourceOptions), resource.WithAttributes(semconv.ServiceName(s.ServiceName)))...)
+	if err != nil {
+		_ = closeExp()
+		_ = sdk.Shutdown(ctx)
+		return telemetry.SDK{}, fmt.Errorf("telemetry: building the resource: %w", err)
+	}
 	mp := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(
@@ -236,7 +245,22 @@ func telemetrySettings(ctx context.Context, env bedrock.Environment) (telemetry.
 	}
 	s := telemetry.DefaultSettings()
 	s.ServiceName = serviceName
+	if id := instanceID(env); id != "" {
+		s.ResourceOptions = []resource.Option{resource.WithAttributes(semconv.ServiceInstanceID(id))}
+	}
 	s.Metrics = v.metrics
 	s.LogLevel = v.level
 	return s, nil
+}
+
+// instanceID returns the sidecar's service.instance.id, which run reports
+// carry as the sidecar's ID: HOSTNAME, which Kubernetes sets to the pod's
+// name and container engines to the container's, or else the host's name.
+// It is empty only when neither can be read.
+func instanceID(env bedrock.Environment) string {
+	if h, err := env.Value("HOSTNAME"); err == nil && h != "" {
+		return h
+	}
+	h, _ := os.Hostname()
+	return h
 }
