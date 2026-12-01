@@ -714,13 +714,15 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 // testTinyBudgets is TestRun_property_tiny_budgets_spill_and_match_the_oracle
 // for algo. sort_merge runs under budgets from 128 KiB, so that most
 // examples spill as they ingest, and with max_join_files at its edges. hash
-// runs under budgets its share of which holds any example's build side, so
-// that no run falls back, which each example checks from SealRunResponse;
-// the pool is made to spill its runs at random points of their ingest, and
-// a small maximum match size makes some examples' hot keys hot.
+// runs with memory_percent at its edges, 1 and 75, and its default, under
+// budgets its default share of which holds any example's build side, so
+// that no run falls back, which each example checks from SealRunResponse,
+// but at memory_percent 1, where most do and the run is sort_merge's; the
+// pool is made to spill its runs at random points of their ingest, and a
+// small maximum match size makes some examples' hot keys hot.
 func testTinyBudgets(t *testing.T, algo string) {
 	h := humustest.NewHost(t, humustest.WithFiles(map[string][]byte{"data/.keep": nil}))
-	var examples, spilled, hot int
+	var examples, spilled, hot, fellBack int
 	rapid.Check(t, func(rt *rapid.T) {
 		examples++
 		records := genRecords(rt)
@@ -735,7 +737,7 @@ func testTinyBudgets(t *testing.T, algo string) {
 			limit = rapid.Int64Range(6<<20, 12<<20).Draw(rt, "budget")
 			maxMatchBytes = rapid.SampledFrom([]int64{0, 0, 8 << 10, 32 << 10}).Draw(rt, "max match bytes")
 			spillAt = rapid.SliceOfN(rapid.IntRange(0, len(msgs)), 0, 4).Draw(rt, "spill at")
-			settings = hash.With(0)
+			settings = hash.With(rapid.SampledFrom([]uint32{0, 1, hash.MaxMemoryPercent}).Draw(rt, "memory percent"))
 		} else {
 			limit = rapid.Int64Range(128<<10, 512<<10).Draw(rt, "budget")
 			// sort_merge's max_join_files at its edges: 1, a small value,
@@ -774,9 +776,20 @@ func testTinyBudgets(t *testing.T, algo string) {
 		if got := sealed.GetLeft().GetRecords() + sealed.GetRight().GetRecords(); got != uint64(len(records)) {
 			rt.Fatalf("sealed %d records, ingested %d", got, len(records))
 		}
+		// asHash is whether the run joins as hash: it is hash's, and didn't
+		// fall back.
+		asHash := algo == hash.Name && sealed.GetFallback() == nil
 		if algo == hash.Name {
-			if !proto.Equal(sealed.GetJoinAlgorithm(), hash.With(hash.DefaultMemoryPercent)) || sealed.GetFallback() != nil {
-				rt.Fatalf("SealRun's join_algorithm %v and fallback %v, want hash's and none", sealed.GetJoinAlgorithm(), sealed.GetFallback())
+			pct := cmp.Or(settings.GetHash().GetMemoryPercent(), hash.DefaultMemoryPercent)
+			switch {
+			case asHash && !proto.Equal(sealed.GetJoinAlgorithm(), hash.With(pct)):
+				rt.Fatalf("SealRun's join_algorithm %v, want hash with memory_percent %d", sealed.GetJoinAlgorithm(), pct)
+			case !asHash && pct != 1:
+				rt.Fatalf("SealRun's fallback %v with memory_percent %d, want none", sealed.GetFallback(), pct)
+			case !asHash && !proto.Equal(sealed.GetJoinAlgorithm(), sortmerge.Defaults()):
+				rt.Fatalf("SealRun's join_algorithm %v after a fallback, want sort_merge's defaults", sealed.GetJoinAlgorithm())
+			case !asHash:
+				fellBack++
 			}
 		} else if n := settings.GetSortMerge().GetMaxJoinFiles(); n > 0 {
 			if files := len(sm(r).Files()); files > int(n) && sealed.GetReport().GetDiagnostics()["sort_merge.seal_merges_skipped"] == 0 {
@@ -794,7 +807,7 @@ func testTinyBudgets(t *testing.T, algo string) {
 				if !ok || !bytes.Equal(he.Key, hk.GetKey()) || he.Left != uint64(len(hk.GetLeft())) || he.Right != uint64(len(hk.GetRight())) {
 					rt.Fatalf("Classify with a %d-byte budget: %v, want HOT_KEY for %q with %d and %d records", limit, err, hk.GetKey(), len(hk.GetLeft()), len(hk.GetRight()))
 				}
-				if algo == hash.Name && sent != 0 {
+				if asHash && sent != 0 {
 					rt.Fatalf("a hash Classify sent %d batches before HOT_KEY", sent)
 				}
 				if again, err := r.Seal(); err != nil || again != sealed {
@@ -812,7 +825,7 @@ func testTinyBudgets(t *testing.T, algo string) {
 			if d := oracle.DiffOrdered(want, got); d != "" {
 				rt.Fatal(d)
 			}
-			if algo == hash.Name {
+			if asHash {
 				// Every Classify sends the same batches, however the run's
 				// blocks were spilled since Seal (guarantees.md, point 8).
 				before, err := classifyEncoded(r)
@@ -846,7 +859,10 @@ func testTinyBudgets(t *testing.T, algo string) {
 	if spilled == 0 || hot == examples || hot == 0 {
 		t.Errorf("of %d examples, %d spilled and %d had a hot key; want some to spill, some with a hot key and some without", examples, spilled, hot)
 	}
-	t.Logf("%s: %d of %d examples spilled, %d had a hot key", algo, spilled, examples, hot)
+	if algo == hash.Name && (fellBack == 0 || fellBack == examples) {
+		t.Errorf("of %d examples, %d fell back; want some that did, at memory_percent 1, and some that didn't", examples, fellBack)
+	}
+	t.Logf("%s: %d of %d examples spilled, %d had a hot key, %d fell back", algo, spilled, examples, hot, fellBack)
 }
 
 // ingestSpilling is ingestStreams, but the pool spills the run before each

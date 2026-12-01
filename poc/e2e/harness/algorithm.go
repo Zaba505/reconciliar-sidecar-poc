@@ -25,19 +25,25 @@ func algorithmOneof() protoreflect.OneofDescriptor {
 // name of a member of JoinAlgorithm's oneof such as "sort_merge", with its
 // default settings: an empty settings message.
 func ParseAlgorithm(name string) (*vennv1.JoinAlgorithm, error) {
-	od := algorithmOneof()
-	fd := od.Fields().ByName(protoreflect.Name(name))
+	fd := algorithmOneof().Fields().ByName(protoreflect.Name(name))
 	if fd == nil {
-		var names []string
-		for i := range od.Fields().Len() {
-			names = append(names, string(od.Fields().Get(i).Name()))
-		}
-		return nil, fmt.Errorf("%q is not a join algorithm; the proto has %s", name, strings.Join(names, ", "))
+		return nil, fmt.Errorf("%q is not a join algorithm; the proto has %s", name, strings.Join(Algorithms(), ", "))
 	}
 	ja := &vennv1.JoinAlgorithm{}
 	m := ja.ProtoReflect()
 	m.Set(fd, protoreflect.ValueOfMessage(m.NewField(fd).Message()))
 	return ja, nil
+}
+
+// Algorithms returns the name of every join algorithm, every member of
+// JoinAlgorithm's oneof, in the order the proto declares them.
+func Algorithms() []string {
+	fields := algorithmOneof().Fields()
+	names := make([]string, fields.Len())
+	for i := range names {
+		names[i] = string(fields.Get(i).Name())
+	}
+	return names
 }
 
 // AlgorithmOf returns the name of the algorithm ja names, or "" if it

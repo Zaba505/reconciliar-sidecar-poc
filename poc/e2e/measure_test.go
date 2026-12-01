@@ -27,8 +27,12 @@ import (
 const sampleBytes = 64 << 20
 
 // TestMeasure takes the measurements of docs/PLAN.md §8.5 for docs/POC-RESULTS.md:
-// one run per scenario, ingested over 4 streams and joined, in a 512 MiB
-// container without swap. It prints a RESULT line of JSON per scenario.
+// one run per scenario and join algorithm, ingested over 4 streams and
+// joined, in a 512 MiB container without swap. It prints a RESULT line of
+// JSON per scenario and algorithm. Each scenario runs every algorithm the
+// proto has, one after another on the same data, whatever
+// VENN_E2E_ALGORITHM names, so that the performance docs can compare them
+// (docs/proposal/v2/testing.md).
 //
 // Run it on its own, so that nothing else competes for the machine, with
 // the data directories on a filesystem that doesn't compress them, such
@@ -39,7 +43,9 @@ const sampleBytes = 64 << 20
 // A scenario's name is its encoding, its profiles (left-right, or one for
 // both sides), its size in key and value bytes, its budget and its
 // GOMEMLIMIT, such as protobuf/Payment-BankLine/10GiB/budget=default/GOMEMLIMIT=483183820,
-// so that -run can pick scenarios.
+// and the run's is the scenario's and its algorithm, such as
+// protobuf/Payment-BankLine/10GiB/budget=default/GOMEMLIMIT=483183820/algorithm=hash,
+// so that -run can pick scenarios and algorithms.
 func TestMeasure(t *testing.T) {
 	const (
 		memory   = "512m"
@@ -78,6 +84,17 @@ func TestMeasure(t *testing.T) {
 	}
 	// Small records, whose cost per record dominates.
 	add(profiles(gen.Tiny, gen.Tiny, gen.Protobuf), "275MiB", 275<<20, []string{"128MiB"}, []string{"", goMemMax})
+	// Runs that fit the default budget, which hash's share holds, so that it
+	// joins as hash, without falling back, and the algorithms' own
+	// mechanics are compared: the larger runs above have both sides about
+	// as large, many times the budget, and every hash run falls back.
+	for _, size := range []struct {
+		name  string
+		bytes int64
+	}{{"128MiB", 128 << 20}, {"256MiB", 256 << 20}} {
+		add(profiles(gen.Payment, gen.BankLine, gen.Protobuf), size.name, size.bytes, defaultOnly, limitOnly)
+	}
+	add(profiles(gen.Tiny, gen.Tiny, gen.Protobuf), "64MiB", 64<<20, defaultOnly, limitOnly)
 	// The old generator with the old settings, to compare with the earlier
 	// results: about 10 GiB of 1000-byte values in the stress mix. In the
 	// spill format they compress about 52 times with zstd level 1.
@@ -85,20 +102,21 @@ func TestMeasure(t *testing.T) {
 
 	for _, sc := range scenarios {
 		name := fmt.Sprintf("%s/%s/budget=%s/GOMEMLIMIT=%s", dataName(sc.cfg), sc.size, or(sc.budget, "default"), or(sc.goMemLimit, "unset"))
-		t.Run(name, func(t *testing.T) {
-			opts := []harness.Option{harness.Memory(memory)}
-			if sc.budget != "" {
-				opts = append(opts, harness.Env("VENN_MEMORY_LIMIT_BYTES", sc.budget))
-			}
-			if sc.goMemLimit != "" {
-				opts = append(opts, harness.Env("GOMEMLIMIT", sc.goMemLimit))
-			}
-			cfg := sc.cfg
-			if cfg.Keys == 0 {
-				cfg.Keys = cfg.KeysFor(sc.target)
-			}
-			measure(t, name, cfg, sc.target, opts...)
-		})
+		opts := []harness.Option{harness.Memory(memory)}
+		if sc.budget != "" {
+			opts = append(opts, harness.Env("VENN_MEMORY_LIMIT_BYTES", sc.budget))
+		}
+		if sc.goMemLimit != "" {
+			opts = append(opts, harness.Env("GOMEMLIMIT", sc.goMemLimit))
+		}
+		cfg := sc.cfg
+		if cfg.Keys == 0 {
+			cfg.Keys = cfg.KeysFor(sc.target)
+		}
+		for _, algo := range harness.Algorithms() {
+			name := name + "/algorithm=" + algo
+			t.Run(name, func(t *testing.T) { measure(t, name, algo, cfg, sc.target, opts...) })
+		}
 	}
 }
 
@@ -149,6 +167,12 @@ func or(s, otherwise string) string {
 // measurement is one scenario's RESULT.
 type measurement struct {
 	Scenario string
+
+	// The algorithm CreateRun named, with its default settings; the one
+	// SealRun reported every Classify uses, which is sort_merge if the run
+	// fell back; and why it fell back, as stage/reason, or "".
+	Algorithm, SealedAlgorithm string
+	Fallback                   string
 
 	// The data: each side's profile and encoding, or legacy, no encoding
 	// and ValueSize.
@@ -215,8 +239,14 @@ func counting(seq iter.Seq[harness.Record], n *sent) iter.Seq[harness.Record] {
 	}
 }
 
-func measure(t *testing.T, name string, cfg gen.Config, target int64, opts ...harness.Option) {
-	m := measurement{Scenario: name, Mix: cfg.Mix, KeyFormat: cfg.KeyFormat, Seed: cfg.Seed, Keys: cfg.Keys, TargetBytes: target}
+// measure takes the measurement of a run of algo, with its default
+// settings, on cfg's data.
+func measure(t *testing.T, name, algo string, cfg gen.Config, target int64, opts ...harness.Option) {
+	m := measurement{Scenario: name, Algorithm: algo, Mix: cfg.Mix, KeyFormat: cfg.KeyFormat, Seed: cfg.Seed, Keys: cfg.Keys, TargetBytes: target}
+	settings, err := harness.ParseAlgorithm(algo)
+	if err != nil {
+		t.Fatal(err)
+	}
 	m.LeftProfile, m.LeftEncoding = sideOf(cfg.Left)
 	m.RightProfile, m.RightEncoding = sideOf(cfg.Right)
 	if cfg.Left.Schema == nil {
@@ -229,7 +259,6 @@ func measure(t *testing.T, name string, cfg gen.Config, target int64, opts ...ha
 	m.SampleSpillBytes, m.SampleS2Ratio, m.SampleZstdRatio, m.SampleValueSizes = sample.SpillBytes, sample.S2Ratio, sample.ZstdRatio, sample.Value
 
 	c := harness.Start(t, opts...)
-	var err error
 	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
 	defer cancel()
 	limits, _ := c.Log("effective limits")
@@ -256,7 +285,14 @@ func measure(t *testing.T, name string, cfg gen.Config, target int64, opts ...ha
 		t.Logf("RESULT %s", out)
 	}()
 
-	id := create(ctx, t, c)
+	created, err := c.Client.CreateRun(ctx, &vennv1.CreateRunRequest{JoinAlgorithm: settings})
+	if err != nil {
+		t.Fatalf("CreateRun of %s: %v", algo, err)
+	}
+	if got := harness.AlgorithmOf(created.GetJoinAlgorithm()); got != algo {
+		t.Errorf("CreateRun's join_algorithm %v names %q, want %q", created.GetJoinAlgorithm(), got, algo)
+	}
+	id := created.GetRunId()
 	start := time.Now()
 	const streams = 4
 	var counts [streams]sent
@@ -288,8 +324,15 @@ func measure(t *testing.T, name string, cfg gen.Config, target int64, opts ...ha
 		t.Errorf("the Ingest streams were given %d records, want the run's %d", records, m.Records)
 	}
 	start = time.Now()
-	seal(ctx, t, c, id)
+	sealed, err := c.Client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
+	if err != nil {
+		t.Fatalf("SealRun: %v", err)
+	}
 	m.SealSeconds = time.Since(start).Seconds()
+	m.SealedAlgorithm = harness.AlgorithmOf(sealed.GetJoinAlgorithm())
+	if fb := sealed.GetFallback(); fb != nil {
+		m.Fallback = fb.GetStage() + "/" + fb.GetReason()
+	}
 	m.SpillFiles, m.SpillBytes = spillFiles(t, c, id)
 	for _, r := range c.Logs() {
 		if r.Body == "run sealed" && r.Attributes["venn.run_id"] == id.GetValue() {

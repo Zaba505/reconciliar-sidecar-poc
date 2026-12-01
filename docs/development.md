@@ -14,12 +14,12 @@ All commands below run from `poc/`.
 | Command | Runs |
 |---|---|
 | `make test` | Unit, property-based (against the oracle) and in-process gRPC tests, with `-race` |
-| `make e2e` | Builds the image, then runs every container test in PLAN.md §8.4; `TestRealisticSpill`, which classifies realistic records of varying size under a 4 MiB budget; and the sorted-runs tests of hot keys, large values and value order. About 4 minutes on the machine in [Performance](performance.md). |
+| `make e2e` | Builds the image, then runs every container test in PLAN.md §8.4; `TestRealisticSpill`, which classifies realistic records of varying size under a 4 MiB budget; and the sorted-runs tests of hot keys, large values and value order. It runs them once per join algorithm, `sort_merge` then `hash`: about 4 minutes each on the machine in [Performance](performance.md). CI doesn't run it. |
 | `make e2e-short` | The same, skipping the multi-GiB tests |
 | `make proto` | Regenerates `gen/` from `../proto` |
 | `make reference` | Re-emits the test generator's reference `.proto` and `.avdl` schemas and regenerates the Go code the byte-exact tests in `e2e/gen/reference` compare values against |
 
-The e2e tests drive the image through the engine's CLI. Set `VENN_E2E_ENGINE` to choose `podman` or `docker`, and `VENN_E2E_IMAGE` to choose the image (the Makefile sets both). Set `VENN_E2E_DATA_ROOT` to choose where the containers' data directories go (`/var/tmp` by default; not a tmpfs). Every run the tests create names the join algorithm `VENN_E2E_ALGORITHM` names, a member of `JoinAlgorithm`'s `oneof` such as `sort_merge` (the default), with its default settings, and the tests check that CreateRun and SealRun report it. `make e2e` and `make e2e-short` run the suite once for each algorithm in `E2E_ALGORITHMS`, only `sort_merge` for now. Every container runs with swap disabled (`--memory-swap` equal to `--memory`), so an OOM kill can't be hidden by swapping.
+The e2e tests drive the image through the engine's CLI. Set `VENN_E2E_ENGINE` to choose `podman` or `docker`, and `VENN_E2E_IMAGE` to choose the image (the Makefile sets both). Set `VENN_E2E_DATA_ROOT` to choose where the containers' data directories go (`/var/tmp` by default; not a tmpfs). Every run the tests create names the join algorithm `VENN_E2E_ALGORITHM` names, a member of `JoinAlgorithm`'s `oneof` such as `sort_merge` (the default), with its default settings, and the tests check that CreateRun and SealRun report it. `make e2e` and `make e2e-short` run the suite once for each algorithm in `E2E_ALGORITHMS`, `sort_merge hash` by default; `make e2e E2E_ALGORITHMS=hash` runs one. Every container runs with swap disabled (`--memory-swap` equal to `--memory`), so an OOM kill can't be hidden by swapping.
 
 The test data comes from `e2e/gen`, which marshals realistic records as protobuf, Avro or JSON. To see how large and how compressible its profiles are, or to check them against a file of your own values, run `go run ./e2e/gen/cmd/datastats` (`-h` lists the options).
 
@@ -28,7 +28,7 @@ The test data comes from `e2e/gen`, which marshals realistic records as protobuf
 ```
 docs/              documentation
   PROPOSAL.md        design proposal (§ references point here)
-  proposal/v2/       draft of v2: join algorithms, their settings, measurements
+  proposal/v2/       v2: join algorithms, their settings, measurements
   PLAN.md            implementation plan for this POC
   POC-RESULTS.md     full measurement report
 proto/             venn.v1 API (shared with the proposal)
@@ -37,6 +37,10 @@ poc/               Go module "poc"
   internal/app/        Init, settings, telemetry
   internal/api/        gRPC server: validation, state checks, error mapping
   internal/run/        run manager and state machine
+  internal/engine/     the engine interface, and its algorithms: sortmerge/, hash/
+  internal/hashtable/  hash's table of the build side
+  internal/measure/    data shape, key sample, estimates, time and IO of a run
+  internal/metrics/    the OpenTelemetry instruments
   internal/mem/        memory reservation pool, idle blocks and spill trigger
   internal/record/     the record encoding, hashes and fences
   internal/buffer/     a run's blocks and sorted run files
@@ -50,7 +54,7 @@ poc/               Go module "poc"
 
 ## Reproducing the measurements
 
-To reproduce the [performance numbers](performance.md), use a data root the filesystem doesn't compress. On btrfs, make an empty directory and run `chattr +m` on it before anything is written there. A pass takes about 10 minutes and needs about 11 GiB of free disk in the data root:
+To reproduce the [performance numbers](performance.md), use a data root the filesystem doesn't compress. On btrfs, make an empty directory and run `chattr +m` on it before anything is written there. `TestMeasure` runs every scenario once per join algorithm, `sort_merge` then `hash`, whatever `VENN_E2E_ALGORITHM` says; a run's name ends in `/algorithm=<name>`. A pass of both takes about 20 minutes and needs about 11 GiB of free disk in the data root:
 
 ```sh
 mkdir /var/tmp/venn-e2e-nocomp && chattr +m /var/tmp/venn-e2e-nocomp
