@@ -40,6 +40,7 @@ import (
 
 	vennv1 "poc/gen/venn/v1"
 	"poc/internal/buffer"
+	"poc/internal/measure"
 	"poc/internal/mem"
 	"poc/internal/merge"
 	"poc/internal/record"
@@ -135,6 +136,11 @@ type Options struct {
 	// Planned, if not nil, is told once Run has planned its workers: how
 	// many will run, and what kept them below Parallelism, if anything.
 	Planned func(ctx context.Context, workers int, limit Limit)
+	// Sent, if not nil, is told at the end of each of Run's tasks, whether
+	// it failed or not, the encoded bytes of the batches it sent, if any.
+	// Each worker calls it on its own goroutine, so it must be safe for
+	// concurrent use.
+	Sent func(ctx context.Context, bytes int64)
 }
 
 // Limit is what kept a Join's workers below the parallelism it wanted: the
@@ -177,6 +183,9 @@ type Stats struct {
 	Streamed       int64 // one-sided keys too large for a Match, streamed
 	MaxMatch       int64
 	Limit          Limit // what kept Workers below Parallelism
+	// The results' totals, counted before the filter. Set only when Run
+	// returns no error.
+	Results measure.Results
 }
 
 // Diagnostics returns the figures of the Join, as sort_merge's diagnostics
@@ -387,6 +396,9 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 
 	sends := make(chan sendRequest)
 	sched := newSchedule(ctx, len(tasks))
+	// The workers' totals, merged once per task that succeeded.
+	var resMu sync.Mutex
+	var res measure.Results
 	ws := make([]*worker, workers)
 	var wg sync.WaitGroup
 	// The record left out is the first any worker meets, so that it is
@@ -433,6 +445,14 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 				if err != nil && tctx.Err() != nil {
 					err = context.Cause(tctx)
 				}
+				if n := w.e.takeSent(); n > 0 && opts.Sent != nil {
+					opts.Sent(ctx, n)
+				}
+				if r := w.e.takeResults(); err == nil {
+					resMu.Lock()
+					res.Merge(&r)
+					resMu.Unlock()
+				}
 				sched.done(t, err)
 			}
 		})
@@ -476,6 +496,7 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 		return st, fmt.Errorf("%w: joined %d left and %d right records, sealed with %d and %d",
 			ErrControlTotals, counts[record.Left], counts[record.Right], opts.Totals[record.Left], opts.Totals[record.Right])
 	}
+	st.Results = res
 	return st, nil
 }
 
@@ -662,12 +683,13 @@ func (w *worker) run(t task) error {
 }
 
 // single emits the head of src as a one-sided result, if the filter
-// returns it.
+// returns it, and counts it either way.
 func (w *worker) single(src merge.Source, h record.Header, key []byte) error {
+	e := w.e
 	if !w.f.oneSided(h.Side) {
+		e.skip(h.Side, h.ValLen)
 		return nil
 	}
-	e := w.e
 	if err := e.start(h.Hash, key, true); err != nil {
 		return err
 	}

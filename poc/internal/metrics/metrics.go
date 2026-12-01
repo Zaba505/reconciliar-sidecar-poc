@@ -203,6 +203,13 @@ type Instruments struct {
 	skew          metric.Float64Histogram
 	estimateFit   metric.Float64Histogram
 
+	// The results' totals.
+	classifyRecords metric.Int64Counter
+	classifyBytes   metric.Int64Counter
+	classifyMatches metric.Int64Counter
+	matchMax        metric.Int64Histogram
+	classifySent    metric.Int64Counter
+
 	// sort_merge's diagnostics.
 	sortTime       metric.Float64Counter
 	spillMergeTime metric.Float64Counter
@@ -214,7 +221,7 @@ type Instruments struct {
 // Observe adds the observable ones once their sources exist.
 func New(mp metric.MeterProvider) (*Instruments, error) {
 	in := &Instruments{meter: mp.Meter(ScopeName)}
-	var errs [23]error
+	var errs [28]error
 	in.runCreated, errs[0] = in.meter.Int64Counter("venn.run.created",
 		metric.WithUnit("{run}"), metric.WithDescription("Runs created."))
 	in.runEnded, errs[1] = in.meter.Int64Counter("venn.run.ended",
@@ -261,6 +268,16 @@ func New(mp metric.MeterProvider) (*Instruments, error) {
 		metric.WithUnit("{merge}"), metric.WithDescription("Merges of run files Seal considered, merged or skipped for want of memory."))
 	in.joinWorkers, errs[22] = Int64Histogram(in.meter, "venn.sort_merge.join.workers", "{worker}",
 		"The join workers each Classify planned, by what kept them below VENN_JOIN_PARALLELISM, if anything.")
+	in.classifyRecords, errs[23] = in.meter.Int64Counter("venn.classify.records",
+		metric.WithUnit("{record}"), metric.WithDescription("The records of each side in each region of each run's results, at the run's end, counted before the request's region filter."))
+	in.classifyBytes, errs[24] = in.meter.Int64Counter("venn.classify.bytes",
+		metric.WithUnit("By"), metric.WithDescription("The value bytes of each side in each region of each run's results, at the run's end, counted before the request's region filter."))
+	in.classifyMatches, errs[25] = in.meter.Int64Counter("venn.classify.matches",
+		metric.WithUnit("{match}"), metric.WithDescription("The Matches of each run's results, its distinct keys on both sides, at the run's end."))
+	in.matchMax, errs[26] = Int64Histogram(in.meter, "venn.classify.match.max", "By",
+		"The largest Match of each run with any, as HOT_KEY measures it, at the run's end.")
+	in.classifySent, errs[27] = in.meter.Int64Counter("venn.classify.sent",
+		metric.WithUnit("By"), metric.WithDescription("The encoded bytes of the batches of results every Classify sent, filtered or not, once per join task."))
 	if err := errors.Join(errs[:]...); err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}
@@ -555,6 +572,45 @@ func (in *Instruments) SealMerges(ctx context.Context, r Run, merged, skipped in
 // It is called once per Classify, when it is planned.
 func (in *Instruments) JoinPlanned(ctx context.Context, r Run, workers int, reason string) {
 	in.joinWorkers.Record(ctx, int64(max(workers, 0)), r.attrs(LimitKey.String(reason)))
+}
+
+// RegionTotals is the records and value bytes of one side in one region of
+// a run's results.
+type RegionTotals struct {
+	Side                string // venn.side: left or right
+	Region              string // venn.region: left_only, right_only or both
+	Records, ValueBytes uint64
+}
+
+// Results is a run's results' totals, counted before the request's region
+// filter.
+type Results struct {
+	// left_only of the left, right_only of the right, and both of each.
+	Regions      [4]RegionTotals
+	Matches      uint64
+	LargestMatch uint64 // bytes, as HOT_KEY measures a Match
+}
+
+// RecordResults records a run's results' totals, at its end:
+// venn.classify.records and venn.classify.bytes per side and region,
+// venn.classify.matches, and, if the run has a Match, its largest in
+// venn.classify.match.max. It is called once per run.
+func (in *Instruments) RecordResults(ctx context.Context, f Final, r Results) {
+	for _, t := range r.Regions {
+		attrs := f.Run.attrs(SideKey.String(t.Side), RegionKey.String(t.Region))
+		in.classifyRecords.Add(ctx, clamp(t.Records), attrs)
+		in.classifyBytes.Add(ctx, clamp(t.ValueBytes), attrs)
+	}
+	in.classifyMatches.Add(ctx, clamp(r.Matches), f.Run.attrs())
+	if r.Matches > 0 {
+		in.matchMax.Record(ctx, clamp(r.LargestMatch), f.attrs())
+	}
+}
+
+// ClassifySent adds the encoded bytes of the batches a Classify sent to
+// venn.classify.sent. It is called once per join task that sent any.
+func (in *Instruments) ClassifySent(ctx context.Context, r Run, bytes int64) {
+	in.classifySent.Add(ctx, bytes, r.attrs())
 }
 
 // clamp returns n as an int64, at most MaxInt64.

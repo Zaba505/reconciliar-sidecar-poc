@@ -11,7 +11,9 @@
 // manager gathers each stream's data shape (Side, and its hash Ranges) in
 // plain counters local to the stream, and adds to the run's key sample
 // (Sample) under a lock it takes once per message, or per 128 of its records
-// that pass the sample's cutoff. No instrument is called per record.
+// that pass the sample's cutoff. The join's emitter counts each Classify's
+// results in Results, plain counters per worker merged once per task. No
+// instrument is called per record or per result.
 package measure
 
 import (
@@ -375,11 +377,14 @@ type Classify struct {
 	Workers int           // the join workers it ran
 	// Its algorithm's figures, keyed "<algorithm>.<name>".
 	Diagnostics map[string]float64
+	// Its results' totals, counted before the request's region filter.
+	Results Results
 }
 
 // Classified builds the ClassifyReport of a Classify whose join ended.
 func (r *Recorder) Classified(c Classify) *vennv1.ClassifyReport {
 	return &vennv1.ClassifyReport{
+		Results:     c.Results.Proto(),
 		Usage:       &vennv1.Usage{WallSeconds: c.Wall.Seconds()},
 		Workers:     uint32(max(c.Workers, 0)),
 		Diagnostics: c.Diagnostics,
@@ -387,9 +392,10 @@ func (r *Recorder) Classified(c Classify) *vennv1.ClassifyReport {
 }
 
 // ClassifyOK records that a Classify ended OK, c what it measured. The
-// first is the run's end, at which the run's metrics are recorded; the
-// others record nothing, so that a run counts once however often it is
-// classified.
+// first is the run's end, at which the run's metrics and its results'
+// totals are recorded; the others record nothing, so that a run counts
+// once however often it is classified. A Classify that fails never calls
+// it, so its totals are never recorded, and never add to another's.
 func (r *Recorder) ClassifyOK(ctx context.Context, c Classify) {
 	r.mu.Lock()
 	if r.ended || !r.sealed {
@@ -399,7 +405,15 @@ func (r *Recorder) ClassifyOK(ctx context.Context, c Classify) {
 	r.ended = true
 	end := metrics.RunEnd{Data: r.data, Ingest: r.ingest, Seal: r.seal, Classify: c.Wall}
 	r.mu.Unlock()
-	r.inst.RecordRunEnd(ctx, r.final(end.Data), end)
+	final := r.final(end.Data)
+	r.inst.RecordRunEnd(ctx, final, end)
+	r.inst.RecordResults(ctx, final, c.Results.metrics())
+}
+
+// Sent records the encoded bytes of the batches one join task of a
+// Classify sent, whether the Classify ends OK or not.
+func (r *Recorder) Sent(ctx context.Context, bytes int64) {
+	r.inst.ClassifySent(ctx, r.attrs, bytes)
 }
 
 // final returns the attributes of the run's histograms recorded at Seal or
