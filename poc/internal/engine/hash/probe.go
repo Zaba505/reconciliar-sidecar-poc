@@ -123,7 +123,7 @@ func (s *Store) probePass(ctx context.Context, build record.Side) (*probed, erro
 		if err != nil {
 			return nil, err
 		}
-		err = recs.ReadBack(r, f.File)
+		err = recs.ReadBack(r, f)
 		r.Close()
 		if err != nil {
 			return nil, err

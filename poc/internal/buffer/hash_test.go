@@ -101,7 +101,7 @@ func TestUnsorted_blocks_hold_one_side_and_spill_unsorted(t *testing.T) {
 	}
 	defer r.Close()
 	recs := (&Snapshot{}).Records(b, record.Right)
-	if err := recs.ReadBack(r, file); err != nil {
+	if err := recs.ReadBack(r, b.UnsortedFiles()[0]); err != nil {
 		t.Fatal(err)
 	}
 	if recs.Len() != len(want[record.Right]) {

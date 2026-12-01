@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"pgregory.net/rapid"
 
 	vennv1 "poc/gen/venn/v1"
+	"poc/internal/engine/hash"
 	"poc/internal/engine/sortmerge"
 	"poc/internal/join"
 	"poc/internal/measure"
@@ -650,11 +652,18 @@ func TestRun_Delete_during_Seal(t *testing.T) {
 	}
 }
 
-// genRecords draws records with duplicates, a hot key, empty keys and
-// values of up to 300 bytes, so that a few thousand overflow a tiny
-// budget.
+// genRecords draws records with duplicates, a hot key, empty keys, keys
+// that differ only in their last byte, and values of up to 300 bytes, so
+// that a few thousand overflow a tiny budget.
 func genRecords(t *rapid.T) []oracle.Record {
 	keys := rapid.SliceOfN(rapid.SliceOfN(rapid.Byte(), 0, 12), 1, 200).Draw(t, "keys")
+	for _, k := range keys[:min(len(keys), 20)] {
+		if len(k) > 0 {
+			twin := bytes.Clone(k)
+			twin[len(twin)-1]++
+			keys = append(keys, twin)
+		}
+	}
 	n := rapid.IntRange(0, 4000).Draw(t, "records")
 	records := make([]oracle.Record, n)
 	side := oracle.Side(rapid.IntRange(0, 1).Draw(t, "first side"))
@@ -691,10 +700,25 @@ func firstHotKey(results []*vennv1.ClassifyResult, maxMatch int64) *vennv1.Match
 }
 
 // TestRun_property_tiny_budgets_spill_and_match_the_oracle ingests on
-// several streams under budgets from 128 KiB, joins with up to four
-// workers, and checks the results against the oracle: HOT_KEY exactly when
-// a Match is over the maximum, and the first such key in the plan.
+// several streams under small budgets, joins with up to four workers, and
+// checks the results against the oracle, as a multiset and with each
+// Match's values in order: HOT_KEY exactly when a Match is over the
+// maximum, and the first such key in the plan. It runs for every algorithm
+// (docs/proposal/v2/testing.md).
 func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
+	for _, algo := range []string{sortmerge.Name, hash.Name} {
+		t.Run(algo, func(t *testing.T) { testTinyBudgets(t, algo) })
+	}
+}
+
+// testTinyBudgets is TestRun_property_tiny_budgets_spill_and_match_the_oracle
+// for algo. sort_merge runs under budgets from 128 KiB, so that most
+// examples spill as they ingest, and with max_join_files at its edges. hash
+// runs under budgets its share of which holds any example's build side, so
+// that no run falls back, which each example checks from SealRunResponse;
+// the pool is made to spill its runs at random points of their ingest, and
+// a small maximum match size makes some examples' hot keys hot.
+func testTinyBudgets(t *testing.T, algo string) {
 	h := humustest.NewHost(t, humustest.WithFiles(map[string][]byte{"data/.keep": nil}))
 	var examples, spilled, hot int
 	rapid.Check(t, func(rt *rapid.T) {
@@ -704,29 +728,40 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 		batch := rapid.Int64Range(64, 4096).Draw(rt, "batch")
 		msgs, _ := messages(records, rapid.IntRange(1, 60).Draw(rt, "per message"))
 		streams := rapid.IntRange(1, 3).Draw(rt, "streams")
-		limit := rapid.Int64Range(128<<10, 512<<10).Draw(rt, "budget")
+		var limit, maxMatchBytes int64
+		var settings *vennv1.JoinAlgorithm
+		var spillAt []int
+		if algo == hash.Name {
+			limit = rapid.Int64Range(6<<20, 12<<20).Draw(rt, "budget")
+			maxMatchBytes = rapid.SampledFrom([]int64{0, 0, 8 << 10, 32 << 10}).Draw(rt, "max match bytes")
+			spillAt = rapid.SliceOfN(rapid.IntRange(0, len(msgs)), 0, 4).Draw(rt, "spill at")
+			settings = hash.With(0)
+		} else {
+			limit = rapid.Int64Range(128<<10, 512<<10).Draw(rt, "budget")
+			// sort_merge's max_join_files at its edges: 1, a small value,
+			// and 0, its default, which give the same results.
+			settings = sortMergeWith(rapid.SampledFrom([]uint32{0, 1, 3}).Draw(rt, "max join files"))
+		}
 		// On top of the budget, what the data shape takes.
 		pool := mem.NewPool(limit + measure.KeysBytes + int64(streams)*streamBytes)
 		disk := spill.NewDisk(h.FS(), 1<<30)
 		m, err := NewManager(h.FS(), pool, disk, Config{
-			DataDir:          h.Path(fmt.Sprintf("data/%d", examples)),
+			DataDir:          h.Path(fmt.Sprintf("data/%s-%d", algo, examples)),
 			MaxRuns:          1,
 			OutputBatchBytes: batch,
 			JoinParallelism:  parallelism,
+			MaxMatchBytes:    maxMatchBytes,
 			SpillCodec:       testCodec,
 		})
 		if err != nil {
 			rt.Fatal(err)
 		}
-		// sort_merge's max_join_files at its edges: 1, a small value, and
-		// 0, its default, which give the same results.
-		maxJoinFiles := rapid.SampledFrom([]uint32{0, 1, 3}).Draw(rt, "max join files")
-		id, _, err := m.Create(sortMergeWith(maxJoinFiles), "")
+		id, _, err := m.Create(settings, "")
 		if err != nil {
 			rt.Fatal(err)
 		}
 		r, _ := m.Get(id)
-		if err := ingestStreams(r, streams, msgs); err != nil {
+		if err := ingestSpilling(r, streams, msgs, spillAt); err != nil {
 			rt.Fatalf("Ingest with a %d-byte budget: %v", limit, err)
 		}
 		if disk.Used() > 0 {
@@ -739,12 +774,19 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 		if got := sealed.GetLeft().GetRecords() + sealed.GetRight().GetRecords(); got != uint64(len(records)) {
 			rt.Fatalf("sealed %d records, ingested %d", got, len(records))
 		}
-		if files := len(sm(r).Files()); maxJoinFiles > 0 && files > int(maxJoinFiles) && sealed.GetReport().GetDiagnostics()["sort_merge.seal_merges_skipped"] == 0 {
-			rt.Fatalf("%d files after a Seal with max_join_files %d that skipped no merge", files, maxJoinFiles)
+		if algo == hash.Name {
+			if !proto.Equal(sealed.GetJoinAlgorithm(), hash.With(hash.DefaultMemoryPercent)) || sealed.GetFallback() != nil {
+				rt.Fatalf("SealRun's join_algorithm %v and fallback %v, want hash's and none", sealed.GetJoinAlgorithm(), sealed.GetFallback())
+			}
+		} else if n := settings.GetSortMerge().GetMaxJoinFiles(); n > 0 {
+			if files := len(sm(r).Files()); files > int(n) && sealed.GetReport().GetDiagnostics()["sort_merge.seal_merges_skipped"] == 0 {
+				rt.Fatalf("%d files after a Seal with max_join_files %d that skipped no merge", files, n)
+			}
 		}
 		want := oracle.Classify(records)
-		maxMatch := join.MaxMatch(pool.Limit(), r.joinOptions(join.Filter{}, [2]uint64{}))
-		got, err := classifyRun(r)
+		maxMatch := join.MaxMatch(pool.Limit(), join.Options{OutputBatchBytes: batch, Parallelism: parallelism, MaxMatchBytes: maxMatchBytes})
+		var sent int
+		got, err := classifyCounting(r, &sent)
 		if hk := firstHotKey(want, maxMatch); hk != nil {
 			hot++
 			for range 2 {
@@ -752,10 +794,13 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 				if !ok || !bytes.Equal(he.Key, hk.GetKey()) || he.Left != uint64(len(hk.GetLeft())) || he.Right != uint64(len(hk.GetRight())) {
 					rt.Fatalf("Classify with a %d-byte budget: %v, want HOT_KEY for %q with %d and %d records", limit, err, hk.GetKey(), len(hk.GetLeft()), len(hk.GetRight()))
 				}
+				if algo == hash.Name && sent != 0 {
+					rt.Fatalf("a hash Classify sent %d batches before HOT_KEY", sent)
+				}
 				if again, err := r.Seal(); err != nil || again != sealed {
 					rt.Fatalf("Seal after HOT_KEY: %v, %v; want the run still SEALED", again, err)
 				}
-				_, err = classifyRun(r)
+				got, err = classifyCounting(r, &sent)
 			}
 		} else {
 			if err != nil {
@@ -763,6 +808,29 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 			}
 			if d := oracle.Diff(want, got); d != "" {
 				rt.Fatal(d)
+			}
+			if d := oracle.DiffOrdered(want, got); d != "" {
+				rt.Fatal(d)
+			}
+			if algo == hash.Name {
+				// Every Classify sends the same batches, however the run's
+				// blocks were spilled since Seal (guarantees.md, point 8).
+				before, err := classifyEncoded(r)
+				if err != nil {
+					rt.Fatal(err)
+				}
+				for r.SpillSize() > 0 {
+					if err := r.Spill(nil); err != nil {
+						rt.Fatal(err)
+					}
+				}
+				after, err := classifyEncoded(r)
+				if err != nil {
+					rt.Fatal(err)
+				}
+				if !slices.Equal(before, after) {
+					rt.Fatalf("%d batches of the run as sealed, %d once it was spilled, and they differ", len(before), len(after))
+				}
 			}
 		}
 		if pool.Peak() > pool.Limit() {
@@ -778,7 +846,65 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 	if spilled == 0 || hot == examples || hot == 0 {
 		t.Errorf("of %d examples, %d spilled and %d had a hot key; want some to spill, some with a hot key and some without", examples, spilled, hot)
 	}
-	t.Logf("%d of %d examples spilled, %d had a hot key", spilled, examples, hot)
+	t.Logf("%s: %d of %d examples spilled, %d had a hot key", algo, spilled, examples, hot)
+}
+
+// ingestSpilling is ingestStreams, but the pool spills the run before each
+// message whose index is in spillAt, as another run's reservation would.
+func ingestSpilling(r *Run, streams int, msgs []message, spillAt []int) error {
+	ins := make([]*Ingest, streams)
+	for i := range ins {
+		in, err := r.BeginIngest()
+		if err != nil {
+			return err
+		}
+		defer in.Abandon()
+		ins[i] = in
+	}
+	for i, m := range msgs {
+		if slices.Contains(spillAt, i) {
+			if err := r.Spill(nil); err != nil {
+				return err
+			}
+		}
+		if err := ins[i%streams].Append(m.side, m.records, m.size); err != nil {
+			return err
+		}
+	}
+	for _, in := range ins {
+		if err := in.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// classifyEncoded classifies r and returns its batches' encodings, sorted,
+// since batches of different tasks interleave, without its report.
+func classifyEncoded(r *Run) ([]string, error) {
+	var out []string
+	err := r.Classify(context.Background(), join.NewFilter(nil), func(resp *vennv1.ClassifyResponse) error {
+		if resp.GetReport() != nil {
+			return nil
+		}
+		b, err := proto.MarshalOptions{Deterministic: true}.Marshal(resp)
+		out = append(out, string(b))
+		return err
+	})
+	slices.Sort(out)
+	return out, err
+}
+
+// classifyCounting is classifyAll, counting the batches sent in sent.
+func classifyCounting(r *Run, sent *int) ([]*vennv1.ClassifyResult, error) {
+	*sent = 0
+	var out []*vennv1.ClassifyResult
+	err := r.Classify(context.Background(), join.NewFilter(nil), func(resp *vennv1.ClassifyResponse) error {
+		*sent++
+		out = append(out, proto.Clone(resp).(*vennv1.ClassifyResponse).GetResults()...)
+		return nil
+	})
+	return out, err
 }
 
 // TestRun_live_heap_stays_near_the_pool joins 64 MiB of records under an

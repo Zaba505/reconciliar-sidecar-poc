@@ -39,6 +39,7 @@ import (
 
 	vennv1 "poc/gen/venn/v1"
 	"poc/internal/engine"
+	"poc/internal/engine/hash"
 	"poc/internal/engine/sortmerge"
 	"poc/internal/measure"
 	"poc/internal/mem"
@@ -166,7 +167,7 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 		inst = metrics.Discard()
 	}
 	algos := map[string]engine.Algorithm{}
-	for _, a := range []engine.Algorithm{sortmerge.Algorithm{}} {
+	for _, a := range []engine.Algorithm{sortmerge.Algorithm{}, hash.Algorithm{}} {
 		algos[a.Name()] = a
 	}
 	wb, err := engine.NewSpillBuffer(pool, cfg.SpillCodec, sortmerge.BlockSize(pool.Limit()))
