@@ -320,6 +320,7 @@ func (m *Manager) Create(settings *vennv1.JoinAlgorithm, label string) (string, 
 		Settings: m.settingsOf,
 		Recorder: rec,
 		Spilling: r.spilling,
+		FellBack: r.fellBack,
 	}, resolved)
 
 	m.mu.Lock()
@@ -1084,6 +1085,24 @@ func (in *Ingest) Abandon() {
 	}
 	r.mu.Unlock()
 	in.release()
+}
+
+// fellBack logs "run fell back", once, when the run's algorithm falls
+// back to sort_merge: where, why, and the numbers the check that failed
+// compared (docs/proposal/v2/run-report.md, Logs). The algorithm counts
+// it. It may be called inside a spill of the run, so it takes no lock.
+func (r *Run) fellBack(fb *vennv1.Fallback, compared []slog.Attr) {
+	args := []any{
+		"venn.run_id", r.id,
+		"venn.join.algorithm", r.Attrs().Algorithm,
+		"venn.workload", r.Attrs().Workload,
+		"venn.fallback.stage", fb.GetStage(),
+		"venn.fallback.reason", fb.GetReason(),
+	}
+	for _, a := range compared {
+		args = append(args, a)
+	}
+	r.m.log.Info("run fell back", args...)
 }
 
 // Seal seals an OPEN run and returns its totals and its report. Sealing a

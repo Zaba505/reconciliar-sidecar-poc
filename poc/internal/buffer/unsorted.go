@@ -1,10 +1,6 @@
 package buffer
 
 import (
-	"fmt"
-	"unsafe"
-
-	"poc/internal/record"
 	"poc/internal/spill"
 )
 
@@ -36,41 +32,12 @@ func (b *Buffer) ReadUnsorted(r *spill.UnsortedReader, file *spill.Unsorted, ord
 		if fb.Records == 0 {
 			continue
 		}
-		need := fb.Raw + int64(fb.Records)*int64(entrySize)
-		if need > 1<<32-1 {
-			return fmt.Errorf("unsorted file %s holds a block of %d bytes, more than a block of memory holds", file.Path, need)
-		}
-		blk, err := b.newBlock(max(b.blockSize, int(need+15)&^15))
+		blk, err := b.readBlock(r, file, i)
 		if err != nil {
 			return err
 		}
 		got = append(got, blk)
 		blk.base = uint64(ord) << 32
-		err = r.ReadBlock(i, blk.buf[:fb.Raw], func(ticket uint32, recs []byte) error {
-			for len(recs) > 0 {
-				h, ok := record.ParseHeader(recs)
-				if !ok || h.Size() > len(recs) {
-					return fmt.Errorf("a stretch that ends inside a record")
-				}
-				if blk.ne == fb.Records {
-					return fmt.Errorf("more than its %d records", fb.Records)
-				}
-				// The records are in place, at the front of the block: only
-				// their entries are added, from its back.
-				top := len(blk.buf) - blk.ne*entrySize
-				*(*entry)(unsafe.Pointer(&blk.buf[top-entrySize])) = entry{hash: h.Hash, off: uint32(blk.n), ticket: ticket}
-				blk.n += h.Size()
-				blk.ne++
-				recs = recs[h.Size():]
-			}
-			return nil
-		})
-		if err == nil && blk.ne != fb.Records {
-			err = fmt.Errorf("unsorted file %s holds %d records in block %d, not %d", file.Path, blk.ne, i, fb.Records)
-		}
-		if err != nil {
-			return err
-		}
 		b.sort(blk, true)
 	}
 

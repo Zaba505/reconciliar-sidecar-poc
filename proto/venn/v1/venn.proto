@@ -219,6 +219,7 @@ message Match {
 message JoinAlgorithm {
   oneof algorithm {
     SortMerge sort_merge = 1;
+    Hash hash = 2;
   }
 }
 
@@ -232,6 +233,19 @@ message SortMerge {
   // file with 16 KiB buffers. A merge the memory budget can't hold is left
   // undone, so a run may keep more files.
   uint32 max_join_files = 1;
+}
+
+// A table of the smaller side, which the larger streams past
+// (docs/proposal/v2/hash.md). Neither side is sorted. Its precondition, that
+// what a Classify holds fits its share of the memory budget, is checked at
+// each spill and by a probe pass at Seal; a run that fails it falls back to
+// sort_merge, and SealRun says so.
+message Hash {
+  // The share of the memory budget, in percent, that everything a Classify
+  // of the run holds must fit: the build side, its table, the values held
+  // from the larger side, and its workers' buffers. 0, the default: 50.
+  // At most 75; above that is INVALID_REQUEST naming the field.
+  uint32 memory_percent = 1;
 }
 
 // Why a run fell back to sort_merge.

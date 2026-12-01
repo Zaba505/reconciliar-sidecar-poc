@@ -36,6 +36,12 @@ type block struct {
 	// file to order its records among other files': the file's ord, shifted
 	// above the tickets. It is 0 for a block Append filled.
 	base uint64
+	// side is the side of the block's records, in a buffer whose blocks
+	// each hold one side (NewUnsorted), once it holds any.
+	side record.Side
+	// id names the block in the run, so that a group of the run's blocks is
+	// the same records whether they are in memory or in an unsorted file.
+	id uint64
 }
 
 // reserved is what the block takes from the pool.

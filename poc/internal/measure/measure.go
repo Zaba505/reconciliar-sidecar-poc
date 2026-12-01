@@ -26,6 +26,7 @@ import (
 	"math/bits"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -93,6 +94,8 @@ type Recorder struct {
 	activity *Activity // the runs active on the sidecar, or nil
 
 	sortMerge SortMerge
+	// fellBack is set once the run falls back to sort_merge.
+	fellBack atomic.Bool
 
 	mu sync.Mutex
 	// From the first Ingest message to the end of the last stream, and the
@@ -483,12 +486,28 @@ func (r *Recorder) Sent(ctx context.Context, bytes int64) {
 	r.inst.ClassifySent(ctx, r.attrs, bytes)
 }
 
+// FellBack records that the run fell back to sort_merge, at stage, ingest
+// or seal, for reason (docs/proposal/v2/fallback.md, The fallback rule): it
+// counts it in venn.join.fallbacks, and the run's histograms recorded at
+// Seal or at its end carry venn.join.fallback true. A run falls back once,
+// and its algorithm calls it once.
+func (r *Recorder) FellBack(ctx context.Context, stage, reason string) {
+	r.fellBack.Store(true)
+	r.inst.FellBack(ctx, r.attrs, stage, reason)
+}
+
+// HashNeed records what a hash Classify of the run would hold, as its
+// probe pass measured it, whether the run fit or not.
+func (r *Recorder) HashNeed(ctx context.Context, bytes int64) {
+	r.inst.HashNeed(ctx, r.attrs, bytes)
+}
+
 // final returns the attributes of the run's histograms recorded at Seal or
-// at its end. No run falls back yet (#30).
+// at its end.
 func (r *Recorder) final(data uint64) metrics.Final {
 	return metrics.Final{
 		Run:         r.attrs,
-		Fallback:    false,
+		Fallback:    r.fellBack.Load(),
 		BudgetRatio: metrics.BudgetRatio(data, r.sidecar.GetMemoryBudgetBytes()),
 	}
 }
