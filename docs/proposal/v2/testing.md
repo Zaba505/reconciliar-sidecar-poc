@@ -1,0 +1,13 @@
+# Testing
+
+Part of [Proposal v2](README.md), a draft.
+
+- **The oracle's property tests run for every algorithm.** The property tests of `internal/join` and `internal/run` ([v1 §17](../../PROPOSAL.md#17-testing-strategy)) take the algorithm as a parameter. They generate data with duplicates, skew, empty keys and keys that differ only in their last byte, under random budgets, parallelism and batch sizes, and compare the output with the oracle's as a multiset (`oracle.Diff`) and with the values in order (`oracle.DiffOrdered`).
+- **Every algorithm against `sort_merge`.** The same input gives each algorithm the same results, the same Seal totals, and, for a hot key, the same `HOT_KEY` error naming the same key with the same counts.
+- **Every fallback.** A test hook makes each precondition fail at each point it is checked ([How `hash` falls back](hash.md#how-hash-falls-back)). The results don't change, the client sees no error, and the fallback is counted and logged once. A Seal that fails partway through a conversion, and is called again, gives the same results.
+- **Determinism.** v1 §17's test, the same batches whether or not a run spilled, runs for `sort_merge`. For `hash`, two Classify calls of one run give the same batches, and runs of the same input that spilled at different points give the same results ([Guarantees](guarantees.md#guarantees), point 8).
+- **That the algorithm ran.** A test aimed at an algorithm checks that the run didn't fall back, from `venn.join.fallbacks` or the run's log record, so that a silent fallback can't pass for the algorithm working.
+- **The end-to-end suite runs once per algorithm.** The harness pins every run it creates to `VENN_E2E_ALGORITHM` and checks that the response reports it. `make e2e` runs the suite for each algorithm.
+- **Assignment.** Weights of 50 and 50 over many runs, drawn from a seeded random source so that the test can't flake, give shares within binomial bounds. A pin wins over the weights, weight 0 included. An unknown name is `INVALID_REQUEST`. Pinned runs carry `venn.assignment=pinned`.
+- **Metrics,** through `humustest.NewTelemetry`, as the in-process tests can already ([PLAN.md §8.1](../../PLAN.md#81-layers)). Each instrument in [Metrics](metrics.md) has its name, unit and attributes, and none has a run ID. The [workload limit](workload.md) holds. The [cost rule](metrics.md#conventions) holds: for a run of a million records, the instrument calls must stay a small fraction of one per record.
+- **Measurements.** `TestMeasure` runs for each algorithm, so that the performance docs can compare them on the same data.

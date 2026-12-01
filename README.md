@@ -61,7 +61,7 @@ This builds the `venn-sidecar:dev` image and runs it with a 1 GiB memory limit. 
 | [performance.md](docs/performance.md) | Throughput and memory as measured, with and without `GOMEMLIMIT` |
 | [POC-RESULTS.md](docs/POC-RESULTS.md) | The full measurement report |
 | [PROPOSAL.md](docs/PROPOSAL.md) | The design proposal the POC implements |
-| [PROPOSAL-v2.md](docs/PROPOSAL-v2.md) | Draft of the next proposal: several join algorithms, the metrics to choose between them, and random assignment of an algorithm to each run |
+| [proposal/v2/](docs/proposal/v2/README.md) | Draft of the next proposal: several join algorithms, the metrics to choose between them, and random assignment of an algorithm to each run. Its README walks through it and links to a document for each part |
 | [PLAN.md](docs/PLAN.md) | The plan the POC was built from |
 | [BUCKET_ARCHITECTURE_EVALUATION.md](docs/BUCKET_ARCHITECTURE_EVALUATION.md) | The evaluation that chose sorted runs over hash buckets |
 | [SPILL_COMPRESSION.md](docs/SPILL_COMPRESSION.md) | The prototype of compressed run files (`VENN_SPILL_CODEC`): its format, what it costs and what it measured |
