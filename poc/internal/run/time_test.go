@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -234,7 +235,10 @@ func TestTime_runs_that_compete_for_the_pool(t *testing.T) {
 
 // TestTime_a_spill_that_waits_for_the_write_buffer holds the sidecar's
 // write buffer while a Seal spills what the run still holds: the spill
-// queues for it, and its Seal shows the wait as queue.
+// queues for it, and its Seal shows the wait as queue. The spill reaches
+// the buffer only once the Seal has sorted and merged the run's blocks, so
+// it queues for less than the buffer was held: at least half of it, on any
+// machine that seals the run in less than that.
 func TestTime_a_spill_that_waits_for_the_write_buffer(t *testing.T) {
 	e, tel, _, _ := diagEnv(t, 512<<10)
 	_, r := e.create(t)
@@ -242,7 +246,7 @@ func TestTime_a_spill_that_waits_for_the_write_buffer(t *testing.T) {
 	if len(r.buf.Files()) == 0 {
 		t.Fatal("the run never spilled: Seal would write nothing")
 	}
-	const held = 100 * time.Millisecond
+	const held = 300 * time.Millisecond
 	e.m.wmu.Lock()
 	sealed := make(chan *vennv1.SealRunResponse, 1)
 	go func() {
@@ -263,8 +267,8 @@ func TestTime_a_spill_that_waits_for_the_write_buffer(t *testing.T) {
 		t.Fatal(d)
 	}
 	u := resp.GetReport().GetSeal()
-	if q := u.GetSeconds()["queue"]; q < held.Seconds() || q > u.GetWallSeconds() {
-		t.Errorf("Seal queued %v s, want the %v the write buffer was held, within the Seal's %v s", q, held, u.GetWallSeconds())
+	if q := u.GetSeconds()["queue"]; q < held.Seconds()/2 || q > u.GetWallSeconds() {
+		t.Errorf("Seal queued %v s, want most of the %v the write buffer was held, within the Seal's %v s", q, held, u.GetWallSeconds())
 	}
 	if q := spent(t, tel, metrics.PhaseSeal, metrics.Queue); !near(q, u.GetSeconds()["queue"]) {
 		t.Errorf("venn.time{seal, queue} = %v s, want the report's %v", q, u.GetSeconds()["queue"])
@@ -273,6 +277,50 @@ func TestTime_a_spill_that_waits_for_the_write_buffer(t *testing.T) {
 		t.Errorf("Seal: seconds %v add up to %v, want the wall time %v", u.GetSeconds(), sum, wall)
 	}
 	checkMetricsMatchReports(t, tel, resp.GetReport(), report)
+}
+
+// TestTime_a_SealRun_that_failed_counts_in_seal fails a run's first SealRun
+// for want of disk, and seals it once there is room. The failed SealRun's
+// time is seal time, as its calls are: venn.time has it once it ends, and
+// the report's seal seconds take it in, so they add up to the wall time of
+// the SealRun that sealed the run and the failed one's.
+func TestTime_a_SealRun_that_failed_counts_in_seal(t *testing.T) {
+	e := newEnvWithDisk(t, 128<<10, 1<<20)
+	tel := humustest.NewTelemetry()
+	inst, err := metrics.New(meterProvider(t, tel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.m.inst = inst
+	_, r := e.create(t)
+	msgs, records := messages(randomRecords(rand.New(rand.NewPCG(5, 4)), 3000, 500, 100), 50)
+	if err := ingestStreams(r, 1, msgs); err != nil {
+		t.Fatal(err)
+	}
+	if e.disk.Used() == 0 {
+		t.Fatal("the run didn't spill")
+	}
+	filler := e.disk.Limit() - e.disk.Used()
+	if err := e.disk.Reserve(filler); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Seal(); !errors.Is(err, spill.ErrDiskExhausted) {
+		t.Fatalf("Seal with a full disk: %v, want ErrDiskExhausted", err)
+	}
+	var failed float64
+	for a := range metrics.Activities {
+		failed += spent(t, tel, metrics.PhaseSeal, a)
+	}
+	if failed <= 0 {
+		t.Fatal("the failed SealRun's time isn't in venn.time{seal}")
+	}
+	e.disk.Release(filler)
+	seal, classify := sealAndClassify(t, r, records)
+	u := seal.GetSeal()
+	if wall, sum := u.GetWallSeconds(), total(u); math.Abs(sum-(wall+failed)) > max(wall/10, 0.020) {
+		t.Errorf("seal seconds %v add up to %v, want the SealRun that sealed the run's %v and the failed one's %v", u.GetSeconds(), sum, wall, failed)
+	}
+	checkMetricsMatchReports(t, tel, seal, classify)
 }
 
 // TestTime_run_compute_and_cost_once_at_the_runs_end classifies a run twice:

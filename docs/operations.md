@@ -233,7 +233,7 @@ The **activities**, the values of `venn.activity`:
 
 **Reading it.**
 
-- **The activities' sum over the wall time is the parallelism the phase got.** A phase on one goroutine, one Ingest stream, a Seal, or a Classify of one worker, adds up to its wall time; several streams or workers add up to more. A phase whose sum is well below its workers times its wall time didn't keep them busy.
+- **The activities' sum over the wall time is the parallelism the phase got.** A phase on one goroutine, one Ingest stream, a Seal, or a Classify of one worker, adds up to its wall time; several streams or workers add up to more. A SealRun that failed is the exception: its time is seal time, but `seal.wall_seconds` and `venn.run.duration{seal}` are the SealRun that sealed the run's, so after one the seal seconds add up to more than the wall time, and `venn.run.cost{seal}` of kind `compute` can exceed that of kind `wall`. A phase whose sum is well below its workers times its wall time didn't keep them busy.
 - **A large `client` share means the client is the limit**, at Ingest or at Classify: more workers, streams or CPUs won't make the run faster.
 - **`memory_wait` of `other_spill`, and `queue`, are interference from other runs.** Read them beside `venn.run.concurrency`, and compare runs with little of them, or adjust for it.
 - **`disk_read` and `disk_write` over the bytes**, `venn.disk.io`, is the throughput the run got from the volume; a large share of them says the volume, not the CPU, sets the run's time.

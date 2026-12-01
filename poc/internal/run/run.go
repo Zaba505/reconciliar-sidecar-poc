@@ -754,9 +754,17 @@ func (r *Run) BeginIngest() (*Ingest, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The stream's time begins before its counters are reserved, so that
+	// the reservation's wait is in its span. A stream that doesn't open
+	// counts that time too.
+	begun := time.Now()
+	notOpened := func() {
+		r.rec.IO(metrics.PhaseIngest).AddTime(&measure.Time{Span: time.Since(begun), Wait: r.takeWaits()})
+	}
 	// Reserving may spill this run, which takes r.mu: never reserve while
 	// holding it.
 	if err := r.acct.Reserve(streamBytes); err != nil {
+		notOpened()
 		if errors.Is(err, spill.ErrDiskExhausted) {
 			r.mu.Lock()
 			if r.state == Open && !r.deleted {
@@ -772,10 +780,11 @@ func (r *Run) BeginIngest() (*Ingest, error) {
 	if err := r.stateErr(Open); err != nil {
 		r.mu.Unlock()
 		r.acct.Release(streamBytes)
+		notOpened()
 		return nil, err
 	}
 	r.streams++
-	in := &Ingest{r: r, stream: r.rec.StreamBegan(), begun: time.Now()}
+	in := &Ingest{r: r, stream: r.rec.StreamBegan(), begun: begun}
 	r.mu.Unlock()
 	return in, nil
 }
