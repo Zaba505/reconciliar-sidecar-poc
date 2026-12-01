@@ -85,12 +85,14 @@ func New(pool *mem.Pool) *Buffer {
 	return b
 }
 
-// Append copies n records of side into blocks: rec(i) returns the key and
-// value of the i-th, which aren't kept. It reserves new blocks from the
-// pool, which may spill this buffer or another, and fails with the error
-// of the reservation. It returns how many records it copied: those it
-// copied before it failed are kept.
-func (b *Buffer) Append(side record.Side, n int, rec func(i int) (key, value []byte)) (int, error) {
+// Append copies n records of side into blocks: rec(i) returns the hash of
+// the i-th record's key, which must be record.Hash's, and its key and value,
+// which aren't kept. Append doesn't hash keys itself, so that the run manager
+// hashes each key once. It may call rec(i) more than once for the same i, in
+// order of i. It reserves new blocks from the pool, which may spill this
+// buffer or another, and fails with the error of the reservation. It returns
+// how many records it copied: those it copied before it failed are kept.
+func (b *Buffer) Append(side record.Side, n int, rec func(i int) (hash uint64, key, value []byte)) (int, error) {
 	var spare *block // reserved, not in a list
 	defer func() {
 		if spare != nil {
@@ -123,8 +125,8 @@ func (b *Buffer) Append(side record.Side, n int, rec func(i int) (key, value []b
 				return i, errTickets
 			}
 			for i < n {
-				k, v := rec(i)
-				if !blk.append(side, k, v, ticket) {
+				h, k, v := rec(i)
+				if !blk.append(side, h, k, v, ticket) {
 					break
 				}
 				i++
@@ -148,7 +150,7 @@ func (b *Buffer) Append(side record.Side, n int, rec func(i int) (key, value []b
 			return n, nil
 		}
 
-		k, v := rec(i)
+		_, k, v := rec(i)
 		need := record.Len(len(k), len(v))
 		if spare != nil {
 			if fits(need, len(spare.buf)) {

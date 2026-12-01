@@ -7,9 +7,9 @@
 // make a series per run. Every metric about a run carries the run's
 // attributes, venn.join.algorithm and venn.workload. Histograms recorded
 // once per run, at Seal or at the run's end, also carry venn.join.fallback
-// and venn.run.budget_ratio, which are final by then. Today every such
-// histogram is recorded at the run's end; those of Seal come with the data
-// shape.
+// and venn.run.budget_ratio, which are final by then: the data shape's at
+// Seal, and the rest at the run's end. Metrics recorded during a run, per
+// message or per stream, carry neither.
 package metrics
 
 import (
@@ -41,6 +41,22 @@ const (
 	FallbackKey  = attribute.Key("venn.join.fallback")
 	RatioKey     = attribute.Key("venn.run.budget_ratio")
 	PhaseKey     = attribute.Key("venn.phase")
+	SideKey      = attribute.Key("venn.side")
+	SmallerKey   = attribute.Key("venn.side.smaller")
+	PartKey      = attribute.Key("venn.data.part")
+	ClassKey     = attribute.Key("venn.size.class")
+	ScopeKey     = attribute.Key("venn.scope")
+	StatKey      = attribute.Key("venn.stat")
+)
+
+// The values of venn.data.part, venn.scope and venn.stat.
+const (
+	PartKeys          = "key"
+	PartValues        = "value"
+	ScopeStream       = "stream"
+	ScopeRun          = "run"
+	StatTotal         = "total"
+	StatMaxConcurrent = "max_concurrent"
 )
 
 // Run is the attributes every metric about a run carries.
@@ -155,13 +171,20 @@ type Instruments struct {
 	workersActive metric.Int64UpDownCounter
 	runData       metric.Int64Histogram
 	runDuration   metric.Float64Histogram
+	dataRecords   metric.Int64Histogram
+	dataBytes     metric.Int64Histogram
+	dataSizes     metric.Int64Counter
+	orderBreaks   metric.Int64Histogram
+	streams       metric.Int64Histogram
+	sidesOverlap  metric.Float64Histogram
+	messageSize   metric.Int64Histogram
 }
 
 // New creates the sidecar's synchronous instruments on a meter of mp.
 // Observe adds the observable ones once their sources exist.
 func New(mp metric.MeterProvider) (*Instruments, error) {
 	in := &Instruments{meter: mp.Meter(ScopeName)}
-	var errs [6]error
+	var errs [13]error
 	in.runCreated, errs[0] = in.meter.Int64Counter("venn.run.created",
 		metric.WithUnit("{run}"), metric.WithDescription("Runs created."))
 	in.runEnded, errs[1] = in.meter.Int64Counter("venn.run.ended",
@@ -174,6 +197,20 @@ func New(mp metric.MeterProvider) (*Instruments, error) {
 		"The key and value bytes of both sides of each run, at its end.")
 	in.runDuration, errs[5] = Float64Histogram(in.meter, "venn.run.duration", "s",
 		"Each run's wall time in each phase, at its end.")
+	in.dataRecords, errs[6] = Int64Histogram(in.meter, "venn.data.records", "{record}",
+		"The records of each side of each run, at Seal.")
+	in.dataBytes, errs[7] = Int64Histogram(in.meter, "venn.data.bytes", "By",
+		"The key bytes and the value bytes of each side of each run, at Seal.")
+	in.dataSizes, errs[8] = in.meter.Int64Counter("venn.data.sizes",
+		metric.WithUnit("{record}"), metric.WithDescription("Keys and values by log2 size class, at the end of each Ingest stream that committed."))
+	in.orderBreaks, errs[9] = Int64Histogram(in.meter, "venn.data.order.breaks", "{record}",
+		"Records whose key sorted before the previous key on its stream and side: each committed stream's, and each run's at Seal.")
+	in.streams, errs[10] = Int64Histogram(in.meter, "venn.ingest.streams", "{stream}",
+		"Each run's committed Ingest streams, and the most open at once, at Seal.")
+	in.sidesOverlap, errs[11] = Float64Histogram(in.meter, "venn.ingest.sides.overlap", "1",
+		"The share of each run's bytes that arrived while both sides were arriving, at Seal.")
+	in.messageSize, errs[12] = Int64Histogram(in.meter, "venn.ingest.message.size", "By",
+		"The size of each Ingest message, as decoded.")
 	if err := errors.Join(errs[:]...); err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}
@@ -292,7 +329,7 @@ func (in *Instruments) Workers(ctx context.Context, delta int64) {
 // RecordRunEnd records what a run measured, at its end: the end of its first
 // Classify that ended OK. It is called once per run.
 func (in *Instruments) RecordRunEnd(ctx context.Context, f Final, e RunEnd) {
-	in.runData.Record(ctx, int64(min(e.Data, math.MaxInt64)), f.attrs())
+	in.runData.Record(ctx, clamp(e.Data), f.attrs())
 	for _, p := range [...]struct {
 		phase string
 		d     time.Duration
@@ -300,3 +337,78 @@ func (in *Instruments) RecordRunEnd(ctx context.Context, f Final, e RunEnd) {
 		in.runDuration.Record(ctx, p.d.Seconds(), f.attrs(PhaseKey.String(p.phase)))
 	}
 }
+
+// StreamSide is what one committed Ingest stream gathered of one side.
+type StreamSide struct {
+	Side        string // venn.side: left or right
+	Records     uint64
+	OrderBreaks uint64
+	// Keys and values per log2 size class: element i is class i.
+	KeySizes, ValueSizes []uint64
+}
+
+// RecordStream records what a committed Ingest stream gathered: its keys and
+// values per size class in venn.data.sizes, and, for each side it had
+// records of, its order breaks in venn.data.order.breaks. It is called once
+// per stream, at its end.
+func (in *Instruments) RecordStream(ctx context.Context, r Run, sides [2]StreamSide) {
+	for _, s := range sides {
+		if s.Records == 0 {
+			continue
+		}
+		in.orderBreaks.Record(ctx, clamp(s.OrderBreaks), r.attrs(SideKey.String(s.Side), ScopeKey.String(ScopeStream)))
+		for _, p := range [...]struct {
+			part   string
+			counts []uint64
+		}{{PartKeys, s.KeySizes}, {PartValues, s.ValueSizes}} {
+			for class, n := range p.counts {
+				if n > 0 {
+					in.dataSizes.Add(ctx, clamp(n), r.attrs(SideKey.String(s.Side), PartKey.String(p.part), ClassKey.Int(class)))
+				}
+			}
+		}
+	}
+}
+
+// IngestMessage records the size of one Ingest message of side, as
+// decoded, in venn.ingest.message.size.
+func (in *Instruments) IngestMessage(ctx context.Context, r Run, side string, size int64) {
+	in.messageSize.Record(ctx, size, r.attrs(SideKey.String(side)))
+}
+
+// SealSide is one side's data shape at Seal.
+type SealSide struct {
+	Side                 string // venn.side: left or right
+	Smaller              bool   // venn.side.smaller: fewer bytes, or the left on a tie
+	Records              uint64
+	KeyBytes, ValueBytes uint64
+	OrderBreaks          uint64
+}
+
+// Seal is a run's data shape at Seal.
+type Seal struct {
+	Sides [2]SealSide
+	// The committed Ingest streams, and the most of them open at once.
+	Streams, MaxConcurrent uint64
+	// The share of bytes that arrived while both sides were arriving.
+	Overlap float64
+}
+
+// RecordSeal records a run's data shape, once, when it is sealed:
+// venn.data.records, venn.data.bytes, venn.data.order.breaks of scope
+// run, venn.ingest.streams and venn.ingest.sides.overlap.
+func (in *Instruments) RecordSeal(ctx context.Context, f Final, s Seal) {
+	for _, d := range s.Sides {
+		side := []attribute.KeyValue{SideKey.String(d.Side), SmallerKey.Bool(d.Smaller)}
+		in.dataRecords.Record(ctx, clamp(d.Records), f.attrs(side...))
+		in.dataBytes.Record(ctx, clamp(d.KeyBytes), f.attrs(append(side, PartKey.String(PartKeys))...))
+		in.dataBytes.Record(ctx, clamp(d.ValueBytes), f.attrs(append(side, PartKey.String(PartValues))...))
+		in.orderBreaks.Record(ctx, clamp(d.OrderBreaks), f.attrs(SideKey.String(d.Side), ScopeKey.String(ScopeRun)))
+	}
+	in.streams.Record(ctx, clamp(s.Streams), f.attrs(StatKey.String(StatTotal)))
+	in.streams.Record(ctx, clamp(s.MaxConcurrent), f.attrs(StatKey.String(StatMaxConcurrent)))
+	in.sidesOverlap.Record(ctx, s.Overlap, f.attrs())
+}
+
+// clamp returns n as an int64, at most MaxInt64.
+func clamp(n uint64) int64 { return int64(min(n, math.MaxInt64)) }

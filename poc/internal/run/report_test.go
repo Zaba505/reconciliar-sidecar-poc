@@ -75,19 +75,77 @@ func wantSidecar() *vennv1.Sidecar {
 	}
 }
 
-// shapeOf returns the side totals of records.
-func shapeOf(records []oracle.Record) *vennv1.DataShape {
-	d := &vennv1.DataShape{Left: &vennv1.SideShape{}, Right: &vennv1.SideShape{}}
-	for _, r := range records {
-		s := d.Left
-		if r.Side == oracle.Right {
-			s = d.Right
+// shapeOf counts the data shape of streams, each the records of one
+// committed stream in the order it sent them, directly: each side's totals,
+// size classes and order breaks, and the streams. The arrival figures,
+// which depend on how the streams interleave, are left to the caller.
+func shapeOf(streams ...[]oracle.Record) *vennv1.DataShape {
+	d := &vennv1.DataShape{Left: &vennv1.SideShape{}, Right: &vennv1.SideShape{}, Streams: uint32(len(streams))}
+	// class is the log2 size class of n bytes, counted out.
+	class := func(n int) int {
+		c := 0
+		for ; n > 0; n >>= 1 {
+			c++
 		}
-		s.Records++
-		s.KeyBytes += uint64(len(r.Key))
-		s.ValueBytes += uint64(len(r.Value))
+		return c
+	}
+	bump := func(classes *[]uint64, n int) {
+		for len(*classes) <= class(n) {
+			*classes = append(*classes, 0)
+		}
+		(*classes)[class(n)]++
+	}
+	for _, stream := range streams {
+		var last [2][]byte
+		var seen [2]bool
+		for _, r := range stream {
+			s := d.Left
+			if r.Side == oracle.Right {
+				s = d.Right
+			}
+			s.Records++
+			s.KeyBytes += uint64(len(r.Key))
+			s.ValueBytes += uint64(len(r.Value))
+			bump(&s.KeySizes, len(r.Key))
+			bump(&s.ValueSizes, len(r.Value))
+			if seen[r.Side] && string(r.Key) < string(last[r.Side]) {
+				s.OrderBreaks++
+			}
+			last[r.Side], seen[r.Side] = r.Key, true
+		}
 	}
 	return d
+}
+
+// overlapOf returns the share of msgs's bytes, sent one after another, that
+// arrived while both sides were arriving: those of the messages from the
+// first of the side that began last to the last of the side that ended
+// first.
+func overlapOf(msgs []message) float64 {
+	first, last := [2]int{-1, -1}, [2]int{}
+	var total uint64
+	bytesOf := func(m message) uint64 {
+		var n uint64
+		for _, r := range m.records {
+			n += uint64(len(r.GetKey()) + len(r.GetValue()))
+		}
+		return n
+	}
+	for i, m := range msgs {
+		if first[m.side] < 0 {
+			first[m.side] = i
+		}
+		last[m.side] = i
+		total += bytesOf(m)
+	}
+	if first[0] < 0 || first[1] < 0 || total == 0 {
+		return 0
+	}
+	var both uint64
+	for i := max(first[0], first[1]); i <= min(last[0], last[1]); i++ {
+		both += bytesOf(msgs[i])
+	}
+	return float64(both) / float64(total)
 }
 
 // classifyReport joins r and returns its results and the report, and
@@ -191,8 +249,11 @@ func TestReport_Seal_and_Classify(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		data := shapeOf(asRecords(left...), asRecords(right...))
+		data.StreamsMaxConcurrent = 2 // the stream abandoned isn't counted
+		data.SidesOverlap = 0         // the right side began once the left had ended
 		want := &vennv1.SealReport{
-			Data:    shapeOf(records),
+			Data:    data,
 			Ingest:  &vennv1.Usage{WallSeconds: 4},
 			Seal:    &vennv1.Usage{WallSeconds: 0}, // nothing to write, so no time passes
 			Sidecar: wantSidecar(),
@@ -411,8 +472,20 @@ func TestReport_Seal_of_a_run_that_spilled(t *testing.T) {
 	}
 	sealing := time.Since(start)
 	report := sealed.GetReport()
-	if !proto.Equal(report.GetData(), shapeOf(records)) {
-		t.Errorf("data %v, want %v", report.GetData(), shapeOf(records))
+	// ingestStreams deals the messages out to 3 streams, open at once, and
+	// sends them one after another.
+	var streams [3][]oracle.Record
+	for i, m := range msgs {
+		streams[i%3] = append(streams[i%3], asRecords(m)...)
+	}
+	data := shapeOf(streams[:]...)
+	data.StreamsMaxConcurrent = 3
+	data.SidesOverlap = overlapOf(msgs)
+	if !proto.Equal(report.GetData(), data) {
+		t.Errorf("data %v, want %v", report.GetData(), data)
+	}
+	if n := len(records); n != int(data.Left.Records+data.Right.Records) {
+		t.Errorf("%d records generated, %d counted", n, data.Left.Records+data.Right.Records)
 	}
 	if s := report.GetSeal().GetWallSeconds(); s <= 0 || s > sealing.Seconds() {
 		t.Errorf("Seal's wall time %v s, want above 0 and at most the %v SealRun took", s, sealing)

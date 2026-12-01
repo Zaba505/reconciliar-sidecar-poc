@@ -23,7 +23,9 @@ type rec struct {
 
 func appendAll(t testing.TB, b *Buffer, side record.Side, recs ...rec) error {
 	t.Helper()
-	n, err := b.Append(side, len(recs), func(i int) ([]byte, []byte) { return recs[i].key, recs[i].value })
+	n, err := b.Append(side, len(recs), func(i int) (uint64, []byte, []byte) {
+		return record.Hash(recs[i].key), recs[i].key, recs[i].value
+	})
 	if err == nil && n != len(recs) {
 		t.Fatalf("Append copied %d of %d records without an error", n, len(recs))
 	}
@@ -206,10 +208,44 @@ func TestBuffer_a_record_larger_than_a_block_gets_its_own(t *testing.T) {
 	}
 }
 
+// TestBuffer_keeps_the_hash_it_is_given checks that Append writes the hash
+// rec returns, and hashes nothing itself: the run manager hashes each key
+// once.
+func TestBuffer_keeps_the_hash_it_is_given(t *testing.T) {
+	pool := mem.NewPool(1 << 20)
+	b := New(pool)
+	keys := [][]byte{[]byte("a"), []byte("b"), []byte("c")}
+	hashes := map[string]uint64{"a": 3, "b": 1, "c": 2}
+	if _, err := b.Append(record.Left, len(keys), func(i int) (uint64, []byte, []byte) {
+		return hashes[string(keys[i])], keys[i], nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := &spiller{}
+	if err := b.Spill(s.write); err != nil {
+		t.Fatal(err)
+	}
+	snap := b.Pin()
+	defer b.Unpin()
+	var got []string
+	for _, f := range snap.Files {
+		for _, r := range s.files[f].recs {
+			h, _, k, _ := record.Decode(r)
+			if h != hashes[string(k)] {
+				t.Errorf("key %q written with hash %d, want the %d it was given", k, h, hashes[string(k)])
+			}
+			got = append(got, string(k))
+		}
+	}
+	if want := []string{"b", "c", "a"}; !slices.Equal(got, want) {
+		t.Errorf("spilled %q, want %q: in the order of the hashes given", got, want)
+	}
+}
+
 func TestBuffer_fails_when_the_pool_is_exhausted(t *testing.T) {
 	pool := mem.NewPool(4 << 10)
 	b := New(pool)
-	n, err := b.Append(record.Left, 2, func(i int) ([]byte, []byte) { return []byte("k"), nil })
+	n, err := b.Append(record.Left, 2, func(i int) (uint64, []byte, []byte) { return record.Hash([]byte("k")), []byte("k"), nil })
 	if !errors.Is(err, mem.ErrExhausted) || n != 0 {
 		t.Errorf("Append under a budget smaller than a block: %d, %v; want 0 and ErrExhausted", n, err)
 	}

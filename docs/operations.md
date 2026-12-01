@@ -65,7 +65,7 @@ Histograms recorded once per run, at Seal or at the run's end, also carry two at
 - `venn.join.fallback`: `true` if the run fell back to another algorithm. Always `false` for now.
 - `venn.run.budget_ratio`: the run's data, the key and value bytes of both sides, over the memory budget: `under_1`, `1_to_10`, `10_to_100` or `over_100`. Each class includes its lower bound, so a run of exactly the budget is `1_to_10`. Compare runs' costs within one class, since a small run's fixed costs weigh more.
 
-Today both such histograms, `venn.run.data` and `venn.run.duration`, are recorded at the run's end; those recorded at Seal come with the data shape.
+The data shape's histograms are recorded at Seal, and `venn.run.data` and `venn.run.duration` at the run's end. Metrics recorded during a run, per Ingest message or per stream, carry neither attribute, since one run would otherwise be split across their values.
 
 A run's **end** is the end of its first Classify that ends `OK`, so that a run counts once however often it is classified. A run deleted without one has no end; `venn.run.ended` still counts it.
 
@@ -86,6 +86,20 @@ A run's **end** is the end of its first Classify that ends `OK`, so that a run c
 | `venn.errors` | Counter | `{error}` | `rpc.method`, as otelgrpc names it (`venn.v1.Venn/Ingest`); `venn.error.reason`, the `ErrorDetail` reason (`MEMORY_EXHAUSTED`); run attributes when the run is known | Each RPC that ends with an `ErrorDetail` |
 | `venn.run.data` | Histogram | `By` | Run attributes, `venn.join.fallback`, `venn.run.budget_ratio` | At the run's end: the key and value bytes of both sides, the denominator of every cost per GiB |
 | `venn.run.duration` | Histogram | `s` | The same; `venn.phase`: `ingest`, `seal`, `classify` | At the run's end, one per phase: `ingest` from the first Ingest message to the end of the last stream; `seal`, the SealRun that sealed the run; `classify`, its first Classify that ended `OK` |
+
+### The data shape
+
+Gathered by the run manager as Ingest hands it records, whatever the run's algorithm, in counters local to each stream: no instrument is called per record. A stream's counters, about 1 KiB, and a copy of the last key of each side are reserved from the memory pool while it is open. If the pool has no room for the counters, the Ingest fails with `MEMORY_EXHAUSTED` and the run stays as it was; if making room hits the disk limit, the Ingest fails with `DISK_EXHAUSTED` and the run fails, as it does when a message hits it. A stream that commits adds its counts to the run's; one that fails adds nothing, and records none of the metrics below but `venn.ingest.message.size`, which records every message, accepted or not. A run that fails before Seal records only its messages' sizes and its committed streams' metrics. The run also keeps 16 bytes per committed stream, outside the pool, to work out the most open at once.
+
+| Metric | Instrument | Unit | Attributes | Recorded |
+|---|---|---|---|---|
+| `venn.data.records` | Histogram | `{record}` | Run attributes, `venn.join.fallback`, `venn.run.budget_ratio`; `venn.side`: `left`, `right`; `venn.side.smaller`: `true` for the side with fewer key and value bytes, the left on a tie | At Seal, one per side: its records, empty keys included |
+| `venn.data.bytes` | Histogram | `By` | The same; `venn.data.part`: `key`, `value` | At Seal, one per side and part: its key bytes, or its value bytes |
+| `venn.data.sizes` | Counter | `{record}` | Run attributes; `venn.side`; `venn.data.part`; `venn.size.class`: a log2 class, an integer: 0 is 0 bytes, and class i holds 2^(i−1) up to 2^i − 1 bytes | At the end of each committed stream, one per side, part and class it counted: the keys, or values, of that size |
+| `venn.data.order.breaks` | Histogram | `{record}` | Run attributes; `venn.side`; `venn.scope`: `stream`, or `run` with `venn.join.fallback` and `venn.run.budget_ratio` | The records whose key sorted before the previous key of the same side on its stream, in unsigned byte order: at the end of each committed stream, one per side it sent (`stream`); and the run's total at Seal, one per side (`run`). A run whose total is 0 arrived sorted |
+| `venn.ingest.streams` | Histogram | `{stream}` | Run attributes, `venn.join.fallback`, `venn.run.budget_ratio`; `venn.stat`: `total`, `max_concurrent` | At Seal: the run's committed streams, and the most of them open at once |
+| `venn.ingest.sides.overlap` | Histogram | `1` | Run attributes, `venn.join.fallback`, `venn.run.budget_ratio` | At Seal: the share of the run's key and value bytes that arrived while both sides were arriving, from the first message of the side that began last to the last message of the side that ended first. 0 if the sides arrived one after the other |
+| `venn.ingest.message.size` | Histogram | `By` | Run attributes; `venn.side` | Each Ingest message, whether or not its records were accepted: its size as decoded, against `VENN_MAX_RECV_MESSAGE_BYTES` |
 
 Histogram boundaries, one set per unit:
 
@@ -109,7 +123,9 @@ Each run's figures, kept together, are returned to the client and logged with th
 
 | Report | Field | What it holds |
 |---|---|---|
-| `SealReport` | `data.left`, `data.right` | Each side's `records`, `key_bytes` and `value_bytes`, empty keys included |
+| `SealReport` | `data.left`, `data.right` | Each side's `records`, `key_bytes` and `value_bytes`, empty keys included; `order_breaks`, as `venn.data.order.breaks` counts them; and `key_sizes` and `value_sizes`, the keys and values per log2 size class, element i for class i as `venn.size.class` numbers them, up to the last class that isn't empty |
+| | `data.streams`, `data.streams_max_concurrent` | The run's committed Ingest streams, and the most of them open at once |
+| | `data.sides_overlap` | The share of bytes that arrived while both sides were arriving, as `venn.ingest.sides.overlap` |
 | | `ingest.wall_seconds` | From the first Ingest message to the end of the last stream, committed or not |
 | | `seal.wall_seconds` | The SealRun that sealed the run: writing what a run that spilled still held, and merging its files |
 | | `sidecar` | The sidecar that served the run: `id`, its `service.instance.id`, which is `HOSTNAME`, the pod's name in Kubernetes; `memory_budget_bytes`, `disk_limit_bytes`, `join_parallelism`, `max_runs`, and `spill_codec`, the codec its run files are written with |

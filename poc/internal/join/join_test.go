@@ -123,7 +123,9 @@ func (e *env) ingest(t testing.TB, recs []oracle.Record, per int) {
 			j++
 		}
 		msg := recs[i:j]
-		if _, err := e.buf.Append(record.Side(msg[0].Side), len(msg), func(k int) ([]byte, []byte) { return msg[k].Key, msg[k].Value }); err != nil {
+		if _, err := e.buf.Append(record.Side(msg[0].Side), len(msg), func(k int) (uint64, []byte, []byte) {
+			return record.Hash(msg[k].Key), msg[k].Key, msg[k].Value
+		}); err != nil {
 			t.Fatalf("Append: %v", err)
 		}
 		i = j
