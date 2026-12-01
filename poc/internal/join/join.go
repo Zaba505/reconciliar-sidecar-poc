@@ -144,8 +144,9 @@ type Limit string
 const (
 	// LimitNone is a Join that runs the workers it wanted.
 	LimitNone Limit = "none"
-	// LimitMatch is a Join whose workers' largest Matches would take more
-	// than three quarters of the budget.
+	// LimitMatch is a Join whose workers would take more than three
+	// quarters of the budget, each with room for its largest Match and its
+	// output batch: maxWorkers' rule.
 	LimitMatch Limit = "match"
 	// LimitTasks is a Join of fewer tasks than the workers it wanted: a run
 	// of too few bytes, or of too few fences with any.

@@ -230,8 +230,9 @@ func (o *observer) state() (sorts, records [2]int, spills int) {
 // TestBuffer_tells_its_observer_each_blocks_sort_once fills blocks, which
 // their writer sorts, spills one partly full, which the spill sorts, and
 // seals with one partly full, which Seal sorts: the records sorted add up
-// to those appended, so no block is sorted twice or not at all, and each
-// spill that wrote a file is told once.
+// to those appended, so no block is sorted twice or not at all, though a
+// spill failed and records were appended after it, and each spill that
+// wrote a file is told once.
 func TestBuffer_tells_its_observer_each_blocks_sort_once(t *testing.T) {
 	pool := mem.NewPool(1 << 20)
 	o := &observer{}
@@ -266,12 +267,15 @@ func TestBuffer_tells_its_observer_each_blocks_sort_once(t *testing.T) {
 	if sorts[0] != full+1 || records[0] != appended || spills != 0 {
 		t.Fatalf("after a failed spill: %v sorts of %v records, %d spills; want the partly full block's sort too, of every record, and no spill", sorts, records, spills)
 	}
+	// The blocks a failed spill keeps are full: appends after it fill a new
+	// one, which the next spill sorts, and the kept ones it doesn't.
+	add(1000)
 	s.err = nil
 	if err := b.Spill(s.write); err != nil {
 		t.Fatal(err)
 	}
-	if sorts2, records2, spills := o.state(); sorts2 != sorts || records2 != records || spills != 1 {
-		t.Fatalf("after the spill: %v sorts of %v records, %d spills; want no more sorts, and one spill", sorts2, records2, spills)
+	if sorts, records, spills = o.state(); records[0] != appended || records[1] != 0 || spills != 1 {
+		t.Fatalf("after the spill: %v sorts of %v records, %d spills; want every record sorted once, and one spill", sorts, records, spills)
 	}
 
 	// Seal sorts the partly full block left; a spill after it sorts none.
