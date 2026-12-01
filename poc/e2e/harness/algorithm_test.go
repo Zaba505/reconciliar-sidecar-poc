@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -24,6 +25,19 @@ func TestParseAlgorithm(t *testing.T) {
 	for _, ja := range []*vennv1.JoinAlgorithm{nil, {}} {
 		if name := AlgorithmOf(ja); name != "" {
 			t.Errorf("AlgorithmOf(%v) = %q, want none", ja, name)
+		}
+	}
+}
+
+func TestAlgorithms(t *testing.T) {
+	got := Algorithms()
+	if want := []string{"sort_merge", "hash"}; !slices.Equal(got, want) {
+		t.Errorf("Algorithms() = %v, want %v", got, want)
+	}
+	for _, name := range got {
+		ja, err := ParseAlgorithm(name)
+		if err != nil || AlgorithmOf(ja) != name {
+			t.Errorf("ParseAlgorithm(%s) = %v, %v; want it named", name, ja, err)
 		}
 	}
 }

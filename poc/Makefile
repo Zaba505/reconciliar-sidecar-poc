@@ -18,7 +18,7 @@ RUN_MEMORY ?= 1g
 
 # The join algorithms make e2e runs the suite with, once each: every run a
 # test creates names the algorithm, through VENN_E2E_ALGORITHM.
-E2E_ALGORITHMS ?= sort_merge
+E2E_ALGORITHMS ?= sort_merge hash
 
 # make reference installs its pinned generators in TOOLS and puts it first
 # on PATH, so an older avroc elsewhere can't change the code it generates.

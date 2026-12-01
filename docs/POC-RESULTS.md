@@ -8,6 +8,8 @@ The second pass agreed with it, where a difference is the gap between the two pa
 
 The previous measurements, of the hash-bucket design this replaced, are in this file's history (`git show 670db13:poc/POC-RESULTS.md`). [Against the bucket design](#against-the-bucket-design) compares the two.
 
+Since then the sidecar has a second join algorithm, `hash` ([proposal v2](proposal/v2/README.md)). Everything from [Method](#method) on measures `sort_merge`, as the POC was before v2. [`sort_merge` against `hash`](#sort_merge-against-hash) measures both, on 2026-12-01, on the same data.
+
 ## Summary
 
 - **Ingest is faster, and spills are a hundred to a thousand times fewer.** At 10 GiB under a 128 MiB budget, ingest took 46.9 s against 70.7 s for the bucket design, and wrote 92 run files against 149,652 spill files. Across the scenarios ingest took 16 to 42% less time, except the 1 GiB default-budget run, which fits in about three budgets and took the same time.
@@ -19,6 +21,83 @@ The previous measurements, of the hash-bucket design this replaced, are in this 
 - **Go's garbage collector is still the gap.** With `GOMEMLIMIT` unset, the peak resident set was 2.3 to 2.9 times the pool's peak, and with the default budget of 70% of the container limit the container was OOM-killed 1.6 to 1.9 s into ingest, at both 1 GiB and 10 GiB.
 - **`GOMEMLIMIT` at 90% of the container limit closes it,** as before. All 7 default-budget runs with it completed, at 1.29 to 1.31 times the budget, or 90 to 91% of the container limit.
 - **Throughput on this machine,** in key and value bytes, for Payment and BankLine records as protobuf: ingest ran at 213 to 218 MiB/s and the join at 374 to 493 MiB/s. Across the other profiles at 10 GiB, ingest ran at 173 to 355 MiB/s and the join at 424 to 583 MiB/s, or 1.0 to 2.8 M records/s. The disk peak was 1.02 to 1.07 times the key and value bytes, and 1.24 times for Tiny records.
+
+- **`hash` ran as `hash` only on runs about the size of its share,** and was slower there. On every scenario above, both sides of about the same size and the data several budgets or more, it fell back to `sort_merge` at Ingest and then took about as long as `sort_merge`, −7% to +15%. See [`sort_merge` against `hash`](#sort_merge-against-hash).
+
+## `sort_merge` against `hash`
+
+`TestMeasure` now runs every scenario once per algorithm, `sort_merge` and then `hash`, each with its default settings, one right after the other on the same data. It ran once on 2026-12-01, and added three scenarios small enough to fit the default budget, which ran three times.
+
+| | |
+|---|---|
+| Machine | The same as in [Method](#method): AMD Ryzen 9 5950X (32 CPUs), 31 GB RAM, NVMe, now Linux 7.3.6 (Fedora 44) |
+| Engine | Rootless podman 5.8.9, image `venn-sidecar:dev` (image ID `6e9888af75cd`) built by `make image` from the branch of [#32](https://github.com/Zaba505/reconciliar-sidecar-poc/issues/32), on `4635b32`; Go 1.27.0 |
+| Container | `--memory=512m --memory-swap=512m`, no `--cpus`, as before |
+| Data directory | `/var/tmp/venn-e2e-nocomp`, made empty with `chattr +m` on the same btrfs filesystem, mounted `compress=zstd:1`. Every RESULT records the attribute as set and the files as not compressed |
+| Run | `CreateRun` named the algorithm with its default settings: `sort_merge` with `max_join_files` 0, and `hash` with `memory_percent` 50. Each RESULT records the algorithm named, the one SealRun reported, and the fallback's stage and reason |
+| Data, client, scenarios | As in [Method](#method), plus three runs that fit the default budget of 358 MiB with `GOMEMLIMIT` 90%: Payment/BankLine as protobuf at 128 MiB and 256 MiB, and Tiny as protobuf at 64 MiB |
+| Repeats | One pass of 1,119 s for the grid, and three of the small runs, which agreed to within 0.1 s |
+
+Every result of both algorithms was checked by the streaming verifier: the two gave the same results on every run. Their reports' data shapes and estimates matched too, as the unit tests require, where both run-sealed records were captured: one of `hash`'s, CardSettlement's, wasn't read from the container's log.
+
+### Where `hash` fits
+
+`hash` keeps the smaller side, its build side, in a table, and, until each key is emitted, every value of the larger side whose key is on both sides. Its Seal reads the larger side once, the probe pass, to measure that, and falls back if it is more than its share of the budget, here 50% of 358 MiB, or 179 MiB. The times and peaks are the range over the three passes:
+
+| Data | Size | Algorithm | Ran as | Ingest | Seal | Classify | Total | Pool peak | VmHWM |
+|---|---|---|---|---|---|---|---|---|---|
+| Payment/BankLine, protobuf | 128 MiB | `sort_merge` | `sort_merge` | 0.37 to 0.40 s | 0.00 s | 0.32 to 0.34 s | 0.70 to 0.72 s | 179 to 181 MiB | 278 to 313 MiB |
+| Payment/BankLine, protobuf | 128 MiB | `hash` | `hash`, needing 154 MiB | 0.37 to 0.38 s | 0.08 to 0.09 s | 0.36 to 0.41 s | 0.81 to 0.88 s | 265 to 266 MiB | 354 to 357 MiB |
+| Payment/BankLine, protobuf | 256 MiB | `sort_merge` | `sort_merge` | 0.74 to 0.75 s | 0.00 s | 0.66 to 0.70 s | 1.41 to 1.45 s | 321 to 323 MiB | 442 to 444 MiB |
+| Payment/BankLine, protobuf | 256 MiB | `hash` | `sort_merge`: fell back at Seal, needing 303 MiB | 0.76 to 0.77 s | 0.25 to 0.26 s | 0.64 to 0.68 s | 1.65 to 1.70 s | 330 to 331 MiB | 445 to 457 MiB |
+| Tiny, protobuf | 64 MiB | `sort_merge` | `sort_merge` | 0.22 to 0.23 s | 0.00 to 0.01 s | 0.50 to 0.59 s | 0.73 to 0.82 s | 142 to 143 MiB | 281 to 293 MiB |
+| Tiny, protobuf | 64 MiB | `hash` | `hash`, needing 136 MiB | 0.22 s | 0.29 to 0.30 s | 0.67 to 0.71 s | 1.18 to 1.22 s | 273 to 276 MiB | 422 to 441 MiB |
+
+- **What `hash` needs is about the run's matched data,** not its smaller side: 1.2 times the key and value bytes for Payment/BankLine, where 93% of keys are on both sides, and 2.1 times for Tiny records, whose table entries outweigh them. The 128 MiB run's build side was BankLine's 62 MiB, its table 21 MiB, and the values it held 66 MiB.
+- **None of these runs spilled,** so `sort_merge` sorted each block as it filled and Seal had nothing to write. `hash` saved no sort, and paid for its probe pass at Seal, 0.08 to 0.3 s, and a slower Classify, 0.02 to 0.2 s more. Its pool peak was the run's blocks and what the probe pass measured for the Classify, 1.5 to 1.9 times `sort_merge`'s.
+- **A fallback at Seal** cost the probe pass and the sort, 0.25 s at 256 MiB, and the Classify then took as long as `sort_merge`'s.
+
+### Runs larger than the budget
+
+Every `hash` run of the scenarios above fell back at Ingest with `build_too_large`, at a spill that found its smaller side alone outgrowing the share. From then on it was `sort_merge`'s run: Seal converted the unsorted files written before the fallback into sorted runs, and the Classify merged them.
+
+| Data (left / right) | Scenario (total size, budget, `GOMEMLIMIT`) | `sort_merge`: Ingest / Seal / Classify | `sort_merge`: total | `hash`, fallen back: Ingest / Seal / Classify | `hash`: total | Difference |
+|---|---|---|---|---|---|---|
+| Payment/BankLine, protobuf | 1 GiB, 128 MiB budget, `GOMEMLIMIT` unset | 4.7 / 0.02 / 2.6 s | 7.3 s | 4.6 / 0.29 / 2.4 s | 7.3 s | 0% |
+| Payment/BankLine, protobuf | 1 GiB, 128 MiB budget, `GOMEMLIMIT` 90% | 4.7 / 0.02 / 2.3 s | 7.0 s | 4.7 / 0.30 / 2.2 s | 7.2 s | +3% |
+| Payment/BankLine, protobuf | 1 GiB, default budget, `GOMEMLIMIT` 90% | 4.7 / 0.11 / 2.2 s | 7.0 s | 4.4 / 0.95 / 2.6 s | 8.0 s | +15% |
+| Payment/BankLine, protobuf | 10 GiB, 128 MiB budget, `GOMEMLIMIT` unset | 51.6 / 0.05 / 23.1 s | 74.8 s | 47.3 / 0.34 / 21.6 s | 69.2 s | −7% |
+| Payment/BankLine, protobuf | 10 GiB, 128 MiB budget, `GOMEMLIMIT` 90% | 47.7 / 0.06 / 21.3 s | 69.0 s | 47.0 / 0.36 / 19.9 s | 67.2 s | −3% |
+| Payment/BankLine, protobuf | 10 GiB, default budget, `GOMEMLIMIT` 90% | 49.6 / 0.02 / 21.2 s | 70.8 s | 48.2 / 0.85 / 20.3 s | 69.4 s | −2% |
+| Payment/BankLine, Avro | 10 GiB, default budget, `GOMEMLIMIT` 90% | 54.4 / 0.44 / 24.3 s | 79.1 s | 55.1 / 0.68 / 23.2 s | 79.0 s | 0% |
+| Payment/BankLine, JSON | 10 GiB, default budget, `GOMEMLIMIT` 90% | 32.0 / 0.16 / 17.7 s | 49.9 s | 31.8 / 0.87 / 16.0 s | 48.7 s | −2% |
+| CardSettlement, protobuf | 10 GiB, default budget, `GOMEMLIMIT` 90% | 58.6 / 0.49 / 25.9 s | 85.0 s | 59.3 / 0.49 / 24.2 s | 83.9 s | −1% |
+| Envelope, protobuf | 10 GiB, default budget, `GOMEMLIMIT` 90% | 29.0 / 0.08 / 13.9 s | 43.0 s | 28.9 / 0.73 / 13.1 s | 42.7 s | −1% |
+| Tiny, protobuf | 275 MiB, 128 MiB budget, `GOMEMLIMIT` unset | 2.2 / 0.23 / 2.0 s | 4.4 s | 2.3 / 0.24 / 2.1 s | 4.6 s | +4% |
+| Tiny, protobuf | 275 MiB, 128 MiB budget, `GOMEMLIMIT` 90% | 2.1 / 0.24 / 2.3 s | 4.6 s | 2.3 / 0.24 / 2.2 s | 4.7 s | +1% |
+| Old generator, 1000-byte values | 10 GiB, default budget, `GOMEMLIMIT` 90% | 22.0 / 0.16 / 11.5 s | 33.6 s | 21.6 / 0.38 / 12.6 s | 34.7 s | +3% |
+
+The difference is of the totals before rounding. Both algorithms were OOM-killed 1.0 to 1.3 s into ingest in the two default-budget scenarios without `GOMEMLIMIT`, as before.
+
+| Scenario | `sort_merge`: run files, pool peak, VmHWM | `hash`: run files, pool peak, VmHWM | Estimated need: `sort_merge` / `hash` |
+|---|---|---|---|
+| Payment/BankLine, Avro, 10 GiB, default budget, `GOMEMLIMIT` 90% | 33, 356.5 MiB, 469 MiB | 34, 356.6 MiB, 462 MiB | 111 MiB / 11.88 GiB |
+| Payment/BankLine, JSON, 10 GiB, default budget, `GOMEMLIMIT` 90% | 31, 356.9 MiB, 465 MiB | 31, 356.9 MiB, 468 MiB | 111 MiB / 10.34 GiB |
+| Old generator, 10 GiB, default budget, `GOMEMLIMIT` 90% | 30, 356.9 MiB, 466 MiB | 31, 356.8 MiB, 468 MiB | 111 MiB / 9.01 GiB |
+| CardSettlement, protobuf, 10 GiB, default budget, `GOMEMLIMIT` 90% | 34, 356.5 MiB, 465 MiB | 34, 356.5 MiB, 467 MiB | 111 MiB / 12.79 GiB |
+| Envelope, protobuf, 10 GiB, default budget, `GOMEMLIMIT` 90% | 31, 356.9 MiB, 469 MiB | 31, 356.9 MiB, 467 MiB | 111 MiB / 10.48 GiB |
+| Payment/BankLine, protobuf, 10 GiB, 128 MiB budget, `GOMEMLIMIT` 90% | 92, 126.5 MiB, 391 MiB | 92, 126.5 MiB, 341 MiB | 111 MiB / 11.64 GiB |
+| Payment/BankLine, protobuf, 10 GiB, 128 MiB budget, `GOMEMLIMIT` unset | 92, 126.5 MiB, 332 MiB | 92, 126.5 MiB, 337 MiB | 111 MiB / 11.64 GiB |
+| Payment/BankLine, protobuf, 10 GiB, default budget, `GOMEMLIMIT` 90% | 33, 356.6 MiB, 467 MiB | 33, 356.6 MiB, 465 MiB | 111 MiB / 11.64 GiB |
+| Payment/BankLine, protobuf, 1 GiB, 128 MiB budget, `GOMEMLIMIT` 90% | 10, 126.5 MiB, 326 MiB | 10, 126.5 MiB, 330 MiB | 35 MiB / 1.19 GiB |
+| Payment/BankLine, protobuf, 1 GiB, 128 MiB budget, `GOMEMLIMIT` unset | 10, 126.5 MiB, 326 MiB | 10, 126.5 MiB, 334 MiB | 35 MiB / 1.19 GiB |
+| Payment/BankLine, protobuf, 1 GiB, default budget, `GOMEMLIMIT` 90% | 4, 356.5 MiB, 466 MiB | 4, 356.5 MiB, 465 MiB | 35 MiB / 1.19 GiB |
+| Tiny, protobuf, 275 MiB, 128 MiB budget, `GOMEMLIMIT` 90% | 4, 126.3 MiB, 303 MiB | 4, 126.3 MiB, 301 MiB | 18 MiB / 0.57 GiB |
+| Tiny, protobuf, 275 MiB, 128 MiB budget, `GOMEMLIMIT` unset | 4, 126.3 MiB, 304 MiB | 4, 126.3 MiB, 298 MiB | 18 MiB / 0.57 GiB |
+
+- **The difference is within this machine's noise,** −7% to +15%, which a single pass can't narrow; the earlier passes differed by up to 25% in join time. Seal took as long or longer after a fallback, 0.24 to 0.95 s against 0.02 to 0.49 s, for the conversion, and two runs ended with one run file more.
+- **The memory was the same:** the pool peaks to within 0.1 MiB, and the peak resident set within the earlier passes' 8%, but for the 10 GiB 128 MiB-budget run with `GOMEMLIMIT` 90%, where `sort_merge`'s was 391 MiB and `hash`'s 341 MiB, both well under the limit.
+- **The estimates say so before a run is tried.** Every run's report, under either algorithm, estimated `hash`'s need at 0.9 to 2.1 times the run's key and value bytes, against `sort_merge`'s 18 to 111 MiB, so a client can read from one `sort_merge` run that `hash` won't fit the next one like it.
 
 ## Method
 

@@ -1,6 +1,13 @@
 # Design
 
-The sidecar runs next to your application, in the same pod. Your application streams records for a left and a right side into a **run**, seals it, then streams back every key classified as left only, right only or both. The sidecar never holds more than its memory budget. When the budget is full it sorts what it holds and writes it as one run file, and the join merges a run's files, holding one key at a time.
+The sidecar runs next to your application, in the same pod. Your application streams records for a left and a right side into a **run**, seals it, then streams back every key classified as left only, right only or both. The sidecar never holds more than its memory budget.
+
+Every run is stored and joined by the join algorithm your application named for it at CreateRun, with that algorithm's settings ([Proposal v2](proposal/v2/README.md)). The sidecar has two, behind one [engine interface](#the-engine-interface), and both return the same results for the same input:
+
+- **`sort_merge`**, v1's engine. When the budget is full it sorts what it holds and writes it as one run file, and the join merges a run's files, holding one key at a time. Most of this document describes it.
+- **`hash`**. It keeps the smaller side in a table and streams the larger side past it, sorting neither. When the budget is full it writes a side as it is; at Seal it measures what a Classify will hold, and if that won't fit its share of the budget, the run falls back to `sort_merge` before any result is sent, and SealRun says so. See [The engine interface](#the-engine-interface).
+
+Whatever the algorithm, the run manager measures each run's data shape as records arrive, and every run's SealRun and Classify report it, with the memory each algorithm would need for the run and where its time, IO and memory went, in the same terms, so that runs of different algorithms can be compared.
 
 ## Components
 
@@ -11,10 +18,10 @@ flowchart TB
   subgraph Sidecar["venn-sidecar container"]
     API["gRPC API<br/>TLS :7443"]
     Runs["Run manager"]
-    Blocks["Blocks<br/>records + sort entries"]
-    Join["Join engine<br/>merge + emit"]
+    Blocks["Blocks<br/>sorted: sort_merge<br/>unsorted: hash"]
+    Join["Join<br/>merge: sort_merge<br/>table: hash"]
     Pool["Memory pool<br/>one budget"]
-    Disk[("Sorted run files")]
+    Disk[("Run files")]
   end
 
   App -- "CreateRun · Ingest<br/>SealRun · Classify · DeleteRun" --> API
@@ -23,13 +30,13 @@ flowchart TB
   Runs -- "Classify" --> Join
   Blocks -- "reserve" --> Pool
   Join -- "reserve" --> Pool
-  Pool -. "spill when full:<br/>all of a run's blocks, one file" .-> Disk
-  Join -- "merge" --> Blocks
-  Join -- "merge" --> Disk
+  Pool -. "spill when full:<br/>a run's blocks, one file" .-> Disk
+  Join -- "read" --> Blocks
+  Join -- "read" --> Disk
   Join == "results" ==> App
 ```
 
-Inside the join engine (step by step in [How a Classify runs](#how-a-classify-runs-step-by-step)):
+Inside `sort_merge`'s join engine (step by step in [How a Classify runs](#how-a-classify-runs-step-by-step)):
 
 ```mermaid
 flowchart LR
@@ -450,7 +457,7 @@ The evaluation made adoption depend on six conditions. Each is built and tested 
 | 3. A chunked arena | A worker's arena is a list of chunks that never move, so a `Match` needs its size once. A group that would outgrow the limit, or twice it in memory, is scanned without being held: `HOT_KEY` if it is a `Match` over the limit, streamed if it is one-sided | `internal/join`: `TestRun_a_Match_needs_its_size_once`, `TestRun_streams_a_one_sided_key_at_any_size`; e2e `TestOneSidedHotKey`, `TestHotKey` |
 | 4. A pool-owned free list | Blocks a spill empties go to the pool's idle list, still reserved, and are dropped as soon as any reservation needs the room, so several runs share them exactly | `internal/mem`: `TestPool_idle_buffers_*`, `TestPool_spilling_doesnt_count_idle_buffers`; `internal/buffer`: `TestBuffer_reuses_idle_blocks` |
 | 5. Close cancels a Classify | DeleteRun cancels the Classify's context and doesn't wait for it; the Classify frees the run's memory when it ends, and sends nothing more once cancelled | `internal/run`: `TestRun_Delete_during_a_Classify_of_files`, `TestDelete_aborts_a_Classify`, `TestRun_Delete_during_Seal` |
-| 6. A wider conformance suite | The oracle compares value order (`oracle.DiffOrdered`); property tests cover tiny budgets from 128 KiB, hot keys, large values, cancellation, the regions filter, spilling at any point, and the live heap during a Classify | `internal/join`, `internal/run` property tests; e2e `TestValueOrder` |
+| 6. A wider conformance suite | The oracle compares value order (`oracle.DiffOrdered`); property tests cover tiny budgets from 128 KiB, hot keys, large values, cancellation, the regions filter, spilling at any point, and the live heap during a Classify. The tiny-budget property test runs for every algorithm, with each setting at its edges, and every algorithm is compared with `sort_merge` on the same input: its results, Seal totals, `HOT_KEY` errors, data shape, estimates and results' totals. The e2e suite runs once per algorithm | `internal/join`, `internal/run` property tests; `internal/run`: `TestAlgorithms_*`; e2e `TestValueOrder`, `make e2e` |
 
 ## Deviations from the proposal
 
