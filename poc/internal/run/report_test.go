@@ -420,7 +420,10 @@ func TestReport_Seal_of_a_run_that_spilled(t *testing.T) {
 	if s := report.GetIngest().GetWallSeconds(); s <= 0 || s > ingested.Seconds() {
 		t.Errorf("ingest's wall time %v s, want above 0 and at most the %v Ingest took", s, ingested)
 	}
-	if got := report.GetSidecar(); got.GetMemoryBudgetBytes() != 256<<10 || got.GetMaxRuns() != 3 || got.GetSpillCodec() != testCodec.String() {
-		t.Errorf("sidecar %v, want newEnv's settings", got)
+	// The codec the run files are written with: a budget too small for
+	// testCodec writes them without one.
+	codec := spill.FormatFor(testCodec, 256<<10).Codec.String()
+	if got := report.GetSidecar(); got.GetMemoryBudgetBytes() != 256<<10 || got.GetMaxRuns() != 3 || got.GetSpillCodec() != codec {
+		t.Errorf("sidecar %v, want newEnv's settings and the %s codec", got, codec)
 	}
 }

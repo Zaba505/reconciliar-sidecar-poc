@@ -110,7 +110,7 @@ Each run's figures, kept together, are returned to the client and logged with th
 | `SealReport` | `data.left`, `data.right` | Each side's `records`, `key_bytes` and `value_bytes`, empty keys included |
 | | `ingest.wall_seconds` | From the first Ingest message to the end of the last stream, committed or not |
 | | `seal.wall_seconds` | The SealRun that sealed the run: writing what a run that spilled still held, and merging its files |
-| | `sidecar` | The sidecar that served the run: `id`, its `service.instance.id`, which is `HOSTNAME`, the pod's name in Kubernetes; `memory_budget_bytes`, `disk_limit_bytes`, `join_parallelism`, `max_runs` and `spill_codec` |
+| | `sidecar` | The sidecar that served the run: `id`, its `service.instance.id`, which is `HOSTNAME`, the pod's name in Kubernetes; `memory_budget_bytes`, `disk_limit_bytes`, `join_parallelism`, `max_runs`, and `spill_codec`, the codec its run files are written with |
 | `ClassifyReport` | `usage.wall_seconds` | From the Classify's start to the end of its join |
 | | `workers` | The join workers it ran, at most `VENN_JOIN_PARALLELISM` |
 
