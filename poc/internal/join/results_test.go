@@ -111,6 +111,9 @@ func TestRun_property_totals_match_the_oracle_whatever_the_filter(t *testing.T) 
 			if hk, ok := errors.AsType[*HotKeyError](err); !ok || !bytes.Equal(hk.Key, hot.GetKey()) {
 				rt.Fatalf("Join: %v, want HOT_KEY for %q", err, hot.GetKey())
 			}
+			if st.Results != (Stats{}).Results {
+				rt.Fatalf("a Join that failed with HOT_KEY returned totals %+v", st.Results)
+			}
 		} else {
 			if err != nil {
 				rt.Fatal(err)
@@ -195,5 +198,41 @@ func TestRun_a_failed_Join_returns_no_totals(t *testing.T) {
 	}
 	if got := sent.Load(); got != ok {
 		t.Errorf("Sent told %d bytes, the 19 batches sent are %d", got, ok)
+	}
+}
+
+// TestRun_totals_of_streamed_keys_whatever_the_filter joins one-sided keys
+// larger than the maximum match size, which are streamed, beside held
+// groups and Matches, with each filter: the totals are the oracle's.
+func TestRun_totals_of_streamed_keys_whatever_the_filter(t *testing.T) {
+	e := newEnv(t, 64<<20)
+	recs := randomRecords(rand.New(rand.NewPCG(11, 12)), 2000, 300, 50)
+	// 64 left values of 1 KiB, and 48 right ones, under keys of their own:
+	// each more than a Match of 16 KiB may hold.
+	recs = append(recs, hotRecords([]byte("wide-left"), 64, 0, 1<<10)...)
+	recs = append(recs, hotRecords([]byte("wide-right"), 0, 48, 1<<10)...)
+	e.ingest(t, recs[:1000], 20)
+	e.spillNow(t)
+	e.ingest(t, recs[1000:], 20)
+	if _, err := e.buf.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	want := oracle.Totals(oracle.Classify(recs))
+	for mask := range 8 {
+		t.Run(fmt.Sprint(regions(mask)), func(t *testing.T) {
+			opts := e.options(2, 1024)
+			opts.Filter = NewFilter(regions(mask))
+			opts.MaxMatchBytes = 16 << 10
+			_, st, err := e.join(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mask&1 != 0 && st.Streamed == 0 {
+				t.Error("no key was streamed: the test doesn't reach the streamed path")
+			}
+			if got := st.Results.Proto(); !proto.Equal(got, want) {
+				t.Errorf("totals %v, want the oracle's %v", got, want)
+			}
+		})
 	}
 }

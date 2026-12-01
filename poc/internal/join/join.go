@@ -138,6 +138,8 @@ type Options struct {
 	Planned func(ctx context.Context, workers int, limit Limit)
 	// Sent, if not nil, is told at the end of each of Run's tasks, whether
 	// it failed or not, the encoded bytes of the batches it sent, if any.
+	// Each worker calls it on its own goroutine, so it must be safe for
+	// concurrent use.
 	Sent func(ctx context.Context, bytes int64)
 }
 
