@@ -95,6 +95,15 @@ message CreateRunRequest {
   // sidecar doesn't know is INVALID_REQUEST naming the field's number, and
   // a setting out of range is INVALID_REQUEST naming the field.
   JoinAlgorithm join_algorithm = 2;
+
+  // Optional: the kind of reconciliation the run is, such as "payments" or
+  // "card_settlement". At most 32 bytes of ASCII letters, digits, '_', '-'
+  // and '.'; anything else is INVALID_REQUEST naming the field. It labels
+  // the run's metrics and log records, as venn.workload, and changes
+  // nothing else about the run. A sidecar records few labels, those
+  // VENN_WORKLOADS lists or else the first 8 it sees, and any other as
+  // "other". Empty: the run has no label.
+  string workload = 3;
 }
 
 message CreateRunResponse {

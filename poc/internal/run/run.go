@@ -45,6 +45,7 @@ import (
 	"poc/internal/metrics"
 	"poc/internal/record"
 	"poc/internal/spill"
+	"poc/internal/workload"
 )
 
 // Error is a failure with a reason of the API's (§6.4).
@@ -110,6 +111,7 @@ type Config struct {
 	JoinParallelism  int
 	MaxMatchBytes    int64                // 0 means a worker's share of the budget
 	SpillCodec       spill.Codec          // of run files' blocks; None writes no blocks
+	Workloads        []string             // VENN_WORKLOADS: the workload labels recorded; nil, the first 8 distinct
 	InstanceID       string               // the sidecar's service.instance.id, for run reports
 	Dir              spill.Dir            // the data directory, as spill.ProbeDir described it, for run reports
 	Logger           *slog.Logger         // nil discards
@@ -138,6 +140,8 @@ type Manager struct {
 	// algos is every algorithm the sidecar has, by name: one per member of
 	// JoinAlgorithm's oneof.
 	algos map[string]engine.Algorithm
+	// workloads decides what each run's workload label is recorded as.
+	workloads *workload.Recorder
 
 	// activity counts the runs, from their creation to their deletion, for
 	// each phase's concurrency.
@@ -179,7 +183,7 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 		DataDirDirectIo:   cfg.Dir.DirectIO,
 	}
 	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, inst: inst, sidecar: sidecar, hash: record.Hash, spill: wb,
-		algos: algos, activity: &measure.Activity{}, runs: map[string]*Run{}}
+		algos: algos, workloads: workload.NewRecorder(cfg.Workloads, log), activity: &measure.Activity{}, runs: map[string]*Run{}}
 	pool.SetSource(m.spillable)
 	return m, nil
 }
@@ -271,22 +275,29 @@ func invalid(format string, args ...any) *Error {
 	return errorf(vennv1.ErrorReason_ERROR_REASON_INVALID_REQUEST, format, args...)
 }
 
-// Create creates an OPEN run of the algorithm settings names, and returns
-// its ID and the settings resolved. Settings the sidecar refuses are an
-// INVALID_REQUEST Error, before anything is created. It counts the run in
-// venn.run.created and logs "run created", and its deletion counts it in
-// venn.run.ended.
-func (m *Manager) Create(settings *vennv1.JoinAlgorithm) (string, *vennv1.JoinAlgorithm, error) {
+// Create creates an OPEN run of the algorithm settings names, labelled
+// label, and returns its ID and the settings resolved. Settings the sidecar
+// refuses, and a malformed label, are an INVALID_REQUEST Error, before
+// anything is created. The run's metrics and log records carry the label as
+// the sidecar records it (venn.workload): itself, or "other". It counts the
+// run in venn.run.created and logs "run created", and its deletion counts
+// it in venn.run.ended.
+func (m *Manager) Create(settings *vennv1.JoinAlgorithm, label string) (string, *vennv1.JoinAlgorithm, error) {
 	algo, resolved, err := m.resolve(settings)
 	if err != nil {
 		return "", nil, err
+	}
+	if err := workload.Check(label); err != nil {
+		return "", nil, invalid("workload %v", err)
 	}
 	u, err := uuid.NewV7()
 	if err != nil {
 		return "", nil, err
 	}
 	id := u.String()
-	rec := measure.New(m.inst, metrics.Run{Algorithm: algo.Name()}, m.sidecar, m.cfg.OutputBatchBytes, m.activity)
+	// A label takes one of the first 8 places here, even if the run is
+	// then refused as TOO_MANY_RUNS: the client's retry carries it again.
+	rec := measure.New(m.inst, metrics.Run{Algorithm: algo.Name(), Workload: m.workloads.Record(label)}, m.sidecar, m.cfg.OutputBatchBytes, m.activity)
 	dacct := m.disk.Account()
 	r := &Run{
 		m:     m,
@@ -328,7 +339,7 @@ func (m *Manager) Create(settings *vennv1.JoinAlgorithm) (string, *vennv1.JoinAl
 		r.uncounted = false
 		m.inst.RunCreated(context.Background(), r.Attrs())
 		m.log.Info("run created", "venn.run_id", id, "venn.join.algorithm", r.Attrs().Algorithm,
-			settingsAttr(resolved))
+			"venn.workload", r.Attrs().Workload, settingsAttr(resolved))
 	}
 	r.mu.Unlock()
 	return id, resolved, nil
@@ -1129,6 +1140,7 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 	args := []any{
 		"venn.run_id", r.id,
 		"venn.join.algorithm", r.Attrs().Algorithm,
+		"venn.workload", r.Attrs().Workload,
 		"venn.join.fallback", j.Fallback() != nil,
 	}
 	for _, a := range sealed.Log {
@@ -1223,6 +1235,7 @@ func (r *Run) Classify(ctx context.Context, filter engine.Filter, send func(*ven
 	args := []any{
 		"venn.run_id", r.id,
 		"venn.join.algorithm", r.Attrs().Algorithm,
+		"venn.workload", r.Attrs().Workload,
 		"venn.join.fallback", j.Fallback() != nil,
 	}
 	for _, a := range stats.Log {

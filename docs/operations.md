@@ -38,6 +38,14 @@ Every `CreateRun` names the join algorithm its run uses, with its settings, in `
 
 This is not additive: an empty `CreateRunRequest`, which the sidecar accepted before, is now `INVALID_REQUEST`. `venn.v1` has no release yet, so it stays `venn.v1` ([Why it stays `venn.v1`](proposal/v2/api.md#why-it-stays-vennv1)).
 
+### The workload label
+
+`CreateRunRequest.workload` is optional, and says what kind of reconciliation the run is, such as `payments` or `card_settlement`, so that metrics and comparisons don't mix kinds.
+
+- **Format.** At most 32 bytes of ASCII letters, digits, `_`, `-` and `.`. Anything else is `INVALID_REQUEST`, naming the field. Empty means the run has no label.
+- **What it does.** It labels the run's metrics and its "run created", "run sealed" and "classify finished" log records, as `venn.workload`, and changes nothing else about the run.
+- **Few values.** Each label multiplies the series of every run metric, so a sidecar records few. With `VENN_WORKLOADS` set, it records the labels it lists; unset, it records the first 8 distinct labels it sees. Any other label is recorded as `other`, and a "workload label recorded as other" record, at `warn`, names it in `venn.workload.label`, once per label. A run without a label is recorded with an empty one, which takes none of the 8 places. With `VENN_WORKLOADS` unset, which labels are recorded can differ between sidecars, so set it wherever more than 8 could appear.
+
 ## Configuration
 
 The sidecar is configured through environment variables. A bad value stops it at startup with exit code 78 and a log record naming the variable. Byte values take a plain integer or an IEC suffix (`128MiB`, `4GiB`).
@@ -56,6 +64,7 @@ The sidecar is configured through environment variables. A bad value stops it at
 | `VENN_OUTPUT_BATCH_BYTES` | `1MiB` | Classify output batch size |
 | `VENN_MAX_MATCH_BYTES` | `3MiB` | Largest single `Match` before `HOT_KEY`. A one-sided key has no limit |
 | `VENN_SPILL_CODEC` | `none` | Compression of run files: `none`, `s2` or `zstd`. A prototype; `zstd` needs a budget of at least 8 MiB. With `none`, spills run a [codec trial](#codec). See [SPILL_COMPRESSION.md](SPILL_COMPRESSION.md) |
+| `VENN_WORKLOADS` | unset | The [workload labels](#the-workload-label) the sidecar records, separated by commas, such as `payments,card_settlement`. Any other label is recorded as `other`. Unset: the first 8 distinct labels it sees. A label that breaks the format, or an empty one, stops startup |
 | `VENN_LOG_KEYS` | `false` | Include keys in logs and `HOT_KEY` errors |
 | `VENN_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. Logs go to stdout as JSON. |
 | `VENN_METRICS_EXPORTER` | `none` | `none`, `console` or `otlp` (OpenTelemetry). See [Metrics](#metrics) |
@@ -69,7 +78,7 @@ With `VENN_METRICS_EXPORTER=console` the sidecar writes its metrics to stdout as
 No metric carries a run ID or a setting's value, since either would make a series per run; the [run report](#the-run-report) carries both. Every metric about a run carries the run's attributes:
 
 - `venn.join.algorithm`: the join algorithm CreateRun named. The sidecar has only `sort_merge` for now.
-- `venn.workload`: the client's label for the run. Empty for now.
+- `venn.workload`: the client's label for the run, as the sidecar records it: the label, `other`, or empty for a run without one ([The workload label](#the-workload-label)).
 
 Histograms recorded once per run, at Seal or at the run's end, also carry two attributes that are final by then:
 

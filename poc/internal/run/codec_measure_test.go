@@ -141,7 +141,7 @@ func measureCodec(t *testing.T, dir string, codec spill.Codec, limit int64, cfg 
 		t.Fatal(err)
 	}
 	defer m.Close(t.Context())
-	id, _, err := m.Create(sortmerge.Defaults())
+	id, _, err := m.Create(sortmerge.Defaults(), "")
 	if err != nil {
 		t.Fatal(err)
 	}

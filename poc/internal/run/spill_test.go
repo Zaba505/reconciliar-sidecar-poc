@@ -416,7 +416,7 @@ func TestRun_concurrent_runs_spill_one_another(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range runs {
 		wg.Go(func() {
-			id, _, err := e.m.Create(sortmerge.Defaults())
+			id, _, err := e.m.Create(sortmerge.Defaults(), "")
 			if err != nil {
 				t.Error(err)
 				return
@@ -718,7 +718,7 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 		if err != nil {
 			rt.Fatal(err)
 		}
-		id, _, err := m.Create(sortmerge.Defaults())
+		id, _, err := m.Create(sortmerge.Defaults(), "")
 		if err != nil {
 			rt.Fatal(err)
 		}

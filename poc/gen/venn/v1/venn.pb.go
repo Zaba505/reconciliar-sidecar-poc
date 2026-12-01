@@ -323,6 +323,14 @@ type CreateRunRequest struct {
 	// sidecar doesn't know is INVALID_REQUEST naming the field's number, and
 	// a setting out of range is INVALID_REQUEST naming the field.
 	JoinAlgorithm *JoinAlgorithm `protobuf:"bytes,2,opt,name=join_algorithm,json=joinAlgorithm,proto3" json:"join_algorithm,omitempty"`
+	// Optional: the kind of reconciliation the run is, such as "payments" or
+	// "card_settlement". At most 32 bytes of ASCII letters, digits, '_', '-'
+	// and '.'; anything else is INVALID_REQUEST naming the field. It labels
+	// the run's metrics and log records, as venn.workload, and changes
+	// nothing else about the run. A sidecar records few labels, those
+	// VENN_WORKLOADS lists or else the first 8 it sees, and any other as
+	// "other". Empty: the run has no label.
+	Workload      string `protobuf:"bytes,3,opt,name=workload,proto3" json:"workload,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -362,6 +370,13 @@ func (x *CreateRunRequest) GetJoinAlgorithm() *JoinAlgorithm {
 		return x.JoinAlgorithm
 	}
 	return nil
+}
+
+func (x *CreateRunRequest) GetWorkload() string {
+	if x != nil {
+		return x.Workload
+	}
+	return ""
 }
 
 type CreateRunResponse struct {
@@ -2199,9 +2214,10 @@ const file_venn_v1_venn_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\"8\n" +
 	"\vRecordBatch\x12)\n" +
-	"\arecords\x18\x01 \x03(\v2\x0f.venn.v1.RecordR\arecords\"e\n" +
+	"\arecords\x18\x01 \x03(\v2\x0f.venn.v1.RecordR\arecords\"\x81\x01\n" +
 	"\x10CreateRunRequest\x12=\n" +
-	"\x0ejoin_algorithm\x18\x02 \x01(\v2\x16.venn.v1.JoinAlgorithmR\rjoinAlgorithmJ\x04\b\x01\x10\x02R\fbucket_count\"y\n" +
+	"\x0ejoin_algorithm\x18\x02 \x01(\v2\x16.venn.v1.JoinAlgorithmR\rjoinAlgorithm\x12\x1a\n" +
+	"\bworkload\x18\x03 \x01(\tR\bworkloadJ\x04\b\x01\x10\x02R\fbucket_count\"y\n" +
 	"\x11CreateRunResponse\x12%\n" +
 	"\x06run_id\x18\x01 \x01(\v2\x0e.venn.v1.RunIdR\x05runId\x12=\n" +
 	"\x0ejoin_algorithm\x18\x02 \x01(\v2\x16.venn.v1.JoinAlgorithmR\rjoinAlgorithm\"\x99\x01\n" +

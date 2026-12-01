@@ -557,6 +557,28 @@ func TestAPI_CreateRun_names_the_algorithm(t *testing.T) {
 	})
 }
 
+func TestAPI_CreateRun_workload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := startApp(t, map[string]string{"VENN_MAX_RUNS": "1"})
+		defer a.stop(t)
+		ctx := t.Context()
+
+		for _, label := range []string{strings.Repeat("a", 33), "card settlement", "payments/eu", "r\xc3\xa9gl\xc3\xa9s"} {
+			_, err := a.client.CreateRun(ctx, &vennv1.CreateRunRequest{JoinAlgorithm: sortMerge(), Workload: label})
+			wantErr(t, fmt.Sprintf("CreateRun with workload %q", label), err, codes.InvalidArgument, vennv1.ErrorReason_ERROR_REASON_INVALID_REQUEST)
+			if detail := status.Convert(err).Message(); !strings.Contains(detail, "workload") {
+				t.Errorf("CreateRun with workload %q: detail %q, want it to name the field", label, detail)
+			}
+		}
+
+		// Nothing was created: VENN_MAX_RUNS of 1 leaves room for this one,
+		// at the longest a label can be.
+		if _, err := a.client.CreateRun(ctx, &vennv1.CreateRunRequest{JoinAlgorithm: sortMerge(), Workload: strings.Repeat("a", 32)}); err != nil {
+			t.Fatalf("CreateRun with a 32-byte workload: %v", err)
+		}
+	})
+}
+
 func TestAPI_CLASSIFY_IN_PROGRESS(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := startApp(t, nil)

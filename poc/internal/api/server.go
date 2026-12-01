@@ -75,10 +75,10 @@ func (s *Server) fail(ctx context.Context, method string, r *run.Run, err error)
 	return err
 }
 
-// CreateRun creates a run of the algorithm the request names, and returns
-// the algorithm's settings resolved.
+// CreateRun creates a run of the algorithm the request names, labelled with
+// its workload, and returns the algorithm's settings resolved.
 func (s *Server) CreateRun(ctx context.Context, req *vennv1.CreateRunRequest) (*vennv1.CreateRunResponse, error) {
-	id, settings, err := s.runs.Create(req.GetJoinAlgorithm())
+	id, settings, err := s.runs.Create(req.GetJoinAlgorithm(), req.GetWorkload())
 	if err != nil {
 		return nil, s.fail(ctx, methodCreateRun, nil, err)
 	}

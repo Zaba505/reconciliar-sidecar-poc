@@ -122,6 +122,23 @@ func TestInit_an_unusable_data_directory_stops_startup(t *testing.T) {
 	}
 }
 
+func TestInit_a_bad_VENN_WORKLOADS_stops_startup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		_, exit := humustest.Start(t, initForTest(e.cgroup),
+			humustest.WithApp(humus.WithHost(e.host.Host()), humus.WithTelemetry(humustest.NewTelemetry().Builder())),
+			humustest.WithEnv(e.with(map[string]string{"VENN_WORKLOADS": "payments,card settlement"})),
+		)
+		st := <-exit
+		if st.Code() != humus.ExitConfig {
+			t.Fatalf("exit %d, want %d: %v", st.Code(), humus.ExitConfig, st.Cause())
+		}
+		if got := failedNames(st.Cause()); !slices.Equal(got, []string{"VENN_WORKLOADS"}) {
+			t.Errorf("failed variables = %q, want [VENN_WORKLOADS]: %v", got, st.Cause())
+		}
+	})
+}
+
 func TestInit_a_bad_setting_exits_78(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newTestEnv(t)

@@ -61,6 +61,7 @@ func initWith(ctx context.Context, s *humus.Setup, cgroupFile string) ([]humus.S
 		JoinParallelism:  cfg.JoinParallelism,
 		MaxMatchBytes:    cfg.MaxMatchBytes,
 		SpillCodec:       cfg.SpillCodec,
+		Workloads:        cfg.Workloads,
 		InstanceID:       instanceID(s.Process.Environment),
 		Dir:              cfg.DataDirInfo,
 		Logger:           log,
