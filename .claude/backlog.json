@@ -1,0 +1,24 @@
+{
+  "select": {
+    "label": "story",
+    "milestone": null,
+    "limit": 200
+  },
+  "dependencies": {
+    "style": "native"
+  },
+  "verify": [
+    "cd poc && go build ./...",
+    "cd poc && go vet ./...",
+    "cd poc && go test -race ./...",
+    "cd poc && test -z \"$(gofmt -l .)\""
+  ],
+  "merge": {
+    "label": "auto-merge",
+    "workflow": "auto-merge.yaml"
+  },
+  "review": {
+    "reviewers": ["copilot"]
+  },
+  "worktreeDir": ".claude/worktrees"
+}
