@@ -16,7 +16,7 @@ import (
 type Activity struct {
 	mu   sync.Mutex
 	n    int
-	sum  float64 // run-nanoseconds, up to last
+	sum  int64 // run-nanoseconds, up to last: exact, for 292 years of one run
 	last time.Time
 }
 
@@ -28,14 +28,14 @@ func (a *Activity) Add(delta int) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.advance(time.Now())
+	a.advance(time.Now()) // under the lock, as Mark reads it
 	a.n += delta
 }
 
 // advance sums the runs active up to now. a.mu must be held.
 func (a *Activity) advance(now time.Time) {
 	if !a.last.IsZero() {
-		a.sum += float64(a.n) * float64(now.Sub(a.last))
+		a.sum += int64(a.n) * int64(now.Sub(a.last))
 	}
 	a.last = now
 }
@@ -43,17 +43,19 @@ func (a *Activity) advance(now time.Time) {
 // Mark is a point in time, and the runs active summed up to it.
 type Mark struct {
 	at  time.Time
-	sum float64
+	sum int64
 }
 
 // Mark returns a Mark of now.
 func (a *Activity) Mark() Mark {
-	now := time.Now()
 	if a == nil {
-		return Mark{at: now}
+		return Mark{at: time.Now()}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// Read under the lock, so that the clock never runs backwards between
+	// two calls.
+	now := time.Now()
 	a.advance(now)
 	return Mark{at: now, sum: a.sum}
 }
@@ -66,16 +68,20 @@ func Concurrency(from, to Mark) float64 {
 	if d <= 0 {
 		return 0
 	}
-	return max((to.sum-from.sum)/float64(d)-1, 0)
+	return max(float64(to.sum-from.sum)/float64(d)-1, 0)
 }
 
 // Mark returns a Mark of now on the run's sidecar's Activity.
 func (r *Recorder) Mark() Mark { return r.activity.Mark() }
 
+// Peaks is the run's own memory and files, at their most during a phase.
+type Peaks struct {
+	MemoryPeak, DiskPeak int64
+}
+
 // Footprint is what a phase of a run took of the sidecar it shared.
 type Footprint struct {
-	// The run's own memory and files, at their most during the phase.
-	MemoryPeak, DiskPeak int64
+	Peaks
 	// The mean number of other runs active during the phase, weighted by
 	// time.
 	Concurrency float64

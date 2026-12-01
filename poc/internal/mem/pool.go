@@ -79,15 +79,18 @@ type Pool struct {
 	idle   []idleBuf
 	idled  int64 // reserved by idle
 
-	// accounted is what every Account holds, idle buffers aside.
-	accounted atomic.Int64
+	// accounted is what every Account holds, idle buffers aside, guarded
+	// by mu with used, so that FreeAlone reads the two together.
+	accounted int64
 
 	// spillMu serializes spilling, so that goroutines that fail to reserve
 	// together don't each spill down to the low-water mark.
 	spillMu sync.Mutex
-	// spilled is what the last spill spilled, guarded by spillMu: what a
-	// reservation that waited for spillMu waited on.
-	spilled []Spillable
+	// spilled is what the last spill spilled, guarded by spillMu, and
+	// spillGen counts the spills: what a reservation that waited for
+	// spillMu waited on, if a spill happened while it waited.
+	spilled  []Spillable
+	spillGen atomic.Uint64
 }
 
 // idleBuf is an idle buffer and the bytes reserved for it.
@@ -128,22 +131,34 @@ func (p *Pool) Idle() int64 {
 // PutIdle keeps buf, for which reserved bytes are reserved, for TakeIdle.
 // The reservation passes to the pool, which drops the buffer when a
 // reservation needs the room.
-func (p *Pool) PutIdle(buf []byte, reserved int64) {
+func (p *Pool) PutIdle(buf []byte, reserved int64) { p.putIdle(buf, reserved, false) }
+
+// putIdle is PutIdle, of an Account's reservation if acct.
+func (p *Pool) putIdle(buf []byte, reserved int64, acct bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if acct {
+		p.accounted -= reserved
+	}
 	p.idle = append(p.idle, idleBuf{buf, reserved})
 	p.idled += reserved
 }
 
 // TakeIdle returns an idle buffer of exactly size bytes and the bytes
 // reserved for it, whose reservation passes to the caller, or nil.
-func (p *Pool) TakeIdle(size int) ([]byte, int64) {
+func (p *Pool) TakeIdle(size int) ([]byte, int64) { return p.takeIdle(size, false) }
+
+// takeIdle is TakeIdle, for an Account if acct.
+func (p *Pool) takeIdle(size int, acct bool) ([]byte, int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i := len(p.idle) - 1; i >= 0; i-- {
 		if b := p.idle[i]; len(b.buf) == size {
 			p.idle = slices.Delete(p.idle, i, i+1)
 			p.idled -= b.reserved
+			if acct {
+				p.accounted += b.reserved
+			}
 			return b.buf, b.reserved
 		}
 	}
@@ -214,7 +229,9 @@ func (p *Pool) reserve(n int64, by *Account) (w Wait, err error) {
 	if n < 0 {
 		panic(fmt.Sprintf("mem: Reserve(%d)", n))
 	}
-	if p.tryReserve(n) {
+	acct := by != nil
+	gen := p.spillGen.Load()
+	if p.tryReserve(n, acct) {
 		return Wait{}, nil
 	}
 	if n > p.limit || p.source == nil {
@@ -224,15 +241,18 @@ func (p *Pool) reserve(n int64, by *Account) (w Wait, err error) {
 	defer func() { w.Time = time.Since(start) }()
 	p.spillMu.Lock()
 	defer p.spillMu.Unlock()
-	if p.tryReserve(n) { // another goroutine's spill made room
-		w.count(p.spilled, by)
+	if p.tryReserve(n, acct) { // another goroutine's spill, or a release, made room
+		if p.spillGen.Load() != gen {
+			w.count(p.spilled, by)
+		}
 		return w, nil
 	}
 	var spilled []Spillable
 	spilled, err = p.spill(min(p.limit*lowWaterPercent/100, p.limit-n), by)
 	p.spilled = spilled
+	p.spillGen.Add(1)
 	w.count(spilled, by)
-	if p.tryReserve(n) {
+	if p.tryReserve(n, acct) {
 		return w, nil
 	}
 	if err != nil {
@@ -259,10 +279,12 @@ func (p *Pool) TryReserve(n int64) bool {
 	if n < 0 {
 		panic(fmt.Sprintf("mem: TryReserve(%d)", n))
 	}
-	return p.tryReserve(n)
+	return p.tryReserve(n, false)
 }
 
-func (p *Pool) tryReserve(n int64) bool {
+// tryReserve reserves n bytes if they fit once idle buffers are dropped,
+// for an Account if acct.
+func (p *Pool) tryReserve(n int64, acct bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.dropIdle(n)
@@ -270,6 +292,9 @@ func (p *Pool) tryReserve(n int64) bool {
 		return false
 	}
 	p.used += n
+	if acct {
+		p.accounted += n
+	}
 	p.peak = max(p.peak, p.used)
 	p.window = max(p.window, p.used)
 	return true
@@ -339,7 +364,10 @@ func (p *Pool) inUse() int64 {
 }
 
 // Release returns n bytes reserved earlier.
-func (p *Pool) Release(n int64) {
+func (p *Pool) Release(n int64) { p.release(n, false) }
+
+// release is Release, of an Account's reservation if acct.
+func (p *Pool) release(n int64, acct bool) {
 	if n < 0 {
 		panic(fmt.Sprintf("mem: Release(%d)", n))
 	}
@@ -349,4 +377,7 @@ func (p *Pool) Release(n int64) {
 		panic(fmt.Sprintf("mem: Release(%d) with only %d reserved", n, p.used-p.idled))
 	}
 	p.used -= n
+	if acct {
+		p.accounted -= n
+	}
 }

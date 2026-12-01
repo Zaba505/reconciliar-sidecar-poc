@@ -165,6 +165,43 @@ func TestShare_spills_by_trigger(t *testing.T) {
 		}
 	})
 
+	t.Run("other at classify", func(t *testing.T) {
+		e, tel, _, _ := diagEnv(t, 512<<10)
+		_, y := e.create(t)
+		_, x := e.create(t)
+		// y is on disk once sealed; x, in memory, is the largest the pool
+		// can spill when y's Classify reserves room for its workers.
+		yRecs := ingested(t, y, 11, 20_000, 5000, 200)
+		ySeal, err := y.Seal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := spills(t, tel, metrics.TriggerOther)
+		xRecs := ingested(t, x, 12, 2200, 1000, 200)
+		if len(x.buf.Files()) != 0 {
+			t.Fatalf("x spilled %d files before y's Classify, want it in memory", len(x.buf.Files()))
+		}
+		got, report, err := classifyReport(t, y, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := oracle.Diff(oracle.Classify(yRecs), got); d != "" {
+			t.Fatal(d)
+		}
+		caused := report.GetUsage().GetSpillsCaused()
+		if caused != 1 || spills(t, tel, metrics.TriggerOther)-before != 1 || len(x.buf.Files()) != 1 {
+			t.Errorf("y's Classify caused %d spills, the metric counts %d more of trigger other, and x has %d files; want x spilled once, by y",
+				caused, spills(t, tel, metrics.TriggerOther)-before, len(x.buf.Files()))
+		}
+		xSeal, _ := sealAndClassify(t, x, xRecs)
+		if n := xSeal.GetIngest().GetSpills(); n != 1 {
+			t.Errorf("x spilled %d times while open, want once, by y's Classify", n)
+		}
+		if n := ySeal.GetReport().GetIngest().GetSpillsCaused() + ySeal.GetReport().GetSeal().GetSpillsCaused(); n != 0 {
+			t.Errorf("y's Ingest and Seal caused %d spills, want none: x didn't exist yet", n)
+		}
+	})
+
 	t.Run("classify", func(t *testing.T) {
 		e, tel, _, _ := diagEnv(t, 512<<10)
 		_, c := e.create(t)
@@ -187,10 +224,13 @@ func TestShare_spills_by_trigger(t *testing.T) {
 	})
 }
 
-// TestShare_memory_granted records what a Classify alone was granted: what
-// it wanted.
+// TestShare_memory_granted classifies a run of many files alone, and then
+// beside another run that holds half the budget: alone, the Classify is
+// granted what it wants; beside the other run, less.
 func TestShare_memory_granted(t *testing.T) {
 	e, tel, _, _ := diagEnv(t, 512<<10)
+	// Small Matches leave the workers' read buffers most of the budget.
+	e.m.cfg.MaxMatchBytes = 16 << 10
 	_, r := e.create(t)
 	recs := ingested(t, r, 6, 20_000, 5000, 200)
 	_, report := sealAndClassify(t, r, recs)
@@ -199,6 +239,27 @@ func TestShare_memory_granted(t *testing.T) {
 	}
 	if n, total := observed(t, tel, "venn.classify.memory.granted"); n != 1 || total != 1 {
 		t.Errorf("venn.classify.memory.granted: %d points of %v in all, want one of 1", n, total)
+	}
+
+	_, other := e.create(t)
+	held := e.pool.Limit() / 2
+	if err := other.acct.Reserve(held); err != nil {
+		t.Fatal(err)
+	}
+	got, short, err := classifyReport(t, r, nil)
+	other.acct.Release(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := oracle.Diff(oracle.Classify(recs), got); d != "" {
+		t.Fatal(d)
+	}
+	g := short.GetMemoryGranted()
+	if g <= 0 || g >= 1 {
+		t.Errorf("a Classify beside a run holding half the budget was granted %v, want between 0 and 1", g)
+	}
+	if n, total := observed(t, tel, "venn.classify.memory.granted"); n != 2 || math.Abs(total-(1+g)) > 1e-9 {
+		t.Errorf("venn.classify.memory.granted: %d points of %v in all, want 1 and %v", n, total, g)
 	}
 }
 

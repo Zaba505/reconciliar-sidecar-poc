@@ -277,10 +277,11 @@ func (r *Recorder) maxConcurrent() uint32 {
 // shapes, keys its key sample and hash ranges,
 // nil if it had no Ingest message, wall is the time the SealRun that
 // sealed it took, diagnostics are its algorithm's figures, keyed
-// "<algorithm>.<name>", and ingest and seal are the footprints of its
-// phases. ingest's Concurrency is the Recorder's own, from its streams'
-// bounds, and is ignored. It is called once, when the run is sealed.
-func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration, diagnostics map[string]float64, ingestFP, sealFP Footprint) *vennv1.SealReport {
+// "<algorithm>.<name>", ingest is the run's peaks before its Seal, and seal
+// the footprint of the SealRun that sealed it. Ingest's concurrency is
+// the Recorder's own, from its streams' bounds. It is called once, when
+// the run is sealed.
+func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration, diagnostics map[string]float64, ingestPeaks Peaks, sealFP Footprint) *vennv1.SealReport {
 	var shape KeyShape
 	var ranges [2]Ranges
 	if keys != nil {
@@ -294,7 +295,7 @@ func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration, diagnos
 	if !r.ingestStart.IsZero() {
 		r.ingest = max(r.ingestEnd.Sub(r.ingestStart), 0)
 	}
-	ingestFP.Concurrency = 0
+	ingestFP := Footprint{Peaks: ingestPeaks}
 	if !r.ingestStart.IsZero() && !r.ingestEnd.IsZero() {
 		ingestFP.Concurrency = Concurrency(r.ingestFrom, r.ingestTo)
 	}

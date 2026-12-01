@@ -67,7 +67,7 @@ func (a *Account) Free() int64 { return a.pool.Free() }
 func (a *Account) FreeAlone() int64 {
 	p := a.pool
 	p.mu.Lock()
-	own := p.used - p.idled - p.accounted.Load()
+	own := p.used - p.idled - p.accounted
 	p.mu.Unlock()
 	n := p.limit - own - a.Used()
 	if a.owner != nil {
@@ -99,7 +99,10 @@ func (a *Account) Reserve(n int64) error {
 // TryReserve reserves n bytes if they fit without spilling, as
 // Pool.TryReserve does.
 func (a *Account) TryReserve(n int64) bool {
-	if !a.pool.TryReserve(n) {
+	if n < 0 {
+		panic(fmt.Sprintf("mem: TryReserve(%d)", n))
+	}
+	if !a.pool.tryReserve(n, true) {
 		return false
 	}
 	a.mu.Lock()
@@ -120,13 +123,13 @@ func (a *Account) Release(n int64) {
 	}
 	a.add(-n)
 	a.mu.Unlock()
-	a.pool.Release(n)
+	a.pool.release(n, true)
 }
 
 // TakeIdle takes an idle buffer of the pool's, as Pool.TakeIdle does: its
 // reservation passes to the Account.
 func (a *Account) TakeIdle(size int) ([]byte, int64) {
-	buf, reserved := a.pool.TakeIdle(size)
+	buf, reserved := a.pool.takeIdle(size, true)
 	if buf != nil {
 		a.mu.Lock()
 		a.add(reserved)
@@ -145,11 +148,10 @@ func (a *Account) PutIdle(buf []byte, reserved int64) {
 	}
 	a.add(-reserved)
 	a.mu.Unlock()
-	a.pool.PutIdle(buf, reserved)
+	a.pool.putIdle(buf, reserved, true)
 }
 
-// add adds n to what the Account holds, and to what every Account holds.
-// a.mu must be held.
+// add adds n to what the Account holds. a.mu must be held.
 func (a *Account) add(n int64) {
 	now := time.Now()
 	a.byteNanos += float64(a.used) * float64(now.Sub(a.last))
@@ -157,7 +159,6 @@ func (a *Account) add(n int64) {
 	a.used += n
 	a.peak = max(a.peak, a.used)
 	a.window = max(a.window, a.used)
-	a.pool.accounted.Add(n)
 }
 
 // Used returns the bytes the Account holds.

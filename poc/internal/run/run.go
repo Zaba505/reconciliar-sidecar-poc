@@ -353,6 +353,10 @@ type Run struct {
 	sealMu sync.Mutex // held while Seal writes
 	keysMu sync.Mutex // held while the key sample is reserved
 
+	// mu guards what follows. Nothing reserves memory while holding it: a
+	// reservation may spill runs, which takes their mu, this run's
+	// included, and counts a spill another run's reservation made in that
+	// run's sink, under its mu, while the pool's spillMu is held.
 	mu         sync.Mutex
 	state      State
 	deleted    bool
@@ -482,6 +486,12 @@ func (r *Run) isDeleted() bool {
 // SpillSize returns the memory spilling the run would release now.
 func (r *Run) SpillSize() int64 { return r.buf.SpillSize() }
 
+// takePeaks returns the run's memory and files at their most since the
+// last takePeaks, and starts a new window: a phase's.
+func (r *Run) takePeaks() measure.Peaks {
+	return measure.Peaks{MemoryPeak: r.acct.TakePeak(), DiskPeak: r.dacct.TakePeak()}
+}
+
 // spillCause is what made a spill of the run: its trigger, one of
 // metrics' Trigger constants, the algorithm of the run whose reservation
 // made it, and that run, if it is another.
@@ -601,6 +611,9 @@ func (r *Run) write(bytes int64, m *merge.Merger, sink measure.Sink, cause spill
 	r.spillRaw.Add(f.Raw)
 	r.spillBytes.Add(f.Bytes)
 	sink.Spilled(cause.trigger, cause.by)
+	// The other run's reservation made this spill, on its own goroutine,
+	// which holds the pool's spillMu: taking its r.mu here is safe because
+	// no run reserves memory while holding its r.mu (see Run.mu).
 	if cause.other != nil {
 		cause.other.sink().Caused()
 	}
@@ -1055,7 +1068,7 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 	from := r.rec.Mark()
 	start := time.Now()
 	merged, err := r.seal()
-	sealFP := measure.Footprint{MemoryPeak: r.acct.TakePeak(), DiskPeak: r.dacct.TakePeak(), Concurrency: measure.Concurrency(from, r.rec.Mark())}
+	sealFP := measure.Footprint{Peaks: r.takePeaks(), Concurrency: measure.Concurrency(from, r.rec.Mark())}
 	// Every merge Seal considered, whether or not the run sealed.
 	r.rec.SortMerge().SealMerges(context.Background(), merged.Merges, merged.Skipped)
 	if merged.Streams > 0 {
@@ -1076,9 +1089,8 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 		return nil, err
 	}
 	wall := time.Since(start)
-	ingestFP := measure.Footprint{MemoryPeak: r.ingestMem, DiskPeak: r.ingestDisk}
 	report := r.rec.Sealed([2]measure.Side{r.totals[record.Left].Side, r.totals[record.Right].Side}, r.keys, wall,
-		r.rec.SortMerge().SealDiagnostics(merged.Merges, merged.Skipped), ingestFP, sealFP)
+		r.rec.SortMerge().SealDiagnostics(merged.Merges, merged.Skipped), measure.Peaks{MemoryPeak: r.ingestMem, DiskPeak: r.ingestDisk}, sealFP)
 	// The sample's figures are in the report: no Ingest can follow.
 	r.freeKeys()
 	files := r.buf.Files()
@@ -1212,7 +1224,7 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 	measured := measure.Classify{
 		Wall: wall, Workers: stats.Workers, Diagnostics: stats.Diagnostics(), Results: stats.Results, IO: &io,
 		Spills: spills, SpillsCaused: caused,
-		Footprint:     measure.Footprint{MemoryPeak: r.acct.TakePeak(), DiskPeak: r.dacct.TakePeak(), Concurrency: measure.Concurrency(from, r.rec.Mark())},
+		Footprint:     measure.Footprint{Peaks: r.takePeaks(), Concurrency: measure.Concurrency(from, r.rec.Mark())},
 		MemoryGranted: stats.Granted,
 		Account:       measure.Account{MemoryPeak: r.acct.Peak(), DiskPeak: r.dacct.Peak(), MemorySeconds: r.acct.ByteSeconds()},
 	}
