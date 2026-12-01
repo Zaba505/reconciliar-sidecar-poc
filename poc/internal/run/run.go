@@ -66,19 +66,26 @@ func errorf(reason vennv1.ErrorReason, format string, args ...any) *Error {
 // sort_merge's settings are, and with it the algorithm.
 const SettingsKey = "venn.join.settings"
 
-// settingsJSON returns settings' JSON form, with the fields' names in
-// venn.proto and every setting, zero or not.
-func settingsJSON(settings *vennv1.JoinAlgorithm) string {
+// SettingsErrorKey is the attribute of "run created", in place of
+// SettingsKey, that says why the settings couldn't be logged.
+const SettingsErrorKey = "venn.join.settings_error"
+
+// settingsAttr returns the attribute of "run created" that carries
+// settings: SettingsKey, their JSON form with the fields' names in
+// venn.proto and every setting, zero or not. If they can't be marshalled,
+// it is SettingsErrorKey instead, carrying why, so that a reader of the
+// logs never takes the error for the settings.
+func settingsAttr(settings *vennv1.JoinAlgorithm) slog.Attr {
 	b, err := protojson.MarshalOptions{UseProtoNames: true, EmitUnpopulated: true}.Marshal(settings)
 	if err != nil {
-		return err.Error()
+		return slog.String(SettingsErrorKey, err.Error())
 	}
 	// protojson varies its spacing from build to build.
 	var buf bytes.Buffer
-	if json.Compact(&buf, b) != nil {
-		return string(b)
+	if err := json.Compact(&buf, b); err != nil {
+		return slog.String(SettingsErrorKey, err.Error())
 	}
-	return buf.String()
+	return slog.String(SettingsKey, buf.String())
 }
 
 // ErrAborted ends the open streams of a run that was deleted.
@@ -240,8 +247,10 @@ func (m *Manager) resolve(settings *vennv1.JoinAlgorithm) (engine.Algorithm, *ve
 		// A member of the oneof this sidecar doesn't have arrives as an
 		// unknown field, with no member set.
 		if err := engine.CheckUnknown("join_algorithm", settings); err != nil {
-			se, _ := errors.AsType[*engine.SettingError](err)
-			return nil, nil, invalid("join_algorithm names algorithm %s, which this sidecar doesn't have: it has %s", se.Field, has)
+			if se, ok := errors.AsType[*engine.SettingError](err); ok {
+				return nil, nil, invalid("join_algorithm names algorithm %s, which this sidecar doesn't have: it has %s", se.Field, has)
+			}
+			return nil, nil, invalid("join_algorithm names an algorithm this sidecar doesn't have (%v): it has %s", err, has)
 		}
 		return nil, nil, invalid("join_algorithm names no algorithm: name one of the algorithms this sidecar has: %s", has)
 	}
@@ -319,7 +328,7 @@ func (m *Manager) Create(settings *vennv1.JoinAlgorithm) (string, *vennv1.JoinAl
 		r.uncounted = false
 		m.inst.RunCreated(context.Background(), r.Attrs())
 		m.log.Info("run created", "venn.run_id", id, "venn.join.algorithm", r.Attrs().Algorithm,
-			SettingsKey, settingsJSON(resolved))
+			settingsAttr(resolved))
 	}
 	r.mu.Unlock()
 	return id, resolved, nil
