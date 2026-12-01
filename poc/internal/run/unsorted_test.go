@@ -383,9 +383,10 @@ func (h *removeHook) set(fn func(name string)) {
 // conversion fail partway: on the pool, when other memory leaves it room
 // for the small files but not the last, large one; and on the disk limit,
 // when another run takes the disk the first file converted frees. The
-// failed Seal leaves the run OPEN with every record, part converted, and
-// once there is room, Seal carries on from there, and the run joins like
-// the oracle (v1 §10).
+// failed Seal leaves the run OPEN with every record, part converted. It
+// takes more records, and once there is room, Seal carries on from there,
+// and the run joins like the oracle, each key's values in ingest order
+// (v1 §10).
 func TestConvert_that_fails_partway_can_be_called_again(t *testing.T) {
 	for _, short := range []string{"pool", "disk"} {
 		t.Run(short, func(t *testing.T) {
@@ -393,14 +394,17 @@ func TestConvert_that_fails_partway_can_be_called_again(t *testing.T) {
 			hook := &removeHook{}
 			e := newEnvOn(t, limit, 1<<30, testCodec, func(fsys humus.FS) humus.FS { hook.FS = fsys; return hook })
 			_, r := e.create(t)
-			records := skewed(rand.New(rand.NewPCG(3, 3)), 6000)
+			records := skewed(rand.New(rand.NewPCG(3, 3)), 9000)
 			msgs, _ := messages(records, 50)
+			// Two thirds before the fallback, the rest ingested between
+			// the failed Seal and the next.
+			late := len(msgs) * 2 / 3
 			u := newUnsortedIngest(t, e, r, 2, limit/8, 3)
 			// Small files, then one large file of each side.
-			cut := len(msgs) * 3 / 5
+			cut := late * 3 / 5
 			u.ingest(msgs[:cut])
 			u.spillAt = 1 << 40
-			u.ingest(msgs[cut:])
+			u.ingest(msgs[cut:late])
 			u.fallBack()
 			before := len(u.files)
 			var largest int64
@@ -453,6 +457,11 @@ func TestConvert_that_fails_partway_can_be_called_again(t *testing.T) {
 			case "disk":
 				hook.set(nil)
 				e.disk.Release(filler)
+			}
+			// The run is OPEN again: it takes more records, which go after
+			// those of the unsorted files, converted or not.
+			if err := ingestStreams(r, 2, msgs[late:]); err != nil {
+				t.Fatalf("Ingest after the failed Seal: %v", err)
 			}
 			sealed, err := r.Seal()
 			if err != nil {

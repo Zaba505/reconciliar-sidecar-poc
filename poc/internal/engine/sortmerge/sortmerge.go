@@ -294,9 +294,11 @@ func (s *Store) JoinOptions(filter engine.Filter, totals [2]uint64) join.Options
 // was handed before. Seal converts them to sorted runs, which go ahead of
 // every run file the Store's own spills write, since they hold the run's
 // earlier records. The files are in the run's directory, and their bytes
-// reserved through its disk account; the Store takes over the memory the
-// run reserved for each, its Mem, and releases it once the file is
-// converted, or the Store freed.
+// reserved through its disk account, Env.Disk. The caller must have
+// reserved each file's Mem, once the file was finished, through the run's
+// memory account, Env.Memory: the Store takes that reservation over, and
+// releases it through the same account once the file is converted, or the
+// Store freed.
 func (s *Store) AddUnsorted(files ...*spill.Unsorted) {
 	s.umu.Lock()
 	defer s.umu.Unlock()

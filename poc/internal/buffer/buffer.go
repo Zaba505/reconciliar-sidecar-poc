@@ -433,12 +433,19 @@ func (b *Buffer) Files() []*spill.File {
 }
 
 // Replace replaces files lo to hi-1 with f, which holds their records,
-// once a merge wrote it, and releases the memory the files took.
+// once a merge wrote it, and releases the memory the files took. A merge
+// may span the converted runs' end only once every unsorted file is
+// converted: Seal merges files only after its conversion has ended.
 func (b *Buffer) Replace(lo, hi int, f *spill.File) {
 	b.spillMu.Lock()
 	defer b.spillMu.Unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if lo < b.at && hi > b.at && b.converting() {
+		// The merged file holds records later than a converted run still
+		// to come, which would go after it.
+		panic("buffer: a merge across the converted runs' end while blocks still to convert are in memory")
+	}
 	freed := spill.FilesMem(b.files[lo:hi]) - f.Mem()
 	b.files = slices.Replace(b.files, lo, hi, f)
 	b.meta -= freed
@@ -450,6 +457,14 @@ func (b *Buffer) Replace(lo, hi int, f *spill.File) {
 	case lo < b.at:
 		b.at = lo + 1
 	}
+}
+
+// converting reports whether blocks ReadUnsorted read are in memory, to be
+// spilled as a converted run. b.mu must be held.
+func (b *Buffer) converting() bool {
+	b.lmu.Lock()
+	defer b.lmu.Unlock()
+	return len(b.conv) > 0
 }
 
 // Converted returns how many of the buffer's files, the first, are
