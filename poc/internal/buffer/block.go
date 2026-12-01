@@ -32,6 +32,10 @@ type block struct {
 	n      int // bytes of records
 	ne     int // entries
 	sorted bool
+	// base is added to the tickets of a block read back from an unsorted
+	// file to order its records among other files': the file's ord, shifted
+	// above the tickets. It is 0 for a block Append filled.
+	base uint64
 }
 
 // reserved is what the block takes from the pool.

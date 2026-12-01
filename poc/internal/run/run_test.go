@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/z5labs/humus"
 	"github.com/z5labs/humus/humustest"
 	"google.golang.org/protobuf/proto"
 
@@ -61,15 +62,26 @@ const shapeBytes = measure.KeysBytes + 2*streamBytes
 // and whose disk diskLimit.
 func newEnvWithDisk(t testing.TB, limit, diskLimit int64) *env {
 	t.Helper()
+	return newEnvOn(t, limit, diskLimit, testCodec, nil)
+}
+
+// newEnvOn is newEnvWithDisk, spilling with codec, on the file system wrap
+// returns of the test's, if wrap isn't nil.
+func newEnvOn(t testing.TB, limit, diskLimit int64, codec spill.Codec, wrap func(humus.FS) humus.FS) *env {
+	t.Helper()
 	h := humustest.NewHost(t, humustest.WithFiles(map[string][]byte{"data/.keep": nil}))
+	fsys := h.FS()
+	if wrap != nil {
+		fsys = wrap(fsys)
+	}
 	pool := mem.NewPool(limit + shapeBytes)
-	disk := spill.NewDisk(h.FS(), diskLimit)
-	m, err := NewManager(h.FS(), pool, disk, Config{
+	disk := spill.NewDisk(fsys, diskLimit)
+	m, err := NewManager(fsys, pool, disk, Config{
 		DataDir:          h.Path("data"),
 		MaxRuns:          3,
 		OutputBatchBytes: 4096,
 		JoinParallelism:  2,
-		SpillCodec:       testCodec,
+		SpillCodec:       codec,
 	})
 	if err != nil {
 		t.Fatal(err)

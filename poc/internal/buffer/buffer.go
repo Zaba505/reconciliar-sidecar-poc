@@ -19,6 +19,13 @@
 // a later one, so records of one key and side keep their ingest order in a
 // merge that orders files by their place in the run, and blocks after
 // them.
+//
+// A run that falls back to sort_merge from an algorithm that keeps its
+// records unsorted converts the unsorted files it wrote before then
+// (docs/proposal/v2/hash.md, How hash falls back): ReadUnsorted reads each
+// back into blocks, which the next spill writes as a converted run. The
+// converted runs go ahead of every run file Append's spills wrote, since
+// they hold the run's earlier records.
 package buffer
 
 import (
@@ -92,6 +99,13 @@ type Buffer struct {
 	pins   int           // of Joins reading the blocks, guarded by mu
 	sealed bool          // guarded by mu
 	freed  bool          // guarded by mu
+
+	// conv holds the blocks ReadUnsorted read back from whole unsorted
+	// files, sorted, until a spill writes them as a converted run, at
+	// files[at]: files[:at] are the converted runs. Guarded by lmu, and at
+	// by mu.
+	conv []*block
+	at   int
 }
 
 // New returns an empty Buffer whose blocks reserve their memory from pool:
@@ -256,7 +270,8 @@ func (b *Buffer) drop(blk *block) {
 }
 
 // SpillSize returns the memory a spill would release now: the blocks',
-// unless a Join reads them or the buffer is freed.
+// those ReadUnsorted read included, unless a Join reads them or the buffer
+// is freed.
 func (b *Buffer) SpillSize() int64 {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -266,11 +281,10 @@ func (b *Buffer) SpillSize() int64 {
 	b.lmu.Lock()
 	defer b.lmu.Unlock()
 	var n int64
-	for _, blk := range b.open {
-		n += blk.reserved()
-	}
-	for _, blk := range b.full {
-		n += blk.reserved()
+	for _, list := range [][]*block{b.open, b.full, b.conv} {
+		for _, blk := range list {
+			n += blk.reserved()
+		}
 	}
 	return n
 }
@@ -285,6 +299,10 @@ type WriteFunc func(bytes int64, m *merge.Merger) (*spill.File, error)
 // memory. A pinned, freed or empty buffer isn't
 // spilled.
 //
+// The blocks ReadUnsorted read go to a file of their own first, a
+// converted run, which goes after the converted runs and ahead of every
+// other file. If its write fails, no block is spilled.
+//
 // The new file's memory is taken from the blocks', since Spill runs inside
 // the pool's Reserve, where it can't reserve.
 func (b *Buffer) Spill(write WriteFunc) error {
@@ -297,30 +315,34 @@ func (b *Buffer) Spill(write WriteFunc) error {
 		return nil
 	}
 	b.lmu.Lock()
+	conv := b.conv
 	blocks := append(b.full, b.open...)
-	b.full, b.open = nil, nil
+	b.conv, b.full, b.open = nil, nil, nil
 	b.lmu.Unlock()
 	b.mu.Unlock()
+
+	if len(conv) > 0 {
+		f, err := b.spill(conv, write)
+		if err != nil {
+			b.mu.Lock()
+			b.lmu.Lock()
+			b.conv = append(conv, b.conv...)
+			b.full = append(blocks, b.full...)
+			b.lmu.Unlock()
+			b.mu.Unlock()
+			return err
+		}
+		b.mu.Lock()
+		b.files = slices.Insert(b.files, b.at, f)
+		b.at++
+		b.meta += f.Mem()
+		b.mu.Unlock()
+		b.release(conv, f)
+	}
 	if len(blocks) == 0 {
 		return nil
 	}
-
-	var bytes int64
-	srcs := make([]merge.Source, len(blocks))
-	for i, blk := range blocks {
-		// Only a buffer that isn't sealed has blocks to sort: Seal sorts
-		// every block it keeps.
-		b.sort(blk, false)
-		bytes += int64(blk.n)
-		srcs[i] = &source{buf: blk.buf, ents: blk.ents()}
-	}
-	start := time.Now()
-	m := merge.New(srcs)
-	m.Init()
-	f, err := write(bytes, m)
-	if err == nil && b.obs != nil {
-		b.obs.SpillMerged(time.Since(start))
-	}
+	f, err := b.spill(blocks, write)
 	if err != nil {
 		b.mu.Lock()
 		b.lmu.Lock()
@@ -329,23 +351,50 @@ func (b *Buffer) Spill(write WriteFunc) error {
 		b.mu.Unlock()
 		return err
 	}
-
 	b.mu.Lock()
 	b.files = append(b.files, f)
 	b.meta += f.Mem()
 	b.mu.Unlock()
+	b.release(blocks, f)
+	return nil
+}
+
+// spill merges blocks into one run file, which write writes.
+func (b *Buffer) spill(blocks []*block, write WriteFunc) (*spill.File, error) {
+	var bytes int64
+	srcs := make([]merge.Source, len(blocks))
+	for i, blk := range blocks {
+		// Only a buffer that isn't sealed has blocks to sort: Seal sorts
+		// every block it keeps, and ReadUnsorted every block it reads.
+		b.sort(blk, false)
+		bytes += int64(blk.n)
+		srcs[i] = &source{buf: blk.buf, ents: blk.ents(), base: blk.base}
+	}
+	start := time.Now()
+	m := merge.New(srcs)
+	m.Init()
+	f, err := write(bytes, m)
+	if err == nil && b.obs != nil {
+		b.obs.SpillMerged(time.Since(start))
+	}
+	return f, err
+}
+
+// release gives back the blocks a spill wrote to f, keeping f's memory
+// from the first's reservation.
+func (b *Buffer) release(blocks []*block, f *spill.File) {
 	first := blocks[0]
 	b.pool.Release(first.reserved() - f.Mem())
 	first.buf = nil
 	for _, blk := range blocks[1:] {
 		b.drop(blk)
 	}
-	return nil
 }
 
 // Seal ends the buffer's Appends, once a spill in progress ends. The
-// blocks still in memory are sorted, and stay there; it reports whether the buffer has spilled, in which case
-// the caller spills them too, so that a Join reads only files.
+// blocks still in memory are sorted, and stay there; it reports whether the
+// buffer has spilled, or holds blocks ReadUnsorted read, in which case the
+// caller spills them too, so that a Join reads only files.
 func (b *Buffer) Seal() (spilled bool, err error) {
 	b.spillMu.Lock()
 	defer b.spillMu.Unlock()
@@ -366,7 +415,7 @@ func (b *Buffer) Seal() (spilled bool, err error) {
 		}
 	}
 	b.open = nil
-	return len(b.files) > 0, nil
+	return len(b.files) > 0 || len(b.conv) > 0, nil
 }
 
 // Unseal undoes a Seal whose run failed to seal, so that Appends go on.
@@ -394,6 +443,21 @@ func (b *Buffer) Replace(lo, hi int, f *spill.File) {
 	b.files = slices.Replace(b.files, lo, hi, f)
 	b.meta -= freed
 	b.pool.Release(freed)
+	// The converted runs' end moves with the files before it.
+	switch {
+	case hi <= b.at:
+		b.at -= hi - lo - 1
+	case lo < b.at:
+		b.at = lo + 1
+	}
+}
+
+// Converted returns how many of the buffer's files, the first, are
+// converted runs.
+func (b *Buffer) Converted() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.at
 }
 
 // Snapshot is a pinned buffer's records: its run files, and its blocks,
@@ -416,6 +480,9 @@ func (b *Buffer) Pin() *Snapshot {
 	defer b.lmu.Unlock()
 	if len(b.open) > 0 {
 		panic("buffer: Pin of a buffer that isn't sealed")
+	}
+	if len(b.conv) > 0 {
+		panic("buffer: Pin of a buffer with converted blocks it didn't spill")
 	}
 	return &Snapshot{Files: slices.Clone(b.files), blocks: slices.Clone(b.full)}
 }
@@ -446,7 +513,10 @@ func (b *Buffer) Free() {
 	for _, blk := range b.full {
 		b.drop(blk)
 	}
-	b.open, b.full = nil, nil
+	for _, blk := range b.conv {
+		b.drop(blk)
+	}
+	b.open, b.full, b.conv = nil, nil, nil
 	b.lmu.Unlock()
 	b.pool.Release(b.meta)
 	b.meta, b.files = 0, nil

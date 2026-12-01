@@ -255,6 +255,17 @@ type Decoder struct {
 // holds blocks.
 func NewDecoder(files []*File) *Decoder {
 	block, codecs := decoderNeeds(files)
+	return newDecoder(block, codecs)
+}
+
+// NewFormatDecoder returns a Decoder of the blocks of files of f, or nil if
+// f has no blocks.
+func NewFormatDecoder(f Format) *Decoder {
+	block, codecs := formatNeeds(f)
+	return newDecoder(block, codecs)
+}
+
+func newDecoder(block int, codecs [Zstd + 1]bool) *Decoder {
 	if block == 0 {
 		return nil
 	}
@@ -276,6 +287,16 @@ func NewDecoder(files []*File) *Decoder {
 // DecoderBytes returns the memory a Decoder of files takes.
 func DecoderBytes(files []*File) int64 {
 	block, codecs := decoderNeeds(files)
+	return decoderBytes(block, codecs)
+}
+
+// DecoderBytes returns the memory NewFormatDecoder(f) takes.
+func (f Format) DecoderBytes() int64 {
+	block, codecs := formatNeeds(f)
+	return decoderBytes(block, codecs)
+}
+
+func decoderBytes(block int, codecs [Zstd + 1]bool) int64 {
 	if block == 0 {
 		return 0
 	}
@@ -292,6 +313,14 @@ func decoderNeeds(files []*File) (block int, codecs [Zstd + 1]bool) {
 			block = max(block, f.Format.Block)
 			codecs[f.Format.Codec] = true
 		}
+	}
+	return block, codecs
+}
+
+func formatNeeds(f Format) (block int, codecs [Zstd + 1]bool) {
+	if f.Blocked() {
+		block = f.Block
+		codecs[f.Codec] = true
 	}
 	return block, codecs
 }

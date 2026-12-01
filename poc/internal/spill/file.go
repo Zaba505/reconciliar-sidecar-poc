@@ -127,6 +127,9 @@ type Writer struct {
 	io     IO                       // the file's calls, flushed to sink once it is closed
 	sink   IOSink
 	trial  *Trial // of a file without blocks, if it has one
+	// unsorted is set for an unsorted file (see unsorted.go): its records
+	// aren't in fence order, and it has no fence table.
+	unsorted bool
 }
 
 // Create creates a run file at path, creating its directory, to be
@@ -203,16 +206,17 @@ func (w *Writer) Begin(hash uint64, size int) {
 		panic("spill: Begin before the last record was written whole")
 	}
 	f := record.Fence(hash)
+	fence := !w.unsorted && w.next <= f
 	if w.enc != nil {
 		// A fence starts a block, and so does a record that doesn't fit the
 		// block being filled.
-		if block := w.enc.format.Block; w.next <= f || size > block || len(w.enc.raw)+size > block {
+		if block := w.enc.format.Block; fence || size > block || len(w.enc.raw)+size > block {
 			w.endBlock()
 		}
 	} else if w.trial != nil {
-		w.trial.begin(w.next <= f, size, &w.io)
+		w.trial.begin(fence, size, &w.io)
 	}
-	for ; w.next <= f; w.next++ {
+	for ; fence && w.next <= f; w.next++ {
 		w.file.Fences[w.next] = w.off
 		w.raw[w.next] = w.file.Raw
 	}
@@ -242,6 +246,19 @@ func (w *Writer) Write(p []byte) {
 		w.trial.write(p)
 	}
 	w.put(p)
+}
+
+// cut ends the block being filled, and the trial's, as a fence does, so
+// that what is begun next starts a block.
+func (w *Writer) cut() {
+	if w.left != 0 {
+		panic("spill: a cut before the last record was written whole")
+	}
+	if w.enc != nil {
+		w.endBlock()
+	} else if w.trial != nil {
+		w.trial.end(&w.io)
+	}
 }
 
 // endBlock writes the block being filled, compressed if that saves enough.

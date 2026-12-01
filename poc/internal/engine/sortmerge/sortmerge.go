@@ -11,6 +11,11 @@
 // memory. Its Join is internal/join's. A Classify never
 // writes, unless the pool needs the memory of a run it is about to read
 // and spills it.
+//
+// It is also the Store a run of another algorithm becomes when it falls
+// back (docs/proposal/v2/fallback.md): AddUnsorted hands it the unsorted
+// files that run wrote, and Seal converts them to sorted runs, ahead of the
+// Store's own.
 package sortmerge
 
 import (
@@ -18,6 +23,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -93,6 +99,21 @@ type Store struct {
 	// The records the run's spills wrote, the bytes their files took, and
 	// the time the writes took, while the run's streams waited.
 	spillRaw, spillBytes, spillNanos atomic.Int64
+
+	// umu guards unsorted, the unsorted files Seal has still to convert,
+	// in the order they were written, and nextOrd, the ord the next one
+	// AddUnsorted is given.
+	umu      sync.Mutex
+	unsorted []unsortedFile
+	nextOrd  uint32
+	ufreed   bool
+}
+
+// unsortedFile is an unsorted file to convert, and its ord among the
+// others.
+type unsortedFile struct {
+	f   *spill.Unsorted
+	ord uint32
 }
 
 var _ engine.Store = (*Store)(nil)
@@ -185,10 +206,12 @@ func (s *Store) Append(side record.Side, n int, rec func(i int) (hash uint64, ke
 	return got, err
 }
 
-// Seal ends the run's Appends. A run that spilled writes the records it
-// still holds in memory as its last file, and merges files if a Classify
-// couldn't read them all at once. If that fails, the buffer takes Appends
-// again, with every record it had.
+// Seal ends the run's Appends. It converts the unsorted files AddUnsorted
+// handed it, if any. A run that spilled, or converted files, writes the
+// records it still holds in memory as its last file, and merges files if a
+// Classify couldn't read them all at once. If that fails, the buffer takes
+// Appends again, with every record it had, and the files it didn't convert
+// are converted by the next Seal.
 func (s *Store) Seal(ctx context.Context) (engine.Join, error) {
 	merged, err := s.seal(ctx)
 	rec := s.env.Recorder
@@ -225,6 +248,11 @@ func (s *Store) Seal(ctx context.Context) (engine.Join, error) {
 // on from there.
 func (s *Store) seal(ctx context.Context) (join.MergeStats, error) {
 	spilled, err := s.buf.Seal()
+	if err == nil {
+		var converted bool
+		converted, err = s.convert(ctx)
+		spilled = spilled || converted
+	}
 	if errors.Is(err, buffer.ErrFreed) {
 		err = engine.ErrFreed
 	}
@@ -261,9 +289,131 @@ func (s *Store) JoinOptions(filter engine.Filter, totals [2]uint64) join.Options
 	}
 }
 
-// Free drops the run's blocks and releases the memory the buffer holds.
-// It waits for a spill in progress to end.
-func (s *Store) Free() { s.buf.Free() }
+// AddUnsorted hands the Store unsorted files, which a run wrote before it
+// fell back to sort_merge, in the order they were written, after any it
+// was handed before. Seal converts them to sorted runs, which go ahead of
+// every run file the Store's own spills write, since they hold the run's
+// earlier records. The files are in the run's directory, and their bytes
+// reserved through its disk account; the Store takes over the memory the
+// run reserved for each, its Mem, and releases it once the file is
+// converted, or the Store freed.
+func (s *Store) AddUnsorted(files ...*spill.Unsorted) {
+	s.umu.Lock()
+	defer s.umu.Unlock()
+	for _, f := range files {
+		s.unsorted = append(s.unsorted, unsortedFile{f: f, ord: s.nextOrd})
+		s.nextOrd++
+	}
+}
+
+// Unsorted returns the unsorted files Seal has still to convert.
+func (s *Store) Unsorted() []*spill.Unsorted {
+	s.umu.Lock()
+	defer s.umu.Unlock()
+	out := make([]*spill.Unsorted, len(s.unsorted))
+	for i, u := range s.unsorted {
+		out[i] = u.f
+	}
+	return out
+}
+
+// Converted returns how many of the Store's files, the first, are runs
+// Seal converted from unsorted files.
+func (s *Store) Converted() int { return s.buf.Converted() }
+
+// convert converts the unsorted files, in the order written, and reports
+// whether there were any (docs/proposal/v2/hash.md, How hash falls back).
+// It reads each whole into blocks reserved from the pool, as Ingest takes
+// them, sorted, and removes it once it is read: so it needs about one file
+// and one budget of disk beyond the run's files. The blocks are spilled as
+// converted runs whenever the pool needs the room, and at the end of Seal.
+// If it fails, the files it read are converted, or in memory as blocks
+// that will be, and the rest are on disk still, for the next Seal.
+//
+// Its reads and removals are counted in the seal phase, and its spills
+// where every spill of the run is, in the phase the run is in.
+func (s *Store) convert(ctx context.Context) (bool, error) {
+	sink := s.env.Recorder.IO(metrics.PhaseSeal)
+	found := false
+	for {
+		s.umu.Lock()
+		if len(s.unsorted) == 0 || s.ufreed {
+			s.umu.Unlock()
+			return found, nil
+		}
+		u := s.unsorted[0]
+		s.umu.Unlock()
+		found = true
+		if err := ctx.Err(); err != nil {
+			return found, context.Cause(ctx)
+		}
+		if err := s.convertFile(u, sink); err != nil {
+			return found, err
+		}
+		s.removeUnsorted(u.f, sink)
+	}
+}
+
+// convertFile reads f back into the buffer's blocks, through a read buffer
+// reserved from the pool, counting its calls in sink.
+func (s *Store) convertFile(u unsortedFile, sink spill.IOSink) error {
+	format := u.f.Format
+	size := max(format.UnsortedMinBuffer(), buffer.BlockSize(s.env.Memory.Limit())&^(spill.Align-1))
+	reserved := int64(size) + spill.Align + format.DecoderBytes()
+	if err := s.env.Memory.Reserve(reserved); err != nil {
+		return err
+	}
+	defer s.env.Memory.Release(reserved)
+	var io spill.IO
+	defer io.Flush(sink)
+	d := spill.NewFormatDecoder(format)
+	defer d.Close()
+	// Held while the file is opened, so that the run's deletion doesn't
+	// remove its directory meanwhile; not while blocks are reserved, which
+	// may spill the run, which holds it too.
+	s.env.Dir.Hold()
+	r, err := spill.OpenUnsorted(s.env.Dir.FS(), u.f, spill.AlignedBuffer(size), d, &io)
+	s.env.Dir.Release()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	return s.buf.ReadUnsorted(r, u.f, u.ord)
+}
+
+// removeUnsorted removes f, which convertFile read whole, gives back the
+// bytes it took, and drops it from the files to convert. If the removal
+// fails, the run's deletion gives back its bytes once it removes it.
+func (s *Store) removeUnsorted(f *spill.Unsorted, sink spill.IOSink) {
+	env := s.env
+	env.Dir.Hold()
+	var io spill.IO
+	if err := spill.Remove(env.Dir.FS(), f.Path, &io); err == nil {
+		env.Dir.Add(-f.Bytes)
+		env.Disk.Release(f.Bytes)
+	}
+	io.Flush(sink)
+	env.Dir.Release()
+
+	s.umu.Lock()
+	defer s.umu.Unlock()
+	if len(s.unsorted) > 0 && s.unsorted[0].f == f {
+		s.unsorted = s.unsorted[1:]
+		env.Memory.Release(f.Mem())
+	}
+}
+
+// Free drops the run's blocks and releases the memory the buffer holds,
+// and the unsorted files'. It waits for a spill in progress to end.
+func (s *Store) Free() {
+	s.umu.Lock()
+	for _, u := range s.unsorted {
+		s.env.Memory.Release(u.f.Mem())
+	}
+	s.unsorted, s.ufreed = nil, true
+	s.umu.Unlock()
+	s.buf.Free()
+}
 
 // Files returns the run's files, in the order they were written.
 func (s *Store) Files() []*spill.File { return s.buf.Files() }
