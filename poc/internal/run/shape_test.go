@@ -789,7 +789,7 @@ func TestShape_each_key_is_hashed_once(t *testing.T) {
 	if n := hashed.Load(); n != int64(len(recs)) {
 		t.Errorf("%d keys hashed for %d records, want one per record", n, len(recs))
 	}
-	if r.spills.Load() == 0 {
+	if sm(r).Spills() == 0 {
 		t.Error("the run never spilled")
 	}
 	if _, err := r.Seal(); err != nil {

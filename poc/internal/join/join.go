@@ -41,6 +41,7 @@ import (
 
 	vennv1 "poc/gen/venn/v1"
 	"poc/internal/buffer"
+	"poc/internal/engine"
 	"poc/internal/measure"
 	"poc/internal/mem"
 	"poc/internal/merge"
@@ -79,28 +80,11 @@ var dropRecord atomic.Bool
 var errStopped = errors.New("join: an earlier task failed")
 
 // Filter is the set of regions a Classify returns.
-type Filter [4]bool
+type Filter = engine.Filter
 
 // NewFilter returns the Filter of regions, all of them when regions is
 // empty. The regions must be valid, non-UNSPECIFIED values.
-func NewFilter(regions []vennv1.Region) Filter {
-	var f Filter
-	if len(regions) == 0 {
-		return Filter{false, true, true, true}
-	}
-	for _, s := range regions {
-		f[s] = true
-	}
-	return f
-}
-
-// oneSided reports whether f returns the one-sided results of side.
-func (f Filter) oneSided(side record.Side) bool {
-	if side == record.Left {
-		return f[vennv1.Region_REGION_LEFT_ONLY]
-	}
-	return f[vennv1.Region_REGION_RIGHT_ONLY]
-}
+func NewFilter(regions []vennv1.Region) Filter { return engine.NewFilter(regions) }
 
 // HotKeyError is the failure of a Join because one key's Match would be
 // larger than the maximum match size (§8.4).
@@ -759,7 +743,7 @@ func (w *worker) run(t task) error {
 // returns it, and counts it either way.
 func (w *worker) single(src merge.Source, h record.Header, key []byte) error {
 	e := w.e
-	if !w.f.oneSided(h.Side) {
+	if !w.f.OneSided(h.Side) {
 		e.skip(h.Side, h.ValLen)
 		return nil
 	}

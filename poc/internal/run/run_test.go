@@ -79,7 +79,7 @@ func newEnvWithDisk(t testing.TB, limit, diskLimit int64) *env {
 // inUse returns the bytes reserved from the pool for runs: all of it but
 // the Manager's write buffer and the idle blocks.
 func (e *env) inUse() int64 {
-	return e.pool.Used() - e.pool.Idle() - e.m.reserved
+	return e.pool.Used() - e.pool.Idle() - e.m.spill.Reserved()
 }
 
 func (e *env) create(t *testing.T) (string, *Run) {
@@ -513,7 +513,7 @@ func TestManager_Delete_waits_for_a_Delete_in_progress(t *testing.T) {
 
 	// Holding the run's files for reading, as a spill does, stops the first
 	// Delete before it removes them.
-	r.files.RLock()
+	r.dir.Hold()
 	first := make(chan error)
 	go func() { first <- e.m.Delete(id) }()
 	for !r.isDeleted() {
@@ -522,7 +522,7 @@ func TestManager_Delete_waits_for_a_Delete_in_progress(t *testing.T) {
 	second := make(chan error)
 	go func() {
 		err := e.m.Delete(id)
-		if _, statErr := os.Stat(r.dir); !errors.Is(statErr, os.ErrNotExist) {
+		if _, statErr := os.Stat(r.dir.Path()); !errors.Is(statErr, os.ErrNotExist) {
 			err = errors.Join(err, fmt.Errorf("the second Delete returned with the run directory still there: %v", statErr))
 		}
 		second <- err
@@ -530,12 +530,12 @@ func TestManager_Delete_waits_for_a_Delete_in_progress(t *testing.T) {
 	select {
 	case err := <-second:
 		t.Errorf("the second Delete returned before the first was done: %v", err)
-		r.files.RUnlock()
+		r.dir.Release()
 		<-first
 		return
 	case <-time.After(50 * time.Millisecond):
 	}
-	r.files.RUnlock()
+	r.dir.Release()
 	if err := <-first; err != nil {
 		t.Error(err)
 	}

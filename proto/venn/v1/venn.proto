@@ -184,6 +184,34 @@ message Match {
 }
 
 // ---------------------------------------------------------------------------
+// Join algorithms (docs/proposal/v2/api.md, engine.md). No RPC carries
+// these yet: until CreateRun names an algorithm (#25), every run uses
+// sort_merge with its defaults.
+// ---------------------------------------------------------------------------
+
+// A join algorithm and its settings. Exactly one must be set. Every setting
+// is optional: unset (zero), the sidecar's default applies. A settings
+// message carrying a field the sidecar doesn't know is rejected, naming the
+// field's number, rather than ignored.
+message JoinAlgorithm {
+  oneof algorithm {
+    SortMerge sort_merge = 1;
+  }
+}
+
+// Sorted runs and a streaming merge: v1's engine. It has no precondition, so
+// it never falls back. It has no settings yet (#27).
+message SortMerge {}
+
+// Why a run fell back to sort_merge.
+message Fallback {
+  // Where the precondition failed: "ingest" or "seal".
+  string stage = 1;
+  // The algorithm's reason, such as "build_too_large".
+  string reason = 2;
+}
+
+// ---------------------------------------------------------------------------
 // Run report: each run's figures, kept together (docs/proposal/v2/run-report.md).
 // What each figure is, and how it is gathered, is in
 // docs/proposal/v2/metrics.md. Figures the sidecar doesn't gather yet are

@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	vennv1 "poc/gen/venn/v1"
+	"poc/internal/engine"
 	"poc/internal/join"
 	"poc/internal/mem"
 	"poc/internal/metrics"
@@ -116,7 +117,7 @@ func (s *Server) Classify(req *vennv1.ClassifyRequest, stream grpc.ServerStreami
 	if err != nil {
 		return s.fail(ctx, methodClassify, nil, err)
 	}
-	if err := r.Classify(ctx, join.NewFilter(req.GetRegions()), stream.Send); err != nil {
+	if err := r.Classify(ctx, engine.NewFilter(req.GetRegions()), stream.Send); err != nil {
 		return s.fail(ctx, methodClassify, r, err)
 	}
 	return nil

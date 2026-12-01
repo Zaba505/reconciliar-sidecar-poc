@@ -1,5 +1,8 @@
-// Package run manages runs: their IDs, states and limits, their buffers,
-// and the operations of each state (§5.2, §6.2).
+// Package run manages runs: their IDs, states and limits, and the
+// operations of each state (§5.2, §6.2). A run's storage, and its join,
+// are its algorithm's, which the manager reaches only through the engine
+// interface (internal/engine): every run uses sort_merge with its defaults
+// until CreateRun names an algorithm (#25).
 //
 // A run is OPEN until it is sealed (SEALED) or an ingest stream that had
 // records accepted fails (FAILED). The state is guarded by a per-run
@@ -8,13 +11,11 @@
 //
 // Each run reserves its memory through an Account of the pool, and its
 // disk through an account of the Disk, so that its peaks and its memory
-// over time are its own. Each run is one Spillable of the pool: a spill
-// writes everything the run holds in memory as one sorted run file, at runs/<run_id>/<seq>.run in the
-// data directory, through the Manager's one aligned write buffer. Seal
-// writes what a run that spilled still holds in memory as its last file,
-// and merges files if there are too many for a Classify to read at once;
-// a run that never spilled stays in memory. A Classify never writes, unless the
-// pool needs the memory of a run it is about to read and spills it.
+// over time are its own. Each run is one Spillable of the pool, which
+// spills it through its Store, into its directory, runs/<run_id> in the
+// data directory, through the Manager's one aligned write buffer. The
+// manager measures each run's data shape as its records arrive, which no
+// algorithm does.
 package run
 
 import (
@@ -27,7 +28,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -35,11 +35,10 @@ import (
 	"github.com/z5labs/humus"
 
 	vennv1 "poc/gen/venn/v1"
-	"poc/internal/buffer"
-	"poc/internal/join"
+	"poc/internal/engine"
+	"poc/internal/engine/sortmerge"
 	"poc/internal/measure"
 	"poc/internal/mem"
-	"poc/internal/merge"
 	"poc/internal/metrics"
 	"poc/internal/record"
 	"poc/internal/spill"
@@ -85,10 +84,6 @@ type Config struct {
 	Metrics          *metrics.Instruments // nil records nothing
 }
 
-// algorithm is the join algorithm of every run, until CreateRun names one
-// (#25).
-const algorithm = "sort_merge"
-
 // Manager holds every run. It is safe for concurrent use.
 type Manager struct {
 	fsys humus.FS
@@ -105,16 +100,13 @@ type Manager struct {
 	// tell what gathering data shape costs.
 	noShape bool
 
-	// wbuf is the write buffer of every spill, and enc its encoder, or,
-	// without a codec, trial its codec trial, reserved for the Manager's
-	// life. The pool spills one run at a time, and Seal spills through it
-	// too, so wmu is rarely waited for. Nothing reserves while holding it.
-	wmu      sync.Mutex
-	wbuf     []byte
-	format   spill.Format
-	enc      *spill.Encoder
-	trial    *spill.Trial
-	reserved int64
+	// spill is the write buffer of every spill, reserved for the Manager's
+	// life.
+	spill *engine.SpillBuffer
+	// algo is the algorithm of every run, with settings, until CreateRun
+	// names one (#25): sort_merge with its defaults.
+	algo     engine.Algorithm
+	settings *vennv1.JoinAlgorithm
 
 	// activity counts the runs, from their creation to their deletion, for
 	// each phase's concurrency.
@@ -137,18 +129,14 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 	if inst == nil {
 		inst = metrics.Discard()
 	}
-	size := buffer.BlockSize(pool.Limit()) &^ (spill.Align - 1)
-	format := spill.FormatFor(cfg.SpillCodec, pool.Limit())
-	reserved := int64(size) + spill.Align + format.EncoderBytes()
-	trial := cfg.SpillCodec == spill.None
-	if trial {
-		// The codec trial (docs/proposal/v2/metrics.md, Codec), of a sidecar
-		// configured without a codec, not of one whose codec's floor its
-		// budget is under.
-		reserved += spill.TrialBytes(pool.Limit())
+	algo := sortmerge.Algorithm{}
+	settings, err := algo.Resolve(sortmerge.Defaults())
+	if err != nil {
+		return nil, err
 	}
-	if err := pool.Reserve(reserved); err != nil {
-		return nil, fmt.Errorf("reserve the spill write buffer: %w", err)
+	wb, err := engine.NewSpillBuffer(pool, cfg.SpillCodec)
+	if err != nil {
+		return nil, err
 	}
 	sidecar := &vennv1.Sidecar{
 		Id:                cfg.InstanceID,
@@ -156,17 +144,23 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 		DiskLimitBytes:    uint64(disk.Limit()),
 		JoinParallelism:   uint32(cfg.JoinParallelism),
 		MaxRuns:           uint32(cfg.MaxRuns),
-		SpillCodec:        format.Codec.String(),
+		SpillCodec:        wb.Format().Codec.String(),
 		DataDirFsType:     cfg.Dir.FSType,
 		DataDirDirectIo:   cfg.Dir.DirectIO,
 	}
-	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, inst: inst, sidecar: sidecar, hash: record.Hash, wbuf: spill.AlignedBuffer(size),
-		format: format, enc: spill.NewEncoder(format), reserved: reserved, activity: &measure.Activity{}, runs: map[string]*Run{}}
-	if trial {
-		m.trial = spill.NewTrial(pool.Limit())
-	}
+	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, inst: inst, sidecar: sidecar, hash: record.Hash, spill: wb,
+		algo: algo, settings: settings, activity: &measure.Activity{}, runs: map[string]*Run{}}
 	pool.SetSource(m.spillable)
 	return m, nil
+}
+
+// settingsOf returns the sidecar's settings a run's storage uses.
+func (m *Manager) settingsOf() engine.Settings {
+	return engine.Settings{
+		OutputBatchBytes: m.cfg.OutputBatchBytes,
+		JoinParallelism:  m.cfg.JoinParallelism,
+		MaxMatchBytes:    m.cfg.MaxMatchBytes,
+	}
 }
 
 // spillable returns every run not being deleted.
@@ -213,20 +207,29 @@ func (m *Manager) Create() (string, error) {
 		return "", err
 	}
 	id := u.String()
-	rec := measure.New(m.inst, metrics.Run{Algorithm: algorithm}, m.sidecar, m.cfg.OutputBatchBytes, m.activity)
+	rec := measure.New(m.inst, metrics.Run{Algorithm: m.algo.Name()}, m.sidecar, m.cfg.OutputBatchBytes, m.activity)
+	dacct := m.disk.Account()
 	r := &Run{
 		m:     m,
 		id:    id,
-		dir:   filepath.Join(m.cfg.DataDir, "runs", id),
+		dir:   engine.NewDir(m.fsys, filepath.Join(m.cfg.DataDir, "runs", id), dacct),
 		rec:   rec,
-		dacct: m.disk.Account(),
+		dacct: dacct,
 		// Until Create counts it, so that a Delete before then doesn't
 		// count an end the run never had a start for.
 		uncounted: true,
 		cancels:   map[int]context.CancelCauseFunc{},
 	}
 	r.acct = m.pool.NewAccount(r)
-	r.buf = buffer.NewObserved(r.acct, rec.SortMerge())
+	r.store = m.algo.NewRun(engine.Env{
+		Memory:   r.acct,
+		Disk:     dacct,
+		Dir:      r.dir,
+		Spill:    m.spill,
+		Settings: m.settingsOf,
+		Recorder: rec,
+		Spilling: r.spilling,
+	}, m.settings)
 
 	m.mu.Lock()
 	if len(m.runs) >= m.cfg.MaxRuns {
@@ -237,7 +240,7 @@ func (m *Manager) Create() (string, error) {
 	m.activity.Add(1)
 	m.mu.Unlock()
 
-	if err := m.fsys.MkdirAll(r.dir, 0o700); err != nil {
+	if err := r.dir.Create(); err != nil {
 		_ = m.Delete(id)
 		return "", fmt.Errorf("create run directory: %w", err)
 	}
@@ -325,9 +328,12 @@ type sideTotals struct {
 type Run struct {
 	m   *Manager
 	id  string
-	dir string
+	dir *engine.Dir
 	rec *measure.Recorder // the run's attributes, report and end metrics
-	buf *buffer.Buffer
+	// store is the run's storage, its algorithm's, and join the Join its
+	// Seal returned, set once the run is SEALED.
+	store engine.Store
+	join  engine.Join
 	// acct is the run's memory, and dacct its files': every reservation of
 	// the run's goes through them.
 	acct  *mem.Account
@@ -339,17 +345,6 @@ type Run struct {
 	// a span of the run last took it.
 	waitMu sync.Mutex
 	waited [2]time.Duration
-
-	// files is held for reading while a file of the run is written, and for
-	// writing while delete removes the run's directory, so that nothing
-	// creates files in it again.
-	files     sync.RWMutex
-	diskBytes atomic.Int64 // of the run's files
-	seq       atomic.Int64 // of the next file
-	spills    atomic.Int64
-	// The records the run's spills wrote, the bytes their files took, and
-	// the time the writes took, while the run's streams waited.
-	spillRaw, spillBytes, spillNanos atomic.Int64
 
 	deleteOnce sync.Once
 	deleteErr  error
@@ -450,19 +445,14 @@ func (r *Run) remove() error {
 	r.freeKeys()
 	r.mu.Unlock()
 
-	r.files.Lock()
-	defer r.files.Unlock()
-	// A Classify still reads the buffer until it sees the abort, so it
-	// frees it when it ends. Otherwise the pool would credit memory the
+	// A Classify still reads the run's memory until it sees the abort, so
+	// it frees it when it ends. Otherwise the pool would credit memory the
 	// Classify still holds.
 	if !classifying {
-		r.buf.Free()
+		r.store.Free()
 	}
-	if err := r.m.fsys.RemoveAll(r.dir); err != nil {
-		return fmt.Errorf("remove run directory: %w", err)
-	}
-	r.dacct.Release(r.diskBytes.Swap(0))
-	return nil
+	// Once no file of the run is being written.
+	return r.dir.Remove()
 }
 
 // ended counts the run's end in venn.run.ended, once it is deleted and no
@@ -488,7 +478,7 @@ func (r *Run) isDeleted() bool {
 }
 
 // SpillSize returns the memory spilling the run would release now.
-func (r *Run) SpillSize() int64 { return r.buf.SpillSize() }
+func (r *Run) SpillSize() int64 { return r.store.SpillSize() }
 
 // takeWaits returns the time the run's reservations waited since the last
 // takeWaits, by cause: mem.WaitOwn, mem.WaitOther. A span of the run takes
@@ -521,10 +511,28 @@ type spillCause struct {
 	other       *Run
 }
 
-// Spill writes the run's blocks as one new run file, unless the run was
-// deleted: the pool spills it for by's reservation.
-func (r *Run) Spill(by *mem.Account) error {
-	return r.spill(func() spillCause { return r.causeOf(by) })
+// Spill spills the run's Store, unless the run was deleted: the pool spills
+// it for by's reservation.
+func (r *Run) Spill(by *mem.Account) error { return r.store.Spill(by) }
+
+// spilling returns what makes a spill of the run now, for by's
+// reservation, and false if the run was deleted: the Store's
+// Env.Spilling.
+func (r *Run) spilling(by *mem.Account) (engine.Spill, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.deleted {
+		return engine.Spill{}, false
+	}
+	c := r.causeOf(by)
+	sp := engine.Spill{Trigger: c.trigger, By: c.by, Sink: r.ioSink()}
+	if o := c.other; o != nil {
+		// On the other run's goroutine, which holds the pool's spillMu:
+		// taking its r.mu is safe because no run reserves memory while
+		// holding its r.mu (see Run.mu).
+		sp.Caused = func() { o.sink().Caused() }
+	}
+	return sp, true
 }
 
 // causeOf returns the cause of a spill of the run for by's reservation.
@@ -550,33 +558,6 @@ func (r *Run) causeOf(by *mem.Account) spillCause {
 	return c
 }
 
-// spill writes the run's blocks as one new run file, unless the run was
-// deleted. cause, called with r.mu held, returns what made the spill.
-//
-// Its time is the run's, in the phase it spills in. A spill its own
-// reservation, or its Seal, makes is in one of the run's spans, which
-// counts it; the reservation doesn't count it as a wait. A spill another
-// run's reservation makes is on that run's goroutine, and counts its time
-// as the run's own beside its spans.
-func (r *Run) spill(cause func() spillCause) error {
-	start := time.Now()
-	r.files.RLock()
-	defer r.files.RUnlock()
-	r.mu.Lock()
-	deleted, sink, c := r.deleted, r.ioSink(), cause()
-	r.mu.Unlock()
-	if deleted {
-		return nil
-	}
-	var t measure.Time
-	err := r.buf.Spill(func(bytes int64, m *merge.Merger) (*spill.File, error) { return r.write(bytes, m, sink, c, &t.Queue) })
-	if c.trigger == metrics.TriggerOther {
-		t.Off = time.Since(start)
-	}
-	sink.AddTime(&t)
-	return err
-}
-
 // sink returns where the run's calls to its files and its spills are
 // counted now.
 func (r *Run) sink() measure.Sink {
@@ -598,106 +579,6 @@ func (r *Run) ioSink() measure.Sink {
 		return r.rec.IO(metrics.PhaseSeal)
 	}
 	return r.rec.IO(metrics.PhaseIngest)
-}
-
-// path returns the path of the run's next file.
-func (r *Run) path() string {
-	return filepath.Join(r.dir, fmt.Sprintf("%06d.run", r.seq.Add(1)-1))
-}
-
-// write writes a spill of bytes bytes, the records of m, through the
-// Manager's write buffer, and counts its calls and the spill, which cause
-// made, in sink, and in the sink of the other run that made it, if any. It
-// reserves the most the file may take on disk, and keeps what it takes. It
-// adds the time it waited for the write buffer to queue. r.files is held
-// for reading.
-func (r *Run) write(bytes int64, m *merge.Merger, sink measure.Sink, cause spillCause, queue *time.Duration) (*spill.File, error) {
-	disk := r.dacct
-	most := r.m.format.MaxBytes(bytes)
-	if err := disk.Reserve(most); err != nil {
-		return nil, err
-	}
-	waiting := time.Now()
-	r.m.wmu.Lock()
-	defer r.m.wmu.Unlock()
-	*queue += time.Since(waiting)
-	start := time.Now()
-	defer func() { r.spillNanos.Add(int64(time.Since(start))) }()
-	w, err := spill.Create(r.m.fsys, r.path(), r.m.wbuf, r.m.enc)
-	if err != nil {
-		disk.Release(most)
-		return nil, err
-	}
-	w.CountTo(sink)
-	if r.m.trial != nil {
-		w.Try(r.m.trial)
-	}
-	if err := spill.Copy(context.Background(), w, m); err != nil {
-		w.Abort()
-		disk.Release(most)
-		return nil, err
-	}
-	f, err := w.Finish()
-	if err != nil {
-		disk.Release(most)
-		return nil, err
-	}
-	disk.Release(most - f.Bytes)
-	r.diskBytes.Add(f.Bytes)
-	r.spills.Add(1)
-	r.spillRaw.Add(f.Raw)
-	r.spillBytes.Add(f.Bytes)
-	sink.Spilled(cause.trigger, cause.by)
-	// The other run's reservation made this spill, on its own goroutine,
-	// which holds the pool's spillMu: taking its r.mu here is safe because
-	// no run reserves memory while holding its r.mu (see Run.mu).
-	if cause.other != nil {
-		cause.other.sink().Caused()
-	}
-	return f, nil
-}
-
-// runFiles is where Compact writes the run's merged files, counting their
-// calls in sink. r.files is held for reading while it is used.
-type runFiles struct {
-	r    *Run
-	sink spill.IOSink
-}
-
-func (f runFiles) Format() spill.Format { return f.r.m.format }
-
-func (f runFiles) Create(bytes int64, buf []byte, enc *spill.Encoder) (*spill.Writer, error) {
-	r := f.r
-	if err := r.dacct.Reserve(bytes); err != nil {
-		return nil, err
-	}
-	w, err := spill.Create(r.m.fsys, r.path(), buf, enc)
-	if err != nil {
-		r.dacct.Release(bytes)
-		return nil, err
-	}
-	w.CountTo(f.sink)
-	r.diskBytes.Add(bytes)
-	return w, nil
-}
-
-func (f runFiles) Unreserve(bytes int64) {
-	f.r.diskBytes.Add(-bytes)
-	f.r.dacct.Release(bytes)
-}
-
-// Remove removes files. If that fails, the run's deletion gives back their
-// bytes once it removes them.
-func (f runFiles) Remove(files []*spill.File) {
-	r := f.r
-	var io spill.IO
-	for _, file := range files {
-		if err := spill.Remove(r.m.fsys, file.Path, &io); err == nil {
-			r.diskBytes.Add(-file.Bytes)
-			r.dacct.Release(file.Bytes)
-		}
-	}
-	io.Flush(f.sink)
 }
 
 // Ingest is one open ingest stream of a run. It gathers the stream's data
@@ -819,7 +700,7 @@ func (in *Ingest) release() {
 // message's size, which is reserved while its records are copied: at least
 // its keys' bytes. The run's first message reserves its key sample and
 // hash ranges too. Each key is hashed once, here, and its hash handed to the
-// buffer.
+// run's Store.
 func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64) error {
 	r := in.r
 	r.mu.Lock()
@@ -873,14 +754,14 @@ func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64)
 	var kept int64
 	defer func() { pool.Release(size + grow - kept) }()
 	hash := r.m.hash
-	// The buffer may ask for a record more than once, in order, so the
+	// The Store may ask for a record more than once, in order, so the
 	// last hash is kept. Asking for record i means every record before it
 	// was accepted.
 	hashed, h := -1, uint64(0)
 	// skipped is the first record of a non-empty key above the sample's
 	// cutoff, or -1.
 	skipped := -1
-	n, err := r.buf.Append(side, len(records), func(i int) (uint64, []byte, []byte) {
+	n, err := r.store.Append(side, len(records), func(i int) (uint64, []byte, []byte) {
 		k, v := records[i].GetKey(), records[i].GetValue()
 		if i != hashed {
 			hashed, h = i, hash(k)
@@ -903,7 +784,7 @@ func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64)
 	})
 	if shape {
 		if hashed >= n {
-			// The record the buffer refused was counted when it was asked
+			// The record the Store refused was counted when it was asked
 			// for: take it out.
 			k, v := records[hashed].GetKey(), records[hashed].GetValue()
 			in.ranges[side][measure.HashRange(h)] -= uint64(len(k) + len(v))
@@ -933,9 +814,9 @@ func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64)
 		}
 	}
 	switch {
-	case errors.Is(err, buffer.ErrFreed):
+	case errors.Is(err, engine.ErrFreed):
 		return ErrAborted
-	case errors.Is(err, buffer.ErrSealed):
+	case errors.Is(err, engine.ErrSealed):
 		return errorf(vennv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE, "the run is sealed")
 	case err != nil:
 		in.failOnDisk(err)
@@ -1110,10 +991,9 @@ func (in *Ingest) Abandon() {
 // Seal seals an OPEN run and returns its totals and its report. Sealing a
 // SEALED run returns the same totals and report.
 //
-// A run that spilled writes the records it still holds in memory as its
-// last file, and merges files if a Classify couldn't read them all at once.
-// If that fails, the run stays OPEN, with every record it had, and Seal
-// may be called again.
+// The run's Store writes what it must and checks its algorithm's
+// preconditions. If that fails, the run stays OPEN, with every record it
+// had, and Seal may be called again.
 func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 	r.sealMu.Lock()
 	defer r.sealMu.Unlock()
@@ -1138,17 +1018,15 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 	r.ingestDisk = max(r.ingestDisk, r.dacct.TakePeak())
 	from := r.rec.Mark()
 	start := time.Now()
-	merged, err := r.seal()
+	// Deleting the run cancels the Seal.
+	ctx, cancel := r.WithContext(context.Background())
+	j, err := r.store.Seal(ctx)
+	cancel()
 	wall := time.Since(start)
 	// Seal runs on one goroutine: its span is its wall time, whether it
 	// sealed the run or not.
 	r.rec.IO(metrics.PhaseSeal).AddTime(&measure.Time{Span: wall, Wait: r.takeWaits()})
 	sealFP := measure.Footprint{Peaks: r.takePeaks(), Concurrency: measure.Concurrency(from, r.rec.Mark())}
-	// Every merge Seal considered, whether or not the run sealed.
-	r.rec.SortMerge().SealMerges(context.Background(), merged.Merges, merged.Skipped)
-	if merged.Streams > 0 {
-		r.rec.ReadStreams(context.Background(), metrics.PhaseSeal, merged.Streams)
-	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1157,34 +1035,28 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 		return nil, errNotFound()
 	}
 	if err != nil {
-		r.buf.Unseal()
 		// The run is still OPEN: what this SealRun held is its ingest's.
 		r.ingestMem = max(r.ingestMem, sealFP.MemoryPeak)
 		r.ingestDisk = max(r.ingestDisk, sealFP.DiskPeak)
 		return nil, err
 	}
+	sealed := j.Sealed()
 	report := r.rec.Sealed([2]measure.Side{r.totals[record.Left].Side, r.totals[record.Right].Side}, r.keys, wall,
-		r.rec.SortMerge().SealDiagnostics(merged.Merges, merged.Skipped), measure.Peaks{MemoryPeak: r.ingestMem, DiskPeak: r.ingestDisk}, sealFP)
+		sealed.Diagnostics, measure.Peaks{MemoryPeak: r.ingestMem, DiskPeak: r.ingestDisk}, sealFP)
 	// The sample's figures are in the report: no Ingest can follow.
 	r.freeKeys()
-	files := r.buf.Files()
-	r.m.log.Info("run sealed",
+	args := []any{
 		"venn.run_id", r.id,
 		"venn.join.algorithm", r.Attrs().Algorithm,
-		"venn.join.fallback", false,
-		"venn.run_files", len(files),
-		"venn.spills", r.spills.Load(),
-		"venn.merges", merged.Merges,
-		"venn.merge_bytes", merged.Bytes,
-		"venn.merges_skipped", merged.Skipped,
-		"venn.spill_codec", r.m.format.Codec.String(),
-		"venn.spill_raw_bytes", r.spillRaw.Load(),
-		"venn.spill_file_bytes", r.spillBytes.Load(),
-		"venn.spill_seconds", time.Duration(r.spillNanos.Load()).Seconds(),
-		"venn.seal_seconds", wall.Seconds(),
-		slog.Any(measure.ReportKey, measure.LogValue(report)),
-	)
+		"venn.join.fallback", j.Fallback() != nil,
+	}
+	for _, a := range sealed.Log {
+		args = append(args, a)
+	}
+	args = append(args, "venn.seal_seconds", wall.Seconds(), slog.Any(measure.ReportKey, measure.LogValue(report)))
+	r.m.log.Info("run sealed", args...)
 	r.state = Sealed
+	r.join = j
 	r.sealed = &vennv1.SealRunResponse{
 		Left:             &vennv1.SideTotals{Records: r.totals[record.Left].Records, EmptyKeyRecords: r.totals[record.Left].empty},
 		Right:            &vennv1.SideTotals{Records: r.totals[record.Right].Records, EmptyKeyRecords: r.totals[record.Right].empty},
@@ -1194,52 +1066,13 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 	return r.sealed, nil
 }
 
-// seal does Seal's I/O: if the run spilled, it spills the rest and merges
-// files. Deleting the run cancels it.
-func (r *Run) seal() (join.MergeStats, error) {
-	spilled, err := r.buf.Seal()
-	if err != nil {
-		return join.MergeStats{}, err
-	}
-	if !spilled {
-		return join.MergeStats{}, nil
-	}
-	seal := spillCause{trigger: metrics.TriggerSeal, by: r.Attrs().Algorithm}
-	if err := r.spill(func() spillCause { return seal }); err != nil {
-		return join.MergeStats{}, err
-	}
-	ctx, cancel := r.WithContext(context.Background())
-	defer cancel()
-	r.files.RLock()
-	defer r.files.RUnlock()
-	if r.isDeleted() {
-		return join.MergeStats{}, ErrAborted
-	}
-	sink := r.rec.IO(metrics.PhaseSeal)
-	opts := r.joinOptions(join.Filter{}, [2]uint64{})
-	opts.IO = sink
-	return join.Compact(ctx, r.acct, r.m.fsys, r.buf, runFiles{r, sink}, opts)
-}
-
-// joinOptions returns the options of the join of a Classify of the run,
-// or of a merge.
-func (r *Run) joinOptions(filter join.Filter, totals [2]uint64) join.Options {
-	return join.Options{
-		Filter:           filter,
-		OutputBatchBytes: r.m.cfg.OutputBatchBytes,
-		Totals:           totals,
-		Parallelism:      r.m.cfg.JoinParallelism,
-		MaxMatchBytes:    r.m.cfg.MaxMatchBytes,
-	}
-}
-
 // Classify streams the results of a SEALED run to send: the full outer
-// join of its sides, in batches, then a message of its own carrying the
-// Classify's report and no results. Workers send their batches
-// concurrently, so the report is sent only once every batch has been. A
-// Classify that fails sends no report. Only one Classify runs at a time.
-// Deleting the run ends it with ErrAborted.
-func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv1.ClassifyResponse) error) (err error) {
+// join of its sides, in batches, through the Join its Seal returned, then a
+// message of its own carrying the Classify's report and no results. Workers
+// send their batches concurrently, so the report is sent only once every
+// batch has been. A Classify that fails sends no report. Only one Classify
+// runs at a time. Deleting the run ends it with ErrAborted.
+func (r *Run) Classify(ctx context.Context, filter engine.Filter, send func(*vennv1.ClassifyResponse) error) (err error) {
 	r.mu.Lock()
 	if err := r.stateErr(Sealed); err != nil {
 		r.mu.Unlock()
@@ -1254,6 +1087,7 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 	cio := r.rec.ClassifyIO()
 	r.classifyIO = cio
 	totals := [2]uint64{r.totals[record.Left].Records, r.totals[record.Right].Records}
+	j := r.join
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -1266,7 +1100,7 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 		}
 		r.mu.Unlock()
 		if deleted {
-			r.buf.Free()
+			r.store.Free()
 		}
 	}()
 
@@ -1277,21 +1111,14 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 	r.dacct.TakePeak()
 	from := r.rec.Mark()
 	start := time.Now()
-	opts := r.joinOptions(filter, totals)
-	opts.Workers = r.m.inst.Workers
-	opts.Planned = func(ctx context.Context, workers int, limit join.Limit, granted float64) {
-		r.rec.SortMerge().JoinPlanned(ctx, workers, string(limit))
-		r.rec.MemoryGranted(ctx, granted)
-	}
-	opts.Sent = r.rec.Sent
-	opts.IO = cio
-	opts.ReadStreams = func(ctx context.Context, streams int) {
-		r.rec.ReadStreams(ctx, metrics.PhaseClassify, streams)
-	}
-	opts.Time = func(span, send time.Duration) {
-		cio.AddTime(&measure.Time{Span: span, Client: send, Wait: r.takeWaits()})
-	}
-	stats, err := join.Run(ctx, r.acct, r.m.fsys, r.buf, opts, send)
+	stats, err := j.Classify(ctx, engine.Options{
+		Filter: filter,
+		Totals: totals,
+		IO:     cio,
+		Time: func(span, client time.Duration) {
+			cio.AddTime(&measure.Time{Span: span, Client: client, Wait: r.takeWaits()})
+		},
+	}, send)
 	if err != nil {
 		return err
 	}
@@ -1299,7 +1126,7 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 	io := cio.Totals()
 	spills, caused := cio.Spills()
 	measured := measure.Classify{
-		Wall: wall, Workers: stats.Workers, Diagnostics: stats.Diagnostics(), Results: stats.Results, IO: &io, Time: cio.Time(),
+		Wall: wall, Workers: stats.Workers, Diagnostics: stats.Diagnostics, Results: stats.Results, IO: &io, Time: cio.Time(),
 		Spills: spills, SpillsCaused: caused,
 		Footprint:     measure.Footprint{Peaks: r.takePeaks(), Concurrency: measure.Concurrency(from, r.rec.Mark())},
 		MemoryGranted: stats.Granted,
@@ -1310,26 +1137,21 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 		return err
 	}
 	r.rec.ClassifyOK(ctx, measured)
-	r.m.log.InfoContext(ctx, "classify finished",
+	args := []any{
 		"venn.run_id", r.id,
 		"venn.join.algorithm", r.Attrs().Algorithm,
-		"venn.join.fallback", false,
-		"venn.join_files", stats.Files,
-		"venn.join_blocks", stats.Blocks,
-		"venn.join_workers", stats.Workers,
-		"venn.join_workers_limit", string(stats.Limit),
-		"venn.join_tasks", stats.Tasks,
-		"venn.join_read_buffer_bytes", stats.ReadBuffer,
-		"venn.join_reads", stats.Reads,
-		"venn.join_bytes_read", stats.BytesRead,
-		"venn.join_batches", stats.Batches,
-		"venn.join_streamed_keys", stats.Streamed,
+		"venn.join.fallback", j.Fallback() != nil,
+	}
+	for _, a := range stats.Log {
+		args = append(args, a)
+	}
+	args = append(args,
 		"venn.join_seconds", measured.Wall.Seconds(),
-		"venn.max_match_bytes", stats.MaxMatch,
 		// The run's own peaks, since its creation.
 		"venn.pool_peak_bytes", r.acct.Peak(),
 		"venn.disk_peak_bytes", r.dacct.Peak(),
 		slog.Any(measure.ReportKey, measure.LogValue(report)),
 	)
+	r.m.log.InfoContext(ctx, "classify finished", args...)
 	return nil
 }

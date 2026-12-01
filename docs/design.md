@@ -39,7 +39,9 @@ flowchart LR
 | Component | Code | Job |
 |---|---|---|
 | gRPC API | `internal/api` | Validates every request, checks the run's state, and maps every failure to a gRPC code plus a `ErrorDetail` detail |
-| Run manager | `internal/run` | Creates runs with UUIDv7 IDs, enforces `VENN_MAX_RUNS`, tracks each run's state and its per-side record totals, cancels a run's streams and Classify on DeleteRun, and owns the one aligned write buffer every spill goes through |
+| Run manager | `internal/run` | Creates runs with UUIDv7 IDs, enforces `VENN_MAX_RUNS`, tracks each run's state, streams and per-side record totals, measures each run's data shape, cancels a run's streams and Classify on DeleteRun, and owns the run's directory and the one aligned write buffer every spill goes through. It reaches a run's storage and its join only through the [engine interface](#the-engine-interface) |
+| Engine interface | `internal/engine` | The interface every join algorithm implements: `Algorithm`, `Env`, `Store` and `Join`, and the rules an algorithm keeps |
+| `sort_merge` | `internal/engine/sortmerge` | v1's engine behind the interface: the block memtable is its `Store`, the join engine its `Join` |
 | Records | `internal/record` | The one encoding of a record, in memory and on disk: hash, key and side, value. A key's hash is XXH3, its top byte the record's fence |
 | Block memtable | `internal/buffer` | Copies each record once into a 1 MiB block: records from the front, a 16-byte sort entry (hash, offset, ingest ticket) from the back. The goroutine that fills a block sorts its entries. A spill merges every block of the run into one file |
 | Merge | `internal/merge` | A loser tree over sorted sources, in (hash, key, side, ingest) order |
@@ -47,6 +49,31 @@ flowchart LR
 | Run files | `internal/spill` | Writes sorted run files with direct I/O through an aligned buffer, optionally in compressed blocks, keeps each file's table of fences, reads segments of them with `pread` through cursors that leave large values on disk until they are emitted, tracks them against `VENN_DISK_LIMIT_BYTES`, and empties the data directory at startup |
 | Join engine | `internal/join` | Plans fences into tasks, merges each task's segment of every file and block on a worker, emits results through an arena of chunks and a single sender, checks control totals, and merges files at Seal when there are too many |
 | Health | `grpchealth` (humus) | Serves `grpc.health.v1` in plaintext on `:8081` for the startup and readiness probes |
+
+## The engine interface
+
+Every join algorithm implements one interface, in `internal/engine` ([Proposal v2, Engine interface](proposal/v2/engine.md)), behind which it stores a run and joins it. The sidecar has one algorithm so far, `sort_merge`, and until CreateRun names one ([#25](https://github.com/Zaba505/reconciliar-sidecar-poc/issues/25)) every run uses it with its defaults.
+
+| Type | What it is |
+|---|---|
+| `Algorithm` | One way of storing and joining runs. `Name` is its name in the logs and metrics, and its field in `JoinAlgorithm`'s oneof. `Resolve` checks the settings a run was given and fills in every unset one with its default; a setting out of range, or a field of the settings message the sidecar doesn't know, is a `SettingError` naming the field, by its number if it is unknown. `NewRun` returns a new run's `Store` |
+| `Env` | What a run's storage may use: the run's own memory account and disk account, its directory, the sidecar's one spill write buffer, the sidecar's settings, and the run's recorder, which carries the run's attributes. `Spilling` asks the run manager what makes a spill now, and where it counts |
+| `Store` | One run's records, from CreateRun to DeleteRun, and the run's `mem.Spillable`: the pool spills it through the run. `Append` copies one Ingest message's records, with the hash of each key the run manager already computed. `Seal` writes what it must, checks the algorithm's preconditions, and returns the run's `Join`; if it fails, the `Store` keeps every record and may be sealed again. `Free` releases its memory once no Classify reads it |
+| `Join` | Streams a sealed run's results, read-only and repeatably. It reports the algorithm that runs, why the run fell back if it did, what its Seal measured of its own mechanics, and, from each Classify, its workers, the memory they were granted, the results' totals and its diagnostics |
+
+The run manager keeps what it kept before the interface: each run's state, totals, streams and limits, its time and footprint per phase, and its data shape, which it measures as records arrive, hashing each key once and handing the hash to the `Store`. It creates the run's directory, and removes it at DeleteRun once no file is being written. `sort_merge` is v1's engine moved behind the interface, with no change in behaviour: `internal/buffer` is its `Store`, spilling through the run's directory and the shared write buffer and merging files at Seal, and `internal/join` is its `Join`.
+
+The proto names the messages the interface uses, which no RPC carries yet: `JoinAlgorithm`, whose oneof holds only `SortMerge sort_merge = 1`; `SortMerge`, empty until it gains its setting ([#27](https://github.com/Zaba505/reconciliar-sidecar-poc/issues/27)); and `Fallback`.
+
+### Rules for an algorithm
+
+An algorithm must:
+
+1. **Return what `sort_merge` returns** for every input ([Guarantees](proposal/v2/guarantees.md)), which the shared tests check.
+2. **Check its preconditions only before results are sent, and fall back rather than fail** ([the fallback rule](proposal/v2/fallback.md#the-fallback-rule)). Its storage must therefore be convertible to `sort_merge`'s, at Seal at the latest. `sort_merge` has no precondition, so it never falls back.
+3. **Reserve every allocation from the pool**, and give memory back when the pool calls Spill, unless a Classify is reading it.
+4. **Never write during a Classify**, except to spill a run it is about to read, **and work only inside RPCs**.
+5. **Measure itself in shared terms.** It times its work by the activities of [Time](proposal/v2/metrics.md#time), does its file IO through `internal/spill`'s counting layer, reserves through the run's own memory account, and counts the results' totals at Classify through the shared counter its emitter calls before the request's region filter, so that its share of the metrics and the run report means what every other algorithm's does. Its own mechanics go only in its diagnostics, keyed `<algorithm>.<name>`. The run manager measures the data shape, which no algorithm does. `sort_merge` keeps this rule: its sorts, spills, merges and join are timed by those activities, its files are read and written through the counting layer, it reserves through the run's account, and its emitter counts the results' totals.
 
 ## Lifecycle of a run
 

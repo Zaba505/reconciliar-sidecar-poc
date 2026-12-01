@@ -473,6 +473,10 @@ func (r *Recorder) ClassifyOK(ctx context.Context, c Classify) {
 	r.inst.RecordResults(ctx, final, c.Results.metrics())
 }
 
+// Workers counts join workers starting, with 1, and stopping, with -1, in
+// the sidecar's active workers.
+func (r *Recorder) Workers(ctx context.Context, delta int64) { r.inst.Workers(ctx, delta) }
+
 // Sent records the encoded bytes of the batches one join task of a
 // Classify sent, whether the Classify ends OK or not.
 func (r *Recorder) Sent(ctx context.Context, bytes int64) {
