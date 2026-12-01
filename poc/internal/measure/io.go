@@ -57,7 +57,7 @@ func (r *Recorder) addIO(phase int, c *spill.IO) {
 
 // metricsIO returns c as the metrics record it.
 func metricsIO(c *spill.IO) metrics.IO {
-	m := metrics.IO{Bytes: c.Bytes, Ops: c.Ops, FS: c.FS}
+	m := metrics.IO{Bytes: c.Bytes, Ops: c.Ops, FS: c.FS, CodecBytes: c.CodecBytes}
 	for dir := range c.Nanos {
 		for s, n := range c.Nanos[dir] {
 			m.Time[dir][s] = time.Duration(n)
@@ -65,6 +65,13 @@ func metricsIO(c *spill.IO) metrics.IO {
 	}
 	for op, n := range c.FSNanos {
 		m.FSTime[op] = time.Duration(n)
+	}
+	for i := range c.CodecNanos {
+		for t := range c.CodecNanos[i] {
+			for op, n := range c.CodecNanos[i][t] {
+				m.CodecTime[i][t][op] = time.Duration(n)
+			}
+		}
 	}
 	return m
 }

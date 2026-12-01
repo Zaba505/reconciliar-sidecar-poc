@@ -44,7 +44,7 @@ The sidecar is configured through environment variables. A bad value stops it at
 | `VENN_MAX_RECV_MESSAGE_BYTES` | `16MiB` | Largest Ingest message |
 | `VENN_OUTPUT_BATCH_BYTES` | `1MiB` | Classify output batch size |
 | `VENN_MAX_MATCH_BYTES` | `3MiB` | Largest single `Match` before `HOT_KEY`. A one-sided key has no limit |
-| `VENN_SPILL_CODEC` | `none` | Compression of run files: `none`, `s2` or `zstd`. A prototype; `zstd` needs a budget of at least 8 MiB. See [SPILL_COMPRESSION.md](SPILL_COMPRESSION.md) |
+| `VENN_SPILL_CODEC` | `none` | Compression of run files: `none`, `s2` or `zstd`. A prototype; `zstd` needs a budget of at least 8 MiB. With `none`, spills run a [codec trial](#codec). See [SPILL_COMPRESSION.md](SPILL_COMPRESSION.md) |
 | `VENN_LOG_KEYS` | `false` | Include keys in logs and `HOT_KEY` errors |
 | `VENN_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. Logs go to stdout as JSON. |
 | `VENN_METRICS_EXPORTER` | `none` | `none`, `console` or `otlp` (OpenTelemetry). See [Metrics](#metrics) |
@@ -178,6 +178,19 @@ What each run asks of the data directory's volume, in terms every algorithm shar
 | `venn.disk.read_streams` | Histogram | `{stream}` | Run attributes, `venn.phase`: `seal`, `classify` | Once per Classify, when it has planned its workers: its files times its workers, 0 for a run in memory; and once per Seal that merged files: the most one of its merges read at once. They set the read buffers' memory and the reads a volume must serve at once |
 
 **The data directory** is described once, at startup, by two resource attributes on every metric, log record and trace: `venn.data_dir.fs_type`, the file system holding `VENN_DATA_DIR`, from `statfs`, such as `nfs`, `ext4` (ext2 and ext3 too, which share its magic number), `xfs`, `btrfs`, `overlay`, `fuse` or `tmpfs`, or the magic number in hex for one without a name here; and `venn.data_dir.direct_io`, whether it accepted a direct write. The startup check of the directory creates a file in it, writes a page to it, directly if the file system lets it, and removes it; a directory that fails the check stops startup, naming `VENN_DATA_DIR`. humus builds the resource before the settings are read, so the check runs once for the resource and once with the settings, and if it fails the first time the resource has neither attribute. The run report's `sidecar` carries the same two, and "effective limits" logs them.
+
+### Codec
+
+What the spill codec achieves and costs, and, with `VENN_SPILL_CODEC=none`, what one would achieve on the workload's own data ([proposal v2](proposal/v2/metrics.md#codec)). Each block a codec encodes is counted in plain counters of its file, which are flushed into the instruments when the file is closed; each block a merge or a Classify decodes, in those of its merge or join task, flushed when it ends. They carry no phase. Spills and Seal's merges encode; Seal's merges and Classify calls decode. A block of one record larger than a block is stored as it is, and counted in neither.
+
+| Metric | Instrument | Unit | Attributes | Recorded |
+|---|---|---|---|---|
+| `venn.codec.bytes` | Counter | `By` | Run attributes; `venn.spill.codec`: `s2`, `zstd`; `venn.codec.stage`: `in`, `out`; `venn.codec.trial`: `true`, `false` | Each block encoded, flushed per file: `in`, its records' bytes; `out`, what the block stores, its encoding if that saves a sixteenth of its records and its records otherwise, or, for a trial, would store. `out` over `in` is the ratio the codec achieves, or would |
+| `venn.codec.time` | Counter | `s` | Run attributes, `venn.spill.codec`; `venn.codec.op`: `encode`, `decode`; `venn.codec.trial` | The same: the time encoding each block, flushed per file, and decoding each compressed block, flushed per merge or join task. A block stored as its records is copied, and its decoding isn't counted |
+
+**The trial.** With `VENN_SPILL_CODEC=none`, a spill splits its file's records into the blocks a file of s2 would hold, compresses one block in 64 with s2, and one in 256 with zstd when the budget is at least zstd's 8 MiB, and discards the output; its counts are `venn.codec.trial="true"`. The blocks are counted across spills, so the sample is one in 64 of the sidecar's blocks, not of each file's. The files are the same, byte for byte, as without the trial, and a sidecar with a codec runs none. Its encoders are reserved from the pool for the sidecar's life, beside the spill write buffer, as a codec's one encoder is: about 70 KiB with blocks of 32 KiB, and 450 KiB more with zstd. It takes about 3.5 to 4% of a spill's CPU on a fast machine, more than the proposal's estimate of 1 to 1.5% ([SPILL_COMPRESSION.md](SPILL_COMPRESSION.md#the-codec-trials-cost)).
+
+**Does a codec pay?** It saves the IO time of the bytes it doesn't write, `in` less `out` over the volume's throughput, and costs the CPU its `encode` time adds to a spill, which stalls the run's streams, and its `decode` time adds to Seal and Classify. Read a trial's `out` over `in`, and its `encode` time over its `in`, per codec, against `venn.disk.operation_time` over `venn.disk.io` for the volume's throughput. The trial doesn't decode, so a sidecar without a codec has no `decode` time to read: take it from a sidecar with one, or from [SPILL_COMPRESSION.md](SPILL_COMPRESSION.md#ratio-and-speed-by-block-size), where s2 decodes about 2.5 times as fast as it encodes and zstd about 5 times at 32 KiB blocks. The codec stays a setting of the sidecar, not of a run ([open question 6](proposal/v2/open-questions.md#6-the-spill-codec-as-a-setting-of-the-run)).
 
 ### The Go runtime's
 

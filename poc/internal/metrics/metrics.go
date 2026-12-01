@@ -56,6 +56,10 @@ const (
 	IOSizeKey     = attribute.Key("venn.io.size")
 	PatternKey    = attribute.Key("venn.io.pattern")
 	FSOpKey       = attribute.Key("venn.fs.operation")
+	CodecKey      = attribute.Key("venn.spill.codec")
+	StageKey      = attribute.Key("venn.codec.stage")
+	TrialKey      = attribute.Key("venn.codec.trial")
+	CodecOpKey    = attribute.Key("venn.codec.op")
 )
 
 // The values of disk.io.direction, venn.io.pattern and venn.fs.operation.
@@ -75,11 +79,25 @@ const (
 // call below 8 KiB, to 1 MiB, which holds every call of 1 MiB and more.
 var IOSizes = [...]string{"4KiB", "8KiB", "16KiB", "32KiB", "64KiB", "128KiB", "256KiB", "512KiB", "1MiB"}
 
-// directions and fsOps are the values of disk.io.direction and
-// venn.fs.operation, in the order of IO's arrays.
+// The values of venn.spill.codec, venn.codec.stage and venn.codec.op.
+const (
+	CodecS2     = "s2"
+	CodecZstd   = "zstd"
+	StageIn     = "in"
+	StageOut    = "out"
+	CodecEncode = "encode"
+	CodecDecode = "decode"
+)
+
+// directions, fsOps, codecs, stages and codecOps are the values of
+// disk.io.direction, venn.fs.operation, venn.spill.codec, venn.codec.stage
+// and venn.codec.op, in the order of IO's arrays.
 var (
 	directions = [2]string{DirectionRead, DirectionWrite}
 	fsOps      = [4]string{FSCreate, FSOpen, FSRemove, FSTruncate}
+	codecs     = [2]string{CodecS2, CodecZstd}
+	stages     = [2]string{StageIn, StageOut}
+	codecOps   = [2]string{CodecEncode, CodecDecode}
 )
 
 // The values of venn.data.part, venn.scope and venn.stat.
@@ -176,6 +194,11 @@ type IO struct {
 	// truncate.
 	FS     [4]uint64
 	FSTime [4]time.Duration
+	// What the codecs did, by codec (s2, zstd) and by whether it was a
+	// trial's (false, true): the bytes of the blocks encoded, by stage (in,
+	// out), and the time, by operation (encode, decode).
+	CodecBytes [2][2][2]uint64
+	CodecTime  [2][2][2]time.Duration
 }
 
 // Outcome is how a run ended, for venn.run.ended.
@@ -271,13 +294,17 @@ type Instruments struct {
 	readStreams metric.Int64Histogram
 	runIO       metric.Int64Histogram
 	runFiles    metric.Int64Histogram
+
+	// The codec.
+	codecBytes metric.Int64Counter
+	codecTime  metric.Float64Counter
 }
 
 // New creates the sidecar's synchronous instruments on a meter of mp.
 // Observe adds the observable ones once their sources exist.
 func New(mp metric.MeterProvider) (*Instruments, error) {
 	in := &Instruments{meter: mp.Meter(ScopeName)}
-	var errs [36]error
+	var errs [38]error
 	in.runCreated, errs[0] = in.meter.Int64Counter("venn.run.created",
 		metric.WithUnit("{run}"), metric.WithDescription("Runs created."))
 	in.runEnded, errs[1] = in.meter.Int64Counter("venn.run.ended",
@@ -350,6 +377,10 @@ func New(mp metric.MeterProvider) (*Instruments, error) {
 		"Bytes each run read from and wrote to its files in every phase, at its end.")
 	in.runFiles, errs[35] = Int64Histogram(in.meter, "venn.run.files", "{file}",
 		"The files each run created, at its end.")
+	in.codecBytes, errs[36] = in.meter.Int64Counter("venn.codec.bytes",
+		metric.WithUnit("By"), metric.WithDescription("Bytes of run files' blocks a codec encoded, by codec, stage and trial: in, their records; out, what each block stores, or with a trial would store. Counted per block and flushed per file."))
+	in.codecTime, errs[37] = in.meter.Float64Counter("venn.codec.time",
+		metric.WithUnit("s"), metric.WithDescription("Time encoding and decoding run files' blocks, by codec, operation and trial. Flushed per file, and per task for decoding."))
 	if err := errors.Join(errs[:]...); err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}
@@ -483,9 +514,10 @@ func (in *Instruments) RecordRunEnd(ctx context.Context, f Final, e RunEnd) {
 
 // RecordIO adds what a run's calls to its files did in phase to venn.disk.io,
 // venn.disk.operations, venn.disk.operation_time, venn.fs.operations and
-// venn.fs.operation_time. It is called once a file is closed, or a task
-// done, with the calls since: a few calls of the instruments, and none per
-// read or write.
+// venn.fs.operation_time, and what their blocks' codecs did to
+// venn.codec.bytes and venn.codec.time, which carry no phase. It is called
+// once a file is closed, or a task done, with the calls since: a few calls
+// of the instruments, and none per read, write or block.
 func (in *Instruments) RecordIO(ctx context.Context, r Run, phase string, c *IO) {
 	p := PhaseKey.String(phase)
 	for dir, n := range c.Bytes {
@@ -512,6 +544,21 @@ func (in *Instruments) RecordIO(ctx context.Context, r Run, phase string, c *IO)
 			o := FSOpKey.String(fsOps[op])
 			in.fsOps.Add(ctx, clamp(n), r.attrs(p, o))
 			in.fsOpTime.Add(ctx, c.FSTime[op].Seconds(), r.attrs(p, o))
+		}
+	}
+	for i, codec := range codecs {
+		for trial := range c.CodecBytes[i] {
+			kc, kt := CodecKey.String(codec), TrialKey.Bool(trial == 1)
+			for stage, n := range c.CodecBytes[i][trial] {
+				if n > 0 {
+					in.codecBytes.Add(ctx, clamp(n), r.attrs(kc, StageKey.String(stages[stage]), kt))
+				}
+			}
+			for op, d := range c.CodecTime[i][trial] {
+				if d > 0 {
+					in.codecTime.Add(ctx, d.Seconds(), r.attrs(kc, CodecOpKey.String(codecOps[op]), kt))
+				}
+			}
 		}
 	}
 }

@@ -126,6 +126,7 @@ type Writer struct {
 	raw    [record.Fences + 1]int64 // the bytes of records before each fence
 	io     IO                       // the file's calls, flushed to sink once it is closed
 	sink   IOSink
+	trial  *Trial // of a file without blocks, if it has one
 }
 
 // Create creates a run file at path, creating its directory, to be
@@ -178,6 +179,17 @@ func openDirect(fsys humus.FS, path string) (*os.File, bool, error) {
 // Abort.
 func (w *Writer) CountTo(sink IOSink) { w.sink = sink }
 
+// Try makes the Writer, of a file without blocks, run t over the file's
+// records, counting what it encodes with the file's calls. The file is the
+// same with t as without it. The Writer uses t until Finish or Abort.
+func (w *Writer) Try(t *Trial) {
+	if w.enc != nil {
+		panic("spill: a trial of a file of blocks")
+	}
+	t.reset()
+	w.trial = t
+}
+
 // Direct reports whether the file is written with direct I/O.
 func (w *Writer) Direct() bool { return w.direct }
 
@@ -197,6 +209,8 @@ func (w *Writer) Begin(hash uint64, size int) {
 		if block := w.enc.format.Block; w.next <= f || size > block || len(w.enc.raw)+size > block {
 			w.endBlock()
 		}
+	} else if w.trial != nil {
+		w.trial.begin(w.next <= f, size, &w.io)
 	}
 	for ; w.next <= f; w.next++ {
 		w.file.Fences[w.next] = w.off
@@ -224,6 +238,9 @@ func (w *Writer) Write(p []byte) {
 		w.enc.raw = append(w.enc.raw, p...)
 		return
 	}
+	if w.trial != nil {
+		w.trial.write(p)
+	}
 	w.put(p)
 }
 
@@ -233,10 +250,14 @@ func (w *Writer) endBlock() {
 	if len(raw) == 0 {
 		return
 	}
+	start := time.Now()
+	c := w.enc.compress(raw)
+	d := time.Since(start)
 	kind, body := blockRaw, raw
-	if c := w.enc.compress(raw); len(c) <= len(raw)-len(raw)/minSaving {
+	if saves(raw, c) {
 		kind, body = blockCompressed, c
 	}
+	w.io.encoded(w.enc.format.Codec, false, len(raw), len(body), d)
 	var h [blockHeader]byte
 	putBlockHeader(h[:], kind, len(raw), len(body))
 	w.put(h[:])
@@ -288,6 +309,10 @@ func (w *Writer) flush() {
 func (w *Writer) Finish() (*File, error) {
 	if w.left != 0 {
 		panic("spill: Finish before the last record was written whole")
+	}
+	if w.trial != nil {
+		w.trial.end(&w.io)
+		w.trial = nil
 	}
 	if w.enc != nil {
 		w.endBlock()
@@ -343,6 +368,10 @@ func (w *Writer) Finish() (*File, error) {
 
 // Abort closes and removes the file.
 func (w *Writer) Abort() {
+	if w.trial != nil {
+		w.trial.reset()
+		w.trial = nil
+	}
 	_ = w.f.Close()
 	_ = Remove(w.fsys, w.file.Path, &w.io)
 	w.io.Flush(w.sink)

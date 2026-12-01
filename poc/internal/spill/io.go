@@ -29,6 +29,15 @@ const (
 	Sequential = 1
 )
 
+// The stages of the bytes a codec encodes, and its operations: the
+// innermost indexes of IO.CodecBytes and IO.CodecNanos.
+const (
+	CodecIn  = 0 // a block's records
+	CodecOut = 1 // what the block stores, or would store: its encoding if that saves enough, else its records
+	Encode   = 0
+	Decode   = 1
+)
+
 // FSOp is a file operation, which costs a round trip to the file server on
 // NFS.
 type FSOp int
@@ -43,9 +52,9 @@ const (
 
 // IO is plain counters of the calls one file or one task made: the bytes,
 // calls and time of its reads and writes, by direction, size class and
-// pattern, and its file operations. A call is sequential when it begins
-// where the last call of its reader or writer ended, or, its first, at the
-// start of the file. Bytes are those a call asked for: reads go through
+// pattern, its file operations, and what its blocks' codecs did. A call is
+// sequential when it begins where the last call of its reader or writer
+// ended, or, its first, at the start of the file. Bytes are those a call asked for: reads go through
 // the page cache, so the device may have served fewer. IO is not safe for
 // concurrent use; whoever owns it hands it to an IOSink once the file is
 // closed or the task is done.
@@ -55,6 +64,12 @@ type IO struct {
 	Nanos   [2][IOSizes]int64     // inside the calls, by direction and size class
 	FS      [FSOps]uint64
 	FSNanos [FSOps]int64
+	// What codecs did, by codec (s2, zstd: the Codec less one), by whether
+	// it was a Trial's (0 the file's codec, 1 a trial's), and by stage
+	// (CodecIn, CodecOut) or operation (Encode, Decode): the bytes of the
+	// blocks encoded, and the time encoding and decoding them.
+	CodecBytes [2][2][2]uint64
+	CodecNanos [2][2][2]int64
 }
 
 // IOSink takes counts of IO, each time a file is closed and each time a
@@ -86,6 +101,31 @@ func (c *IO) fs(op FSOp, d time.Duration) {
 	c.FSNanos[op] += int64(d)
 }
 
+// encoded counts one block of in bytes of records that codec encoded, in
+// d, for a file or, if trial, for a Trial; out is what the block stores,
+// or would.
+func (c *IO) encoded(codec Codec, trial bool, in, out int, d time.Duration) {
+	i, t := int(codec)-1, b2i(trial)
+	c.CodecBytes[i][t][CodecIn] += uint64(in)
+	c.CodecBytes[i][t][CodecOut] += uint64(out)
+	c.CodecNanos[i][t][Encode] += int64(d)
+}
+
+// decoded counts one block codec decoded, in d. c may be nil.
+func (c *IO) decoded(codec Codec, d time.Duration) {
+	if c == nil {
+		return
+	}
+	c.CodecNanos[int(codec)-1][0][Decode] += int64(d)
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 // Merge adds o's counts to c's.
 func (c *IO) Merge(o *IO) {
 	for dir := range c.Bytes {
@@ -99,6 +139,14 @@ func (c *IO) Merge(o *IO) {
 	for op := range FSOps {
 		c.FS[op] += o.FS[op]
 		c.FSNanos[op] += o.FSNanos[op]
+	}
+	for i := range c.CodecBytes {
+		for t := range c.CodecBytes[i] {
+			for k := range c.CodecBytes[i][t] {
+				c.CodecBytes[i][t][k] += o.CodecBytes[i][t][k]
+				c.CodecNanos[i][t][k] += o.CodecNanos[i][t][k]
+			}
+		}
 	}
 }
 
