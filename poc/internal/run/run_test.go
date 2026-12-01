@@ -18,6 +18,7 @@ import (
 
 	vennv1 "poc/gen/venn/v1"
 	"poc/internal/buffer"
+	"poc/internal/engine/sortmerge"
 	"poc/internal/join"
 	"poc/internal/measure"
 	"poc/internal/mem"
@@ -84,7 +85,7 @@ func (e *env) inUse() int64 {
 
 func (e *env) create(t *testing.T) (string, *Run) {
 	t.Helper()
-	id, err := e.m.Create()
+	id, _, err := e.m.Create(sortmerge.Defaults())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +173,7 @@ func TestManager_Create_limits(t *testing.T) {
 	e := newEnv(t, 1<<30)
 	var ids []string
 	for range 3 {
-		id, err := e.m.Create()
+		id, _, err := e.m.Create(sortmerge.Defaults())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -184,12 +185,12 @@ func TestManager_Create_limits(t *testing.T) {
 		}
 		ids = append(ids, id)
 	}
-	_, err := e.m.Create()
+	_, _, err := e.m.Create(sortmerge.Defaults())
 	wantReason(t, "Create past VENN_MAX_RUNS", err, vennv1.ErrorReason_ERROR_REASON_TOO_MANY_RUNS)
 	if err := e.m.Delete(ids[0]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.m.Create(); err != nil {
+	if _, _, err := e.m.Create(sortmerge.Defaults()); err != nil {
 		t.Errorf("Create after a Delete: %v", err)
 	}
 }

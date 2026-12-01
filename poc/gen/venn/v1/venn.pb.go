@@ -314,10 +314,15 @@ func (x *RecordBatch) GetRecords() []*Record {
 	return nil
 }
 
-// Empty: the sidecar sorts records instead of partitioning them into
-// buckets, so nothing needs sizing to the data.
 type CreateRunRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Required: the join algorithm the run uses, with its settings. The
+	// sidecar has no default. A request without one, or naming one this
+	// sidecar doesn't have, is INVALID_REQUEST, and its detail lists the
+	// algorithms the sidecar has. A settings message carrying a field the
+	// sidecar doesn't know is INVALID_REQUEST naming the field's number, and
+	// a setting out of range is INVALID_REQUEST naming the field.
+	JoinAlgorithm *JoinAlgorithm `protobuf:"bytes,2,opt,name=join_algorithm,json=joinAlgorithm,proto3" json:"join_algorithm,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -352,9 +357,20 @@ func (*CreateRunRequest) Descriptor() ([]byte, []int) {
 	return file_venn_v1_venn_proto_rawDescGZIP(), []int{3}
 }
 
+func (x *CreateRunRequest) GetJoinAlgorithm() *JoinAlgorithm {
+	if x != nil {
+		return x.JoinAlgorithm
+	}
+	return nil
+}
+
 type CreateRunResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RunId         *RunId                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	RunId *RunId                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// The algorithm the run starts with: the one the request named, with
+	// every setting it left unset filled in with the sidecar's default, so
+	// that a client can record exactly what ran and repeat it.
+	JoinAlgorithm *JoinAlgorithm `protobuf:"bytes,2,opt,name=join_algorithm,json=joinAlgorithm,proto3" json:"join_algorithm,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -392,6 +408,13 @@ func (*CreateRunResponse) Descriptor() ([]byte, []int) {
 func (x *CreateRunResponse) GetRunId() *RunId {
 	if x != nil {
 		return x.RunId
+	}
+	return nil
+}
+
+func (x *CreateRunResponse) GetJoinAlgorithm() *JoinAlgorithm {
+	if x != nil {
+		return x.JoinAlgorithm
 	}
 	return nil
 }
@@ -577,6 +600,13 @@ type SealRunResponse struct {
 	Left             *SideTotals            `protobuf:"bytes,1,opt,name=left,proto3" json:"left,omitempty"`
 	Right            *SideTotals            `protobuf:"bytes,2,opt,name=right,proto3" json:"right,omitempty"`
 	CommittedIngests uint32                 `protobuf:"varint,3,opt,name=committed_ingests,json=committedIngests,proto3" json:"committed_ingests,omitempty"`
+	// The algorithm every Classify of the run uses, with its settings: the
+	// one CreateRun returned, or sort_merge with its defaults after a
+	// fallback.
+	JoinAlgorithm *JoinAlgorithm `protobuf:"bytes,4,opt,name=join_algorithm,json=joinAlgorithm,proto3" json:"join_algorithm,omitempty"`
+	// Why the run fell back to sort_merge: set only if it did. sort_merge
+	// never falls back.
+	Fallback *Fallback `protobuf:"bytes,5,opt,name=fallback,proto3" json:"fallback,omitempty"`
 	// The run's figures. A repeated SealRun of a sealed run returns the same
 	// report.
 	Report        *SealReport `protobuf:"bytes,6,opt,name=report,proto3" json:"report,omitempty"`
@@ -633,6 +663,20 @@ func (x *SealRunResponse) GetCommittedIngests() uint32 {
 		return x.CommittedIngests
 	}
 	return 0
+}
+
+func (x *SealRunResponse) GetJoinAlgorithm() *JoinAlgorithm {
+	if x != nil {
+		return x.JoinAlgorithm
+	}
+	return nil
+}
+
+func (x *SealRunResponse) GetFallback() *Fallback {
+	if x != nil {
+		return x.Fallback
+	}
+	return nil
 }
 
 func (x *SealRunResponse) GetReport() *SealReport {
@@ -2155,10 +2199,12 @@ const file_venn_v1_venn_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\"8\n" +
 	"\vRecordBatch\x12)\n" +
-	"\arecords\x18\x01 \x03(\v2\x0f.venn.v1.RecordR\arecords\"&\n" +
-	"\x10CreateRunRequestJ\x04\b\x01\x10\x02R\fbucket_count\":\n" +
+	"\arecords\x18\x01 \x03(\v2\x0f.venn.v1.RecordR\arecords\"e\n" +
+	"\x10CreateRunRequest\x12=\n" +
+	"\x0ejoin_algorithm\x18\x02 \x01(\v2\x16.venn.v1.JoinAlgorithmR\rjoinAlgorithmJ\x04\b\x01\x10\x02R\fbucket_count\"y\n" +
 	"\x11CreateRunResponse\x12%\n" +
-	"\x06run_id\x18\x01 \x01(\v2\x0e.venn.v1.RunIdR\x05runId\"\x99\x01\n" +
+	"\x06run_id\x18\x01 \x01(\v2\x0e.venn.v1.RunIdR\x05runId\x12=\n" +
+	"\x0ejoin_algorithm\x18\x02 \x01(\v2\x16.venn.v1.JoinAlgorithmR\rjoinAlgorithm\"\x99\x01\n" +
 	"\rIngestRequest\x12%\n" +
 	"\x06run_id\x18\x01 \x01(\v2\x0e.venn.v1.RunIdR\x05runId\x12*\n" +
 	"\x04left\x18\x02 \x01(\v2\x14.venn.v1.RecordBatchH\x00R\x04left\x12,\n" +
@@ -2166,11 +2212,13 @@ const file_venn_v1_venn_proto_rawDesc = "" +
 	"\x05batch\"\x10\n" +
 	"\x0eIngestResponse\"7\n" +
 	"\x0eSealRunRequest\x12%\n" +
-	"\x06run_id\x18\x01 \x01(\v2\x0e.venn.v1.RunIdR\x05runId\"\xbf\x01\n" +
+	"\x06run_id\x18\x01 \x01(\v2\x0e.venn.v1.RunIdR\x05runId\"\xad\x02\n" +
 	"\x0fSealRunResponse\x12'\n" +
 	"\x04left\x18\x01 \x01(\v2\x13.venn.v1.SideTotalsR\x04left\x12)\n" +
 	"\x05right\x18\x02 \x01(\v2\x13.venn.v1.SideTotalsR\x05right\x12+\n" +
-	"\x11committed_ingests\x18\x03 \x01(\rR\x10committedIngests\x12+\n" +
+	"\x11committed_ingests\x18\x03 \x01(\rR\x10committedIngests\x12=\n" +
+	"\x0ejoin_algorithm\x18\x04 \x01(\v2\x16.venn.v1.JoinAlgorithmR\rjoinAlgorithm\x12-\n" +
+	"\bfallback\x18\x05 \x01(\v2\x11.venn.v1.FallbackR\bfallback\x12+\n" +
 	"\x06report\x18\x06 \x01(\v2\x13.venn.v1.SealReportR\x06report\"R\n" +
 	"\n" +
 	"SideTotals\x12\x18\n" +
@@ -2380,58 +2428,62 @@ var file_venn_v1_venn_proto_goTypes = []any{
 }
 var file_venn_v1_venn_proto_depIdxs = []int32{
 	3,  // 0: venn.v1.RecordBatch.records:type_name -> venn.v1.Record
-	2,  // 1: venn.v1.CreateRunResponse.run_id:type_name -> venn.v1.RunId
-	2,  // 2: venn.v1.IngestRequest.run_id:type_name -> venn.v1.RunId
-	4,  // 3: venn.v1.IngestRequest.left:type_name -> venn.v1.RecordBatch
-	4,  // 4: venn.v1.IngestRequest.right:type_name -> venn.v1.RecordBatch
-	2,  // 5: venn.v1.SealRunRequest.run_id:type_name -> venn.v1.RunId
-	11, // 6: venn.v1.SealRunResponse.left:type_name -> venn.v1.SideTotals
-	11, // 7: venn.v1.SealRunResponse.right:type_name -> venn.v1.SideTotals
-	19, // 8: venn.v1.SealRunResponse.report:type_name -> venn.v1.SealReport
-	2,  // 9: venn.v1.ClassifyRequest.run_id:type_name -> venn.v1.RunId
-	0,  // 10: venn.v1.ClassifyRequest.regions:type_name -> venn.v1.Region
-	14, // 11: venn.v1.ClassifyResponse.results:type_name -> venn.v1.ClassifyResult
-	20, // 12: venn.v1.ClassifyResponse.report:type_name -> venn.v1.ClassifyReport
-	3,  // 13: venn.v1.ClassifyResult.left_only:type_name -> venn.v1.Record
-	3,  // 14: venn.v1.ClassifyResult.right_only:type_name -> venn.v1.Record
-	15, // 15: venn.v1.ClassifyResult.both:type_name -> venn.v1.Match
-	17, // 16: venn.v1.JoinAlgorithm.sort_merge:type_name -> venn.v1.SortMerge
-	22, // 17: venn.v1.SealReport.data:type_name -> venn.v1.DataShape
-	32, // 18: venn.v1.SealReport.need_bytes:type_name -> venn.v1.SealReport.NeedBytesEntry
-	26, // 19: venn.v1.SealReport.ingest:type_name -> venn.v1.Usage
-	26, // 20: venn.v1.SealReport.seal:type_name -> venn.v1.Usage
-	21, // 21: venn.v1.SealReport.sidecar:type_name -> venn.v1.Sidecar
-	33, // 22: venn.v1.SealReport.diagnostics:type_name -> venn.v1.SealReport.DiagnosticsEntry
-	24, // 23: venn.v1.ClassifyReport.results:type_name -> venn.v1.ResultTotals
-	26, // 24: venn.v1.ClassifyReport.usage:type_name -> venn.v1.Usage
-	34, // 25: venn.v1.ClassifyReport.diagnostics:type_name -> venn.v1.ClassifyReport.DiagnosticsEntry
-	23, // 26: venn.v1.DataShape.left:type_name -> venn.v1.SideShape
-	23, // 27: venn.v1.DataShape.right:type_name -> venn.v1.SideShape
-	25, // 28: venn.v1.ResultTotals.left_only:type_name -> venn.v1.RegionTotals
-	25, // 29: venn.v1.ResultTotals.right_only:type_name -> venn.v1.RegionTotals
-	25, // 30: venn.v1.ResultTotals.both_left:type_name -> venn.v1.RegionTotals
-	25, // 31: venn.v1.ResultTotals.both_right:type_name -> venn.v1.RegionTotals
-	35, // 32: venn.v1.Usage.seconds:type_name -> venn.v1.Usage.SecondsEntry
-	27, // 33: venn.v1.Usage.read:type_name -> venn.v1.IoTotals
-	27, // 34: venn.v1.Usage.write:type_name -> venn.v1.IoTotals
-	2,  // 35: venn.v1.DeleteRunRequest.run_id:type_name -> venn.v1.RunId
-	1,  // 36: venn.v1.ErrorDetail.reason:type_name -> venn.v1.ErrorReason
-	31, // 37: venn.v1.ErrorDetail.hot_key:type_name -> venn.v1.HotKey
-	5,  // 38: venn.v1.Venn.CreateRun:input_type -> venn.v1.CreateRunRequest
-	7,  // 39: venn.v1.Venn.Ingest:input_type -> venn.v1.IngestRequest
-	9,  // 40: venn.v1.Venn.SealRun:input_type -> venn.v1.SealRunRequest
-	12, // 41: venn.v1.Venn.Classify:input_type -> venn.v1.ClassifyRequest
-	28, // 42: venn.v1.Venn.DeleteRun:input_type -> venn.v1.DeleteRunRequest
-	6,  // 43: venn.v1.Venn.CreateRun:output_type -> venn.v1.CreateRunResponse
-	8,  // 44: venn.v1.Venn.Ingest:output_type -> venn.v1.IngestResponse
-	10, // 45: venn.v1.Venn.SealRun:output_type -> venn.v1.SealRunResponse
-	13, // 46: venn.v1.Venn.Classify:output_type -> venn.v1.ClassifyResponse
-	29, // 47: venn.v1.Venn.DeleteRun:output_type -> venn.v1.DeleteRunResponse
-	43, // [43:48] is the sub-list for method output_type
-	38, // [38:43] is the sub-list for method input_type
-	38, // [38:38] is the sub-list for extension type_name
-	38, // [38:38] is the sub-list for extension extendee
-	0,  // [0:38] is the sub-list for field type_name
+	16, // 1: venn.v1.CreateRunRequest.join_algorithm:type_name -> venn.v1.JoinAlgorithm
+	2,  // 2: venn.v1.CreateRunResponse.run_id:type_name -> venn.v1.RunId
+	16, // 3: venn.v1.CreateRunResponse.join_algorithm:type_name -> venn.v1.JoinAlgorithm
+	2,  // 4: venn.v1.IngestRequest.run_id:type_name -> venn.v1.RunId
+	4,  // 5: venn.v1.IngestRequest.left:type_name -> venn.v1.RecordBatch
+	4,  // 6: venn.v1.IngestRequest.right:type_name -> venn.v1.RecordBatch
+	2,  // 7: venn.v1.SealRunRequest.run_id:type_name -> venn.v1.RunId
+	11, // 8: venn.v1.SealRunResponse.left:type_name -> venn.v1.SideTotals
+	11, // 9: venn.v1.SealRunResponse.right:type_name -> venn.v1.SideTotals
+	16, // 10: venn.v1.SealRunResponse.join_algorithm:type_name -> venn.v1.JoinAlgorithm
+	18, // 11: venn.v1.SealRunResponse.fallback:type_name -> venn.v1.Fallback
+	19, // 12: venn.v1.SealRunResponse.report:type_name -> venn.v1.SealReport
+	2,  // 13: venn.v1.ClassifyRequest.run_id:type_name -> venn.v1.RunId
+	0,  // 14: venn.v1.ClassifyRequest.regions:type_name -> venn.v1.Region
+	14, // 15: venn.v1.ClassifyResponse.results:type_name -> venn.v1.ClassifyResult
+	20, // 16: venn.v1.ClassifyResponse.report:type_name -> venn.v1.ClassifyReport
+	3,  // 17: venn.v1.ClassifyResult.left_only:type_name -> venn.v1.Record
+	3,  // 18: venn.v1.ClassifyResult.right_only:type_name -> venn.v1.Record
+	15, // 19: venn.v1.ClassifyResult.both:type_name -> venn.v1.Match
+	17, // 20: venn.v1.JoinAlgorithm.sort_merge:type_name -> venn.v1.SortMerge
+	22, // 21: venn.v1.SealReport.data:type_name -> venn.v1.DataShape
+	32, // 22: venn.v1.SealReport.need_bytes:type_name -> venn.v1.SealReport.NeedBytesEntry
+	26, // 23: venn.v1.SealReport.ingest:type_name -> venn.v1.Usage
+	26, // 24: venn.v1.SealReport.seal:type_name -> venn.v1.Usage
+	21, // 25: venn.v1.SealReport.sidecar:type_name -> venn.v1.Sidecar
+	33, // 26: venn.v1.SealReport.diagnostics:type_name -> venn.v1.SealReport.DiagnosticsEntry
+	24, // 27: venn.v1.ClassifyReport.results:type_name -> venn.v1.ResultTotals
+	26, // 28: venn.v1.ClassifyReport.usage:type_name -> venn.v1.Usage
+	34, // 29: venn.v1.ClassifyReport.diagnostics:type_name -> venn.v1.ClassifyReport.DiagnosticsEntry
+	23, // 30: venn.v1.DataShape.left:type_name -> venn.v1.SideShape
+	23, // 31: venn.v1.DataShape.right:type_name -> venn.v1.SideShape
+	25, // 32: venn.v1.ResultTotals.left_only:type_name -> venn.v1.RegionTotals
+	25, // 33: venn.v1.ResultTotals.right_only:type_name -> venn.v1.RegionTotals
+	25, // 34: venn.v1.ResultTotals.both_left:type_name -> venn.v1.RegionTotals
+	25, // 35: venn.v1.ResultTotals.both_right:type_name -> venn.v1.RegionTotals
+	35, // 36: venn.v1.Usage.seconds:type_name -> venn.v1.Usage.SecondsEntry
+	27, // 37: venn.v1.Usage.read:type_name -> venn.v1.IoTotals
+	27, // 38: venn.v1.Usage.write:type_name -> venn.v1.IoTotals
+	2,  // 39: venn.v1.DeleteRunRequest.run_id:type_name -> venn.v1.RunId
+	1,  // 40: venn.v1.ErrorDetail.reason:type_name -> venn.v1.ErrorReason
+	31, // 41: venn.v1.ErrorDetail.hot_key:type_name -> venn.v1.HotKey
+	5,  // 42: venn.v1.Venn.CreateRun:input_type -> venn.v1.CreateRunRequest
+	7,  // 43: venn.v1.Venn.Ingest:input_type -> venn.v1.IngestRequest
+	9,  // 44: venn.v1.Venn.SealRun:input_type -> venn.v1.SealRunRequest
+	12, // 45: venn.v1.Venn.Classify:input_type -> venn.v1.ClassifyRequest
+	28, // 46: venn.v1.Venn.DeleteRun:input_type -> venn.v1.DeleteRunRequest
+	6,  // 47: venn.v1.Venn.CreateRun:output_type -> venn.v1.CreateRunResponse
+	8,  // 48: venn.v1.Venn.Ingest:output_type -> venn.v1.IngestResponse
+	10, // 49: venn.v1.Venn.SealRun:output_type -> venn.v1.SealRunResponse
+	13, // 50: venn.v1.Venn.Classify:output_type -> venn.v1.ClassifyResponse
+	29, // 51: venn.v1.Venn.DeleteRun:output_type -> venn.v1.DeleteRunResponse
+	47, // [47:52] is the sub-list for method output_type
+	42, // [42:47] is the sub-list for method input_type
+	42, // [42:42] is the sub-list for extension type_name
+	42, // [42:42] is the sub-list for extension extendee
+	0,  // [0:42] is the sub-list for field type_name
 }
 
 func init() { file_venn_v1_venn_proto_init() }

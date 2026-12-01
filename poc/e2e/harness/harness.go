@@ -67,6 +67,8 @@ var env struct {
 	rootless bool
 	certs    *Certs
 	data     string // the parent of every data directory
+	// algorithm is the join algorithm every run the tests create names.
+	algorithm *vennv1.JoinAlgorithm
 }
 
 // Main sets up the harness, runs the tests and cleans up, returning the
@@ -74,8 +76,14 @@ var env struct {
 // or docker by default), the image from VENN_E2E_IMAGE
 // (venn-sidecar:dev by default) and the directory to make the containers'
 // data directories in from VENN_E2E_DATA_ROOT (/var/tmp by default), and
-// generates the TLS certificates every container is given.
+// the join algorithm every run names from VENN_E2E_ALGORITHM (sort_merge by
+// default), and generates the TLS certificates every container is given.
 func Main(m *testing.M) int {
+	var err error
+	if env.algorithm, err = algorithmFromEnv(); err != nil {
+		fmt.Fprintln(os.Stderr, "harness: VENN_E2E_ALGORITHM:", err)
+		return 1
+	}
 	env.engine = os.Getenv("VENN_E2E_ENGINE")
 	if env.engine == "" {
 		for _, name := range []string{"podman", "docker"} {

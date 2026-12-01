@@ -8,8 +8,8 @@ import (
 )
 
 // SettingError is a setting of an algorithm that the sidecar refuses: one
-// out of range, or a field of the settings message it doesn't know. It is
-// an INVALID_REQUEST once CreateRun carries the settings (#25).
+// out of range, or a field of the settings message it doesn't know.
+// CreateRun returns it as an INVALID_REQUEST.
 type SettingError struct {
 	// Algorithm is the algorithm's name, and Field the setting's: its name,
 	// or, for a field the sidecar doesn't know, its number.

@@ -20,6 +20,7 @@ import (
 	"poc/e2e/gen"
 	"poc/e2e/harness"
 	vennv1 "poc/gen/venn/v1"
+	"poc/internal/engine/sortmerge"
 	"poc/internal/join"
 	"poc/internal/mem"
 	"poc/internal/record"
@@ -140,7 +141,7 @@ func measureCodec(t *testing.T, dir string, codec spill.Codec, limit int64, cfg 
 		t.Fatal(err)
 	}
 	defer m.Close(t.Context())
-	id, err := m.Create()
+	id, _, err := m.Create(sortmerge.Defaults())
 	if err != nil {
 		t.Fatal(err)
 	}

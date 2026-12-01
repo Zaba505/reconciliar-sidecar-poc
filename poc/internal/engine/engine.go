@@ -94,7 +94,7 @@ type Store interface {
 type Join interface {
 	// Algorithm is the algorithm that runs, with its settings: the run's
 	// own, or sort_merge with its defaults after a fallback. SealRunResponse
-	// will report it (#25).
+	// reports it.
 	Algorithm() *vennv1.JoinAlgorithm
 	// Fallback is why the run fell back, or nil if it didn't.
 	Fallback() *vennv1.Fallback

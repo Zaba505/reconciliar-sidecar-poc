@@ -84,15 +84,25 @@ message RecordBatch {
 // Create
 // ---------------------------------------------------------------------------
 
-// Empty: the sidecar sorts records instead of partitioning them into
-// buckets, so nothing needs sizing to the data.
 message CreateRunRequest {
   reserved 1;
   reserved "bucket_count";
+
+  // Required: the join algorithm the run uses, with its settings. The
+  // sidecar has no default. A request without one, or naming one this
+  // sidecar doesn't have, is INVALID_REQUEST, and its detail lists the
+  // algorithms the sidecar has. A settings message carrying a field the
+  // sidecar doesn't know is INVALID_REQUEST naming the field's number, and
+  // a setting out of range is INVALID_REQUEST naming the field.
+  JoinAlgorithm join_algorithm = 2;
 }
 
 message CreateRunResponse {
   RunId run_id = 1;
+  // The algorithm the run starts with: the one the request named, with
+  // every setting it left unset filled in with the sidecar's default, so
+  // that a client can record exactly what ran and repeat it.
+  JoinAlgorithm join_algorithm = 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -126,8 +136,13 @@ message SealRunResponse {
   SideTotals left = 1;
   SideTotals right = 2;
   uint32 committed_ingests = 3;
-  // Fields 4 and 5 are left for the algorithm every Classify will use, and
-  // the fallback if there was one (#25).
+  // The algorithm every Classify of the run uses, with its settings: the
+  // one CreateRun returned, or sort_merge with its defaults after a
+  // fallback.
+  JoinAlgorithm join_algorithm = 4;
+  // Why the run fell back to sort_merge: set only if it did. sort_merge
+  // never falls back.
+  Fallback fallback = 5;
 
   // The run's figures. A repeated SealRun of a sealed run returns the same
   // report.
@@ -184,9 +199,8 @@ message Match {
 }
 
 // ---------------------------------------------------------------------------
-// Join algorithms (docs/proposal/v2/api.md, engine.md). No RPC carries
-// these yet: until CreateRun names an algorithm (#25), every run uses
-// sort_merge with its defaults.
+// Join algorithms (docs/proposal/v2/api.md, engine.md). CreateRun names
+// one, and SealRun reports the one every Classify of the run uses.
 // ---------------------------------------------------------------------------
 
 // A join algorithm and its settings. Exactly one must be set. Every setting

@@ -51,7 +51,9 @@ func TestApp_a_dropped_record_ends_the_Classify_INTERNAL(t *testing.T) {
 		c := vennv1.NewVennClient(grpcservertest.NewClient(t, h, "localhost:7443", ca.Pool()))
 		ctx := t.Context()
 
-		created, err := c.CreateRun(ctx, &vennv1.CreateRunRequest{})
+		created, err := c.CreateRun(ctx, &vennv1.CreateRunRequest{
+			JoinAlgorithm: &vennv1.JoinAlgorithm{Algorithm: &vennv1.JoinAlgorithm_SortMerge{SortMerge: &vennv1.SortMerge{}}},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}

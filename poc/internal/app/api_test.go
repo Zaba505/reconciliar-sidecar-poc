@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	vennv1 "poc/gen/venn/v1"
@@ -63,11 +64,25 @@ func startApp(t *testing.T, changes map[string]string) *testApp {
 	}
 }
 
+// sortMerge names sort_merge with its default settings, as a client
+// does.
+func sortMerge() *vennv1.JoinAlgorithm {
+	return &vennv1.JoinAlgorithm{Algorithm: &vennv1.JoinAlgorithm_SortMerge{SortMerge: &vennv1.SortMerge{}}}
+}
+
+// createRequest is a CreateRunRequest naming sort_merge.
+func createRequest() *vennv1.CreateRunRequest {
+	return &vennv1.CreateRunRequest{JoinAlgorithm: sortMerge()}
+}
+
 func (a *testApp) create(t *testing.T) *vennv1.RunId {
 	t.Helper()
-	resp, err := a.client.CreateRun(t.Context(), &vennv1.CreateRunRequest{})
+	resp, err := a.client.CreateRun(t.Context(), createRequest())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !proto.Equal(resp.GetJoinAlgorithm(), sortMerge()) {
+		t.Errorf("CreateRun's join_algorithm %v, want sort_merge with its defaults", resp.GetJoinAlgorithm())
 	}
 	return resp.GetRunId()
 }
@@ -237,6 +252,9 @@ func TestAPI_lifecycle(t *testing.T) {
 
 		var want vennv1.SealRunResponse
 		want.Left, want.Right, want.CommittedIngests = &vennv1.SideTotals{}, &vennv1.SideTotals{}, 2
+		// The algorithm every Classify uses: the one CreateRun named, which
+		// never falls back.
+		want.JoinAlgorithm = sortMerge()
 		shape := &vennv1.DataShape{Left: &vennv1.SideShape{}, Right: &vennv1.SideShape{}, Streams: 2}
 		for _, r := range records {
 			st, ss := want.Left, shape.Left
@@ -444,7 +462,7 @@ func TestAPI_errors(t *testing.T) {
 		wantErr(t, "Ingest after Seal", err, codes.FailedPrecondition, wrong)
 
 		other := a.create(t)
-		_, err = a.client.CreateRun(ctx, &vennv1.CreateRunRequest{})
+		_, err = a.client.CreateRun(ctx, createRequest())
 		wantErr(t, "a third CreateRun", err, codes.ResourceExhausted, vennv1.ErrorReason_ERROR_REASON_TOO_MANY_RUNS)
 
 		err = a.ingest(ctx, batch(other, oracle.Left, rec), batch(id, oracle.Right, rec))
@@ -460,6 +478,81 @@ func TestAPI_errors(t *testing.T) {
 		}
 		if _, err := a.client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id}); err != nil {
 			t.Errorf("the run the stream named second must be unaffected: %v", err)
+		}
+	})
+}
+
+// joinAlgorithm returns the JoinAlgorithm b holds, unknown fields and all,
+// as a client newer than the sidecar would send it.
+func joinAlgorithm(t *testing.T, b []byte) *vennv1.JoinAlgorithm {
+	t.Helper()
+	var ja vennv1.JoinAlgorithm
+	if err := proto.Unmarshal(b, &ja); err != nil {
+		t.Fatal(err)
+	}
+	return &ja
+}
+
+func TestAPI_CreateRun_names_the_algorithm(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := startApp(t, map[string]string{"VENN_MAX_RUNS": "1"})
+		defer a.stop(t)
+		ctx := t.Context()
+
+		// Member 2 of the oneof, an algorithm this sidecar doesn't have.
+		var other []byte
+		other = protowire.AppendTag(other, 2, protowire.BytesType)
+		other = protowire.AppendBytes(other, nil)
+		// sort_merge's settings carrying field 7, a setting this sidecar
+		// doesn't know.
+		var setting []byte
+		setting = protowire.AppendTag(setting, 7, protowire.VarintType)
+		setting = protowire.AppendVarint(setting, 3)
+		var unknownSetting []byte
+		unknownSetting = protowire.AppendTag(unknownSetting, 1, protowire.BytesType)
+		unknownSetting = protowire.AppendBytes(unknownSetting, setting)
+
+		for _, c := range []struct {
+			what string
+			req  *vennv1.CreateRunRequest
+			want []string // in the detail
+		}{
+			{"no algorithm", &vennv1.CreateRunRequest{}, []string{"sort_merge"}},
+			{"an empty JoinAlgorithm", &vennv1.CreateRunRequest{JoinAlgorithm: &vennv1.JoinAlgorithm{}}, []string{"sort_merge"}},
+			{"an unknown oneof member", &vennv1.CreateRunRequest{JoinAlgorithm: joinAlgorithm(t, other)}, []string{"2", "sort_merge"}},
+			{"a setting the sidecar doesn't know", &vennv1.CreateRunRequest{JoinAlgorithm: joinAlgorithm(t, unknownSetting)}, []string{"sort_merge", "field 7"}},
+		} {
+			_, err := a.client.CreateRun(ctx, c.req)
+			wantErr(t, "CreateRun with "+c.what, err, codes.InvalidArgument, vennv1.ErrorReason_ERROR_REASON_INVALID_REQUEST)
+			detail := status.Convert(err).Message()
+			for _, w := range c.want {
+				if !strings.Contains(detail, w) {
+					t.Errorf("CreateRun with %s: detail %q, want it to name %q", c.what, detail, w)
+				}
+			}
+		}
+
+		// Nothing was created: VENN_MAX_RUNS of 1 leaves room for this one.
+		resp, err := a.client.CreateRun(ctx, &vennv1.CreateRunRequest{JoinAlgorithm: &vennv1.JoinAlgorithm{
+			Algorithm: &vennv1.JoinAlgorithm_SortMerge{},
+		}})
+		if err != nil {
+			t.Fatalf("CreateRun after the refused ones: %v", err)
+		}
+		if got := resp.GetJoinAlgorithm(); !proto.Equal(got, sortMerge()) || got.GetSortMerge() == nil {
+			t.Errorf("CreateRun's join_algorithm %v, want sort_merge's settings resolved", got)
+		}
+		id := resp.GetRunId()
+		if err := a.ingest(ctx, batches(id, testRecords(30), 10)...); err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := a.client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !proto.Equal(sealed.GetJoinAlgorithm(), resp.GetJoinAlgorithm()) || sealed.GetFallback() != nil {
+			t.Errorf("SealRun's join_algorithm %v and fallback %v, want CreateRun's %v and none",
+				sealed.GetJoinAlgorithm(), sealed.GetFallback(), resp.GetJoinAlgorithm())
 		}
 	})
 }
@@ -793,6 +886,13 @@ func TestAPI_reports_read_back_from_the_log(t *testing.T) {
 		}
 		if c := records["run created"]; c == nil || c["venn.join.algorithm"] != "sort_merge" {
 			t.Errorf("run created record %v, want one naming the algorithm", c)
+		} else {
+			// The settings resolved, as CreateRunResponse returned them.
+			b, _ := c["venn.join.settings"].(string)
+			var got vennv1.JoinAlgorithm
+			if err := protojson.Unmarshal([]byte(b), &got); err != nil || !proto.Equal(&got, sortMerge()) || got.GetSortMerge() == nil {
+				t.Errorf("run created: venn.join.settings %q read back %v, %v; want sort_merge with its defaults", b, &got, err)
+			}
 		}
 		for _, c := range []struct {
 			msg  string
