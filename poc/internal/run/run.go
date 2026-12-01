@@ -104,14 +104,16 @@ type Manager struct {
 	// tell what gathering data shape costs.
 	noShape bool
 
-	// wbuf is the write buffer of every spill, and enc its encoder,
-	// reserved for the Manager's life. The pool spills one run at a time,
+	// wbuf is the write buffer of every spill, and enc its encoder, or,
+	// without a codec, trial its codec trial, reserved for the Manager's
+	// life. The pool spills one run at a time,
 	// and Seal spills through it too, so wmu is rarely waited for. Nothing
 	// reserves while holding it.
 	wmu      sync.Mutex
 	wbuf     []byte
 	format   spill.Format
 	enc      *spill.Encoder
+	trial    *spill.Trial
 	reserved int64
 
 	mu   sync.Mutex
@@ -121,7 +123,7 @@ type Manager struct {
 // NewManager returns a Manager whose runs reserve memory from pool and
 // keep their files in cfg.DataDir/runs on fsys, spilled through disk. It
 // makes pool spill the runs' buffers. It fails if pool can't hold the
-// write buffer and its encoder.
+// write buffer and its encoder, or its codec trial.
 func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*Manager, error) {
 	log := cfg.Logger
 	if log == nil {
@@ -134,6 +136,10 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 	size := buffer.BlockSize(pool.Limit()) &^ (spill.Align - 1)
 	format := spill.FormatFor(cfg.SpillCodec, pool.Limit())
 	reserved := int64(size) + spill.Align + format.EncoderBytes()
+	if !format.Blocked() {
+		// The codec trial (docs/proposal/v2/metrics.md, Codec).
+		reserved += spill.TrialBytes(pool.Limit())
+	}
 	if err := pool.Reserve(reserved); err != nil {
 		return nil, fmt.Errorf("reserve the spill write buffer: %w", err)
 	}
@@ -149,6 +155,9 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 	}
 	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, inst: inst, sidecar: sidecar, hash: record.Hash, wbuf: spill.AlignedBuffer(size),
 		format: format, enc: spill.NewEncoder(format), reserved: reserved, runs: map[string]*Run{}}
+	if !format.Blocked() {
+		m.trial = spill.NewTrial(pool.Limit())
+	}
 	pool.SetSource(m.spillable)
 	return m, nil
 }
@@ -509,6 +518,9 @@ func (r *Run) write(bytes int64, m *merge.Merger, sink spill.IOSink) (*spill.Fil
 		return nil, err
 	}
 	w.CountTo(sink)
+	if r.m.trial != nil {
+		w.Try(r.m.trial)
+	}
 	if err := spill.Copy(context.Background(), w, m); err != nil {
 		w.Abort()
 		disk.Release(most)

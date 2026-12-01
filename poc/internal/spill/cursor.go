@@ -354,8 +354,13 @@ func (c *Cursor) loadBlock(at int64) error {
 		dst := b.dec[:raw]
 		if kind == blockRaw {
 			copy(dst, p[blockHeader:])
-		} else if err := b.d.decode(b.format.Codec, dst, p[blockHeader:]); err != nil {
-			return c.corrupt(at, "a block that doesn't decode")
+		} else {
+			start := time.Now()
+			err := b.d.decode(b.format.Codec, dst, p[blockHeader:])
+			c.io.decoded(b.format.Codec, time.Since(start))
+			if err != nil {
+				return c.corrupt(at, "a block that doesn't decode")
+			}
 		}
 		b.n, b.next, b.valid = int(raw), end, true
 		if d := b.d; b.area == nil && d.owner == c && end >= d.off && end+blockHeader <= d.off+int64(d.n) {

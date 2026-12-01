@@ -225,6 +225,10 @@ func (e *Encoder) compress(raw []byte) []byte {
 	return raw
 }
 
+// saves reports whether c, the compressed bytes of raw, saves enough of
+// raw for its block to be stored compressed.
+func saves(raw, c []byte) bool { return len(c) <= len(raw)-len(raw)/minSaving }
+
 // windowFor returns the zstd window of blocks of n bytes: a power of two
 // at least as large, and at least zstd's smallest.
 func windowFor(n int) int {

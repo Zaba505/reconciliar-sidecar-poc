@@ -130,6 +130,25 @@ Envelope records, which hold ciphertext, as protobuf (1,042 MiB of records), and
 - **Ciphertext saves 12%,** whether with s2 or zstd. Most likely that is the keys, key IDs and lengths around the ciphertext, which doesn't compress. It is just past the sixteenth a block must save to be stored compressed, so these blocks are decoded for little.
 - **JSON is where compression pays most:** s2's Join at 125 MiB/s takes 2.5 times less time, and its spill at least 1.6 times less.
 
+### The codec trial's cost
+
+With `VENN_SPILL_CODEC=none`, each spill runs a codec trial ([proposal v2](proposal/v2/metrics.md#codec)): it splits the file's records into the blocks a file of s2 would hold, compresses one in 64 with s2, and one in 256 with zstd where the budget is at least 8 MiB, and discards what it makes. The file is the same, byte for byte. `venn.codec.bytes` and `venn.codec.time` count what it encoded as `venn.codec.trial="true"` ([Operations](operations.md#codec)). The proposal puts its cost at 1 to 1.5% of a spill's CPU.
+
+`TestTrial_measure` in `internal/spill` spills 256 MiB of records as a spill does: a merge of sorted blocks of 1 MiB in memory, copied through the real writer, with no codec. It alternates 10 spills with the trial and 10 without, at a budget of 128 MiB, so blocks of 32 KiB and both codecs. It was run on an AMD Ryzen 9 5950X, Go 1.27, klauspost/compress 1.20.3, a different machine from the tables above.
+
+| Data | Data directory | Spill CPU without the trial | The trial's encoders | Share | s2 | zstd | CPU with the trial, median |
+|---|---|---|---|---|---|---|---|
+| Payment and BankLine, protobuf | tmpfs | 333 ms | 11.1 ms | 3.3% | 1.6% | 1.7% | 346 ms, 3.9% more |
+| Payment and BankLine, protobuf | btrfs on NVMe | 319 ms | 12.1 ms | 3.8% | 1.9% | 1.9% | 338 ms, 5.9% more |
+| Payment and BankLine, JSON | tmpfs | 206 ms | 7.9 ms | 3.8% | 1.9% | 1.9% | 217 ms, 5.4% more |
+
+- **The trial costs about 3.5% of a spill's CPU here, more than the proposal's 1 to 1.5%.** "The trial's encoders" is the time the writer counted in them per spill, `venn.codec.time{venn.codec.trial="true"}`, and "Share" is that over the spill's CPU without the trial. The last column, the difference between the medians of the process's CPU, is noisier, since it takes in the garbage collector and the caches, and puts it higher still.
+- **s2 and zstd cost about the same.** s2 compresses four times the blocks, about 1.6% of the records, at about 750 MiB/s on one core; zstd 0.4% of them at about 185 MiB/s.
+- **The share depends on how fast a spill is without the trial.** This machine merges and writes at about 800 MiB/s, twice the 400 MiB/s of the 2 GiB table's machine, while it compresses only 1.4 to 1.7 times faster. With that table's figures, s2's 3.4 s and zstd's 13.6 s per 2 GiB over a 5.4 s spill, the trial would take 2%. The estimate of 1 to 1.5% holds only for spills slower than that, such as one that waits for a slow volume, where the trial's CPU is a small part of the stall.
+- **The trial's ratios agree with the codecs'.** It stored 0.67 and 0.57 of the protobuf records it sampled, as the files of s2 and zstd do, and 0.40 and 0.30 of the JSON.
+
+To bring it within 1.5%, zstd could be tried on one block in 1,024, and s2 on one in 128. A ratio over fewer blocks is still a fair estimate of a run's, since a run of a budget's records spills hundreds of blocks. That is a change to the proposal, and isn't made here.
+
 ## Compressing off the stall path
 
 A spill now runs on one goroutine, and the run's streams wait for all of it:
@@ -198,13 +217,15 @@ The same writer goroutine could keep more than one write in flight. [SPILL_STORA
 cd poc
 # Ratio and speed by block size:
 VENN_BLOCK_BENCH_MIB=256 go test ./internal/spill -run TestBlocks_measure -v
+# The codec trial's cost, as a share of a spill's CPU, in the system's temporary directory:
+VENN_TRIAL_BENCH_MIB=256 go test ./internal/spill -run TestTrial_measure -v
 # Ingest, Seal and Join with each codec (as root, to empty the page cache):
 go test -c -o run.test ./internal/run
 VENN_CODEC_BENCH_MIB=2048 VENN_CODEC_BENCH_DIR=/path/on/the/disk VENN_CODEC_BENCH_DROP_CACHES=1 \
   ./run.test -test.run TestCodecs_measure -test.v
 ```
 
-`VENN_CODEC_BENCH_DATA` picks other data, as `Envelope/Envelope/protobuf` or `Payment/BankLine/json`. To throttle the disk as here, on cgroup v1:
+`TestTrial_measure` takes `VENN_TRIAL_BENCH_DATA`, as `Payment/BankLine/json`, `VENN_TRIAL_BENCH_LIMIT_MIB` for the budget, 128 by default, and `VENN_TRIAL_BENCH_REPS`, 10 by default; `TMPDIR` puts its files on another disk. `VENN_CODEC_BENCH_DATA` picks other data, as `Envelope/Envelope/protobuf` or `Payment/BankLine/json`. To throttle the disk as here, on cgroup v1:
 
 ```sh
 mkdir /sys/fs/cgroup/blkio/venn-bench && cd /sys/fs/cgroup/blkio/venn-bench
