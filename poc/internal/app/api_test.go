@@ -517,12 +517,10 @@ func TestAPI_CreateRun_names_the_algorithm(t *testing.T) {
 			req  *vennv1.CreateRunRequest
 			want []string // in the detail
 		}{
-			{"no algorithm", &vennv1.CreateRunRequest{}, []string{"sort_merge"}},
-			{"an empty JoinAlgorithm", &vennv1.CreateRunRequest{JoinAlgorithm: &vennv1.JoinAlgorithm{}}, []string{"sort_merge"}},
-			{"an unknown oneof member", &vennv1.CreateRunRequest{JoinAlgorithm: joinAlgorithm(t, other)}, []string{"3", "sort_merge"}},
-			// hash is in the oneof, but not registered with the sidecar
-			// until its Classify exists.
-			{"hash", &vennv1.CreateRunRequest{JoinAlgorithm: &vennv1.JoinAlgorithm{Algorithm: &vennv1.JoinAlgorithm_Hash{Hash: &vennv1.Hash{}}}}, []string{"hash", "sort_merge"}},
+			{"no algorithm", &vennv1.CreateRunRequest{}, []string{"hash", "sort_merge"}},
+			{"an empty JoinAlgorithm", &vennv1.CreateRunRequest{JoinAlgorithm: &vennv1.JoinAlgorithm{}}, []string{"hash", "sort_merge"}},
+			{"an unknown oneof member", &vennv1.CreateRunRequest{JoinAlgorithm: joinAlgorithm(t, other)}, []string{"3", "hash", "sort_merge"}},
+			{"hash's memory_percent above 75", &vennv1.CreateRunRequest{JoinAlgorithm: hashWith(76)}, []string{"hash", "memory_percent"}},
 			{"a setting the sidecar doesn't know", &vennv1.CreateRunRequest{JoinAlgorithm: joinAlgorithm(t, unknownSetting)}, []string{"sort_merge", "field 7"}},
 		} {
 			_, err := a.client.CreateRun(ctx, c.req)
@@ -556,6 +554,67 @@ func TestAPI_CreateRun_names_the_algorithm(t *testing.T) {
 		if !proto.Equal(sealed.GetJoinAlgorithm(), resp.GetJoinAlgorithm()) || sealed.GetFallback() != nil {
 			t.Errorf("SealRun's join_algorithm %v and fallback %v, want CreateRun's %v and none",
 				sealed.GetJoinAlgorithm(), sealed.GetFallback(), resp.GetJoinAlgorithm())
+		}
+	})
+}
+
+// hashWith names hash with a memory_percent of pct, as a client does.
+func hashWith(pct uint32) *vennv1.JoinAlgorithm {
+	return &vennv1.JoinAlgorithm{Algorithm: &vennv1.JoinAlgorithm_Hash{Hash: &vennv1.Hash{MemoryPercent: pct}}}
+}
+
+// TestAPI_CreateRun_accepts_hash creates runs of hash with its settings
+// unset, 0, 1 and 75: CreateRun reports them resolved, memory_percent 50
+// for the default, and so does SealRun, without a fallback; and the run
+// joins like the oracle.
+func TestAPI_CreateRun_accepts_hash(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := startApp(t, nil)
+		defer a.stop(t)
+		ctx := t.Context()
+		records := testRecords(300)
+		for _, c := range []struct {
+			what string
+			h    *vennv1.Hash
+			want uint32
+		}{
+			{"unset settings", nil, 50},
+			{"0", &vennv1.Hash{}, 50},
+			{"1", &vennv1.Hash{MemoryPercent: 1}, 1},
+			{"75", &vennv1.Hash{MemoryPercent: 75}, 75},
+		} {
+			resp, err := a.client.CreateRun(ctx, &vennv1.CreateRunRequest{JoinAlgorithm: &vennv1.JoinAlgorithm{
+				Algorithm: &vennv1.JoinAlgorithm_Hash{Hash: c.h},
+			}})
+			if err != nil {
+				t.Fatalf("CreateRun of hash with memory_percent %s: %v", c.what, err)
+			}
+			want := hashWith(c.want)
+			if got := resp.GetJoinAlgorithm(); !proto.Equal(got, want) || got.GetHash() == nil {
+				t.Errorf("CreateRun of hash with memory_percent %s reports %v, want %v", c.what, got, want)
+			}
+			id := resp.GetRunId()
+			if err := a.ingest(ctx, batches(id, records, 10)...); err != nil {
+				t.Fatal(err)
+			}
+			sealed, err := a.client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !proto.Equal(sealed.GetJoinAlgorithm(), want) || sealed.GetFallback() != nil {
+				t.Errorf("SealRun of hash with memory_percent %s reports %v and fallback %v, want %v and none",
+					c.what, sealed.GetJoinAlgorithm(), sealed.GetFallback(), want)
+			}
+			got, err := a.classify(ctx, &vennv1.ClassifyRequest{RunId: id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d := oracle.DiffOrdered(oracle.Classify(records), got); d != "" {
+				t.Errorf("hash with memory_percent %s: %s", c.what, d)
+			}
+			if _, err := a.client.DeleteRun(ctx, &vennv1.DeleteRunRequest{RunId: id}); err != nil {
+				t.Fatal(err)
+			}
 		}
 	})
 }

@@ -302,16 +302,18 @@ func (b *Buffer) SideBlocks(side record.Side) []BlockInfo {
 }
 
 // Records are records of one side, in unsorted blocks, numbered from 0:
-// block by block, and in each block in the order they were written. They
-// are what the table of a hash join reads its build side through
-// (internal/hashtable's Build), and what its probe pass streams. They are
-// safe for concurrent reads.
+// block by block, in order of the blocks' ids, and in each block in the
+// order they were written. A block keeps its id when it is spilled and read
+// back, so the numbering is the same wherever the blocks are. They are what
+// the table of a hash join reads its build side through (internal/
+// hashtable's Build), and what its probe pass streams. They are safe for
+// concurrent reads.
 type Records struct {
 	b      *Buffer
 	blocks []*block
 	start  []uint32 // the number of each block's first record
 	n      uint32
-	own    int // blocks[own:] were read back by ReadBack, and are released by Release
+	read   []*block // the blocks ReadBack read, which Release releases
 }
 
 // Records returns the records of side in the snapshot's blocks, of a buffer
@@ -320,17 +322,21 @@ func (s *Snapshot) Records(b *Buffer, side record.Side) *Records {
 	r := &Records{b: b}
 	for _, blk := range s.blocks {
 		if blk.side == side && blk.ne > 0 {
-			r.add(blk)
+			r.blocks = append(r.blocks, blk)
 		}
 	}
-	r.own = len(r.blocks)
+	r.number()
 	return r
 }
 
-func (r *Records) add(blk *block) {
-	r.blocks = append(r.blocks, blk)
-	r.start = append(r.start, r.n)
-	r.n += uint32(blk.ne)
+// number orders the blocks by id and numbers their records.
+func (r *Records) number() {
+	slices.SortFunc(r.blocks, func(x, y *block) int { return cmpID(x.id, y.id) })
+	r.start, r.n = r.start[:0], 0
+	for _, blk := range r.blocks {
+		r.start = append(r.start, r.n)
+		r.n += uint32(blk.ne)
+	}
 }
 
 // Len returns the number of records.
@@ -388,12 +394,21 @@ func (r *Records) Each(fn func(rec uint32, hash uint64, key, value []byte) error
 	return nil
 }
 
-// ReadBack reads every block of file, of the records' side, back through
-// rd into blocks reserved from the pool, as Append would have filled them,
-// and adds their records to r. It fails with the error of a reservation or
-// of a read, and then r is as it was. Release gives the blocks back.
-func (r *Records) ReadBack(rd *spill.UnsortedReader, file *spill.Unsorted) error {
-	b := r.b
+// Value returns the value of record rec.
+func (r *Records) Value(rec uint32) []byte {
+	blk, e, _ := r.at(rec)
+	_, _, _, value := record.Decode(blk.buf[e.off:])
+	return value
+}
+
+// ReadBack reads every block of f, an unsorted file of the records' side,
+// back through rd into blocks reserved from the pool, as Append would have
+// filled them, each with the id it had before it was spilled, and adds
+// their records to r, numbering them all again. It fails with the error of
+// a reservation or of a read, and then r is as it was. Release gives the
+// blocks back.
+func (r *Records) ReadBack(rd *spill.UnsortedReader, f UnsortedFile) error {
+	b, file := r.b, f.File
 	var got []*block
 	for i, fb := range file.Blocks {
 		if fb.Records == 0 {
@@ -407,23 +422,49 @@ func (r *Records) ReadBack(rd *spill.UnsortedReader, file *spill.Unsorted) error
 			return err
 		}
 		blk.side = file.Side
+		if i < len(f.IDs) {
+			blk.id = f.IDs[i]
+		}
 		got = append(got, blk)
 	}
-	for _, blk := range got {
-		r.add(blk)
-	}
+	r.blocks = append(r.blocks, got...)
+	r.read = append(r.read, got...)
+	r.number()
 	return nil
 }
 
 // Release gives back the blocks ReadBack read.
 func (r *Records) Release() {
-	for _, blk := range r.blocks[r.own:] {
+	for _, blk := range r.read {
 		r.b.drop(blk)
 	}
-	r.blocks, r.start, r.n = r.blocks[:r.own], r.start[:r.own], 0
-	for _, blk := range r.blocks {
-		r.n += uint32(blk.ne)
+	r.blocks = slices.DeleteFunc(r.blocks, func(blk *block) bool { return blk.buf == nil })
+	r.read = nil
+	r.number()
+}
+
+// EachInBlock calls fn with each record of the snapshot's block id, of a
+// buffer that keeps its blocks unsorted, in the order they were written:
+// its key's hash, its key and its value, which alias the block, and its
+// place in ingest order, its Append stretch's ticket and its place in the
+// block. It reports false if the snapshot holds no block id in memory. It
+// stops at the first error fn returns, which it returns.
+func (s *Snapshot) EachInBlock(id uint64, fn func(hash uint64, key, value []byte, ticket, place uint32) error) (bool, error) {
+	for _, blk := range s.blocks {
+		if blk.id != id {
+			continue
+		}
+		ents := blk.ents()
+		for k := range blk.ne {
+			e := ents[blk.ne-1-k]
+			h, _, key, value := record.Decode(blk.buf[e.off:])
+			if err := fn(h, key, value, e.ticket, uint32(k)); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
 	}
+	return false, nil
 }
 
 // readBlock reads block i of file back, through rd, into a block reserved

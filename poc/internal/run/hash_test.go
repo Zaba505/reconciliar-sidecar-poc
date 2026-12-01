@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -28,11 +29,9 @@ import (
 	"poc/internal/spill"
 )
 
-// hash isn't registered with the sidecar until its Classify exists (#31),
-// so these tests register it with their Manager themselves.
-
-// createHash registers hash, with the test hook fail, and creates a run of
-// it with its default settings.
+// createHash registers hash again, with the test hook fail, in place of
+// the one the Manager has, and creates a run of it with its default
+// settings.
 func (e *env) createHash(t *testing.T, fail func(stage, reason string) bool) (string, *Run) {
 	t.Helper()
 	e.m.algos[hash.Name] = hash.Algorithm{Fail: fail}
@@ -323,7 +322,8 @@ func TestHash_no_memory_on_real_data(t *testing.T) {
 // and Seal record the shared measurements through the recorder, the run's
 // account and the counting layer (engine rule 5): the spills' writes and
 // files in the ingest phase, the probe pass's reads in the seal phase, and
-// the run's peaks. Its Classify isn't built yet, and says so.
+// the run's peaks. It joins like the oracle, each key's values in ingest
+// order.
 func TestHash_a_run_that_fits_is_sealed_as_hash(t *testing.T) {
 	e, tel, _, logs := diagEnv(t, 4<<20)
 	_, r := e.createHash(t, nil)
@@ -371,8 +371,12 @@ func TestHash_a_run_that_fits_is_sealed_as_hash(t *testing.T) {
 	if e.inUse() > int64(2*sortmerge.BlockSize(e.pool.Limit()))+measure.KeysBytes+shapeBytes+e.pool.Limit()/2 {
 		t.Errorf("%d bytes in use after Seal; the probe pass's table should be freed", e.inUse())
 	}
-	if _, err := classifyRun(r); err == nil {
-		t.Error("Classify of a run sealed as hash succeeded, before hash's Classify exists")
+	got, err := classifyRun(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := oracle.DiffOrdered(oracle.Classify(records), got); d != "" {
+		t.Fatal(d)
 	}
 }
 
@@ -694,6 +698,232 @@ func TestHash_Delete_during_the_probe_pass(t *testing.T) {
 	}
 	if err := <-deleted; err != nil {
 		t.Fatal(err)
+	}
+	if e.inUse() != 0 || e.disk.Used() != 0 {
+		t.Errorf("after Delete: %d bytes reserved, %d on disk", e.inUse(), e.disk.Used())
+	}
+}
+
+// inMemory returns records whose sides are small and large, few of whose
+// larger side's keys are on the smaller, which a run of a 16 MiB budget
+// holds in memory, and seals as hash.
+func inMemory(seed uint64) []oracle.Record {
+	return sidesOf(rand.New(rand.NewPCG(seed, 31)), [2]int{2000, 30000}, [2]int{0, 1000}, [2]int{2000, 20000}, [2]int{60, 200})
+}
+
+// sealHash creates a hash run of records, ingests them on two streams and
+// seals it, checking that it is sealed as hash, without a fallback.
+func (e *env) sealHash(t *testing.T, records []oracle.Record) (string, *Run, *vennv1.SealRunResponse) {
+	t.Helper()
+	id, r := e.createHash(t, nil)
+	msgs, _ := messages(records, 50)
+	if err := ingestStreams(r, 2, msgs); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := r.Seal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(sealed.GetJoinAlgorithm(), hash.With(hash.DefaultMemoryPercent)) || sealed.GetFallback() != nil {
+		t.Fatalf("SealRun's join_algorithm %v and fallback %v, want hash's and none", sealed.GetJoinAlgorithm(), sealed.GetFallback())
+	}
+	return id, r, sealed
+}
+
+// spillAll makes the pool spill everything r holds in memory.
+func spillAll(t *testing.T, r *Run) {
+	t.Helper()
+	for r.SpillSize() > 0 {
+		before := r.SpillSize()
+		if err := r.Spill(nil); err != nil {
+			t.Fatal(err)
+		}
+		if r.SpillSize() == before {
+			t.Fatalf("a spill of the run released nothing of its %d bytes", before)
+		}
+	}
+}
+
+// classifyBatches classifies r, keeping filter's regions, and returns its
+// batches' encodings, sorted, since batches of different tasks interleave,
+// and its results.
+func classifyBatches(t *testing.T, r *Run, filter join.Filter) ([]string, []*vennv1.ClassifyResult) {
+	t.Helper()
+	var batches []string
+	var results []*vennv1.ClassifyResult
+	err := r.Classify(context.Background(), filter, func(resp *vennv1.ClassifyResponse) error {
+		if resp.GetReport() != nil {
+			return nil
+		}
+		b, err := proto.MarshalOptions{Deterministic: true}.Marshal(resp)
+		if err != nil {
+			return err
+		}
+		batches = append(batches, string(b))
+		results = append(results, proto.Clone(resp).(*vennv1.ClassifyResponse).GetResults()...)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(batches)
+	return batches, results
+}
+
+// TestHash_two_Classify_calls_send_the_same_batches classifies a run sealed
+// as hash three times: with its blocks in memory, as at Seal; while the
+// pool spills them, for the Classify's own reservation, which other memory
+// leaves no room for; and once the pool has spilled the rest of them. Every
+// Classify joins like the oracle, and sends the same batches
+// (docs/proposal/v2/guarantees.md, point 8).
+func TestHash_two_Classify_calls_send_the_same_batches(t *testing.T) {
+	e := newEnv(t, 16<<20)
+	records := inMemory(12)
+	_, r, _ := e.sealHash(t, records)
+	if hs(r).Spills() != 0 {
+		t.Fatalf("the run spilled %d times; the test needs it in memory", hs(r).Spills())
+	}
+	want := oracle.Classify(records)
+	first, got := classifyBatches(t, r, join.NewFilter(nil))
+	if d := oracle.DiffOrdered(want, got); d != "" {
+		t.Fatal(d)
+	}
+	if len(first) < 2 {
+		t.Fatalf("%d batches; the test wants several", len(first))
+	}
+
+	// During: the Classify's reservation spills the run.
+	filler := e.pool.Limit() - e.pool.Used() + e.pool.Idle() - 64<<10
+	if err := e.pool.Reserve(filler); err != nil {
+		t.Fatal(err)
+	}
+	spills := hs(r).Spills()
+	during, got := classifyBatches(t, r, join.NewFilter(nil))
+	e.pool.Release(filler)
+	if hs(r).Spills() == spills {
+		t.Error("the Classify's reservation didn't spill the run")
+	}
+	if d := oracle.DiffOrdered(want, got); d != "" {
+		t.Fatal(d)
+	}
+	if !slices.Equal(during, first) {
+		t.Errorf("a Classify that spilled the run sent %d batches, different from the %d of one that didn't", len(during), len(first))
+	}
+
+	// Between: the rest of the run is spilled.
+	spillAll(t, r)
+	if n := len(hs(r).Buffer().UnsortedFiles()); n < 2 {
+		t.Fatalf("%d unsorted files; the test wants both sides spilled", n)
+	}
+	after, got := classifyBatches(t, r, join.NewFilter(nil))
+	if d := oracle.DiffOrdered(want, got); d != "" {
+		t.Fatal(d)
+	}
+	if !slices.Equal(after, first) {
+		t.Errorf("a Classify of the run spilled sent %d batches, different from the %d of the run in memory", len(after), len(first))
+	}
+}
+
+// TestHash_Classify_keeps_the_regions_asked_for classifies a run sealed as
+// hash for each set of regions: it returns the oracle's results in them,
+// each Match's values in order, and the report counts every region's
+// totals whatever the filter.
+func TestHash_Classify_keeps_the_regions_asked_for(t *testing.T) {
+	e := newEnv(t, 16<<20)
+	records := inMemory(13)
+	_, r, _ := e.sealHash(t, records)
+	all := oracle.Classify(records)
+	regions := []vennv1.Region{vennv1.Region_REGION_LEFT_ONLY, vennv1.Region_REGION_RIGHT_ONLY, vennv1.Region_REGION_BOTH}
+	for mask := 1; mask < 8; mask++ {
+		var want []vennv1.Region
+		for i, s := range regions {
+			if mask&(1<<i) != 0 {
+				want = append(want, s)
+			}
+		}
+		var got []*vennv1.ClassifyResult
+		var totals *vennv1.ResultTotals
+		err := r.Classify(context.Background(), join.NewFilter(want), func(resp *vennv1.ClassifyResponse) error {
+			if rep := resp.GetReport(); rep != nil {
+				totals = rep.GetResults()
+			}
+			got = append(got, proto.Clone(resp).(*vennv1.ClassifyResponse).GetResults()...)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("regions %v: %v", want, err)
+		}
+		if d := oracle.DiffOrdered(oracle.Filter(all, want...), got); d != "" {
+			t.Errorf("regions %v: %s", want, d)
+		}
+		if w := oracle.Totals(all); !proto.Equal(totals, w) {
+			t.Errorf("regions %v: the report's totals %v, want %v", want, totals, w)
+		}
+	}
+}
+
+// TestHash_Classify_short_of_memory makes other memory leave a run sealed
+// as hash, all of it spilled, no room for what its Classify reserves: the
+// Classify fails with MEMORY_EXHAUSTED before it sends anything, gives back
+// what it reserved, and leaves the run SEALED. Once the memory is free, the
+// next Classify joins like the oracle.
+func TestHash_Classify_short_of_memory(t *testing.T) {
+	e := newEnv(t, 16<<20)
+	records := inMemory(14)
+	_, r, sealed := e.sealHash(t, records)
+	spillAll(t, r)
+	before := e.inUse()
+	filler := e.pool.Limit() - e.pool.Used() + e.pool.Idle() - 64<<10
+	if err := e.pool.Reserve(filler); err != nil {
+		t.Fatal(err)
+	}
+	var sent int
+	_, err := classifyCounting(r, &sent)
+	if !errors.Is(err, mem.ErrExhausted) {
+		t.Fatalf("Classify short of memory: %v, want MEMORY_EXHAUSTED", err)
+	}
+	if sent != 0 {
+		t.Errorf("Classify sent %d batches before MEMORY_EXHAUSTED", sent)
+	}
+	if got := e.inUse() - filler; got != before {
+		t.Errorf("%d bytes in use after the failed Classify, %d before", got, before)
+	}
+	if again, err := r.Seal(); err != nil || again != sealed {
+		t.Errorf("Seal after MEMORY_EXHAUSTED: %v, %v; want the run still SEALED", again, err)
+	}
+	e.pool.Release(filler)
+	got, err := classifyRun(r)
+	if err != nil {
+		t.Fatalf("Classify once the memory is free: %v", err)
+	}
+	if d := oracle.DiffOrdered(oracle.Classify(records), got); d != "" {
+		t.Fatal(d)
+	}
+}
+
+// TestHash_Delete_aborts_a_Classify deletes a run sealed as hash, half of
+// it spilled, while its Classify sends its first batch: the Classify stops
+// with ErrAborted, and once it has, nothing is left reserved or on disk.
+func TestHash_Delete_aborts_a_Classify(t *testing.T) {
+	e := newEnv(t, 16<<20)
+	id, r, _ := e.sealHash(t, inMemory(15))
+	if err := r.Spill(nil); err != nil {
+		t.Fatal(err)
+	}
+	sent := 0
+	err := r.Classify(context.Background(), join.NewFilter(nil), func(*vennv1.ClassifyResponse) error {
+		if sent++; sent == 1 {
+			if err := e.m.Delete(id); err != nil {
+				t.Error(err)
+			}
+		}
+		return nil
+	})
+	if !errors.Is(err, ErrAborted) {
+		t.Fatalf("Classify: %v, want ErrAborted", err)
+	}
+	if sent != 1 {
+		t.Errorf("sent %d batches, want the Classify to stop after the first", sent)
 	}
 	if e.inUse() != 0 || e.disk.Used() != 0 {
 		t.Errorf("after Delete: %d bytes reserved, %d on disk", e.inUse(), e.disk.Used())

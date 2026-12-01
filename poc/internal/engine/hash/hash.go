@@ -2,12 +2,6 @@
 // which the larger side streams past (docs/proposal/v2/hash.md). Neither
 // side is sorted.
 //
-// This is its first half: Ingest, and the probe pass at Seal, falling back
-// to sort_merge when the run won't fit. Its Classify, and its registration
-// with the sidecar, so that a client can name it, are #31's: until then the
-// Join that Seal returns for a run sealed as hash streams nothing, and only
-// fails with the HOT_KEY the probe pass found, if it found one.
-//
 // # Ingest
 //
 // Its Store is internal/buffer's, kept unsorted (buffer.NewUnsorted): each
@@ -39,6 +33,18 @@
 // with reason no_memory. Seal also fixes the units of the larger side's
 // blocks that a Classify will stream.
 //
+// # Classify
+//
+// A Classify of a run sealed as hash (classify.go) fails with the HOT_KEY
+// the probe pass found, if it found one, before it sends anything. Else it
+// reserves what the probe pass measured, or fails with MEMORY_EXHAUSTED
+// and leaves the run SEALED; builds the table again from the build side;
+// streams the larger side past it a unit at a time, sending the records
+// whose key isn't in it as one-sided results and holding the others on
+// their key's chain; and then emits the table, a part at a time, each key
+// as a Match, or as one-sided results of the build side if nothing was
+// held for it. Its batches are internal/join's, through join.RunTasks.
+//
 // # Falling back
 //
 // A run that falls back becomes sort_merge's, with its default settings,
@@ -63,7 +69,6 @@ import (
 	"poc/internal/engine"
 	"poc/internal/engine/sortmerge"
 	"poc/internal/hashtable"
-	"poc/internal/join"
 	"poc/internal/measure"
 	"poc/internal/mem"
 	"poc/internal/metrics"
@@ -453,7 +458,7 @@ func (s *Store) seal(ctx context.Context, spilled bool) (engine.Join, error) {
 		"hash.share_bytes": float64(s.share),
 		"hash.units":       float64(len(units)),
 	}
-	j := &hashJoin{s: s, units: units, hot: p.hot, sealed: engine.Sealed{
+	j := &hashJoin{s: s, units: units, p: p, sealed: engine.Sealed{
 		Diagnostics: diag,
 		Log: append(p.attrs(s.share),
 			slog.Int("venn.run_files", len(s.buf.UnsortedFiles())),
@@ -524,38 +529,6 @@ func (s *Store) Free() {
 
 // Spills returns how many spills the run made before it fell back.
 func (s *Store) Spills() int64 { return s.spills.Load() }
-
-// hashJoin is the Join of a run sealed as hash. Its Classify is #31's: it
-// fails with the HOT_KEY the probe pass found, if any, before it sends
-// anything, and otherwise with errNoClassify.
-type hashJoin struct {
-	s      *Store
-	sealed engine.Sealed
-	hot    *join.HotKeyError
-	// units are the larger side's blocks, by id, in the units a Classify
-	// streams, fixed at Seal.
-	units [][]uint64
-}
-
-// errNoClassify is the error of a Classify of a run sealed as hash, which
-// can't be named until hash's Classify exists.
-var errNoClassify = errors.New("hash: a Classify of a run sealed as hash isn't built yet")
-
-func (j *hashJoin) Algorithm() *vennv1.JoinAlgorithm { return j.s.settings }
-func (j *hashJoin) Fallback() *vennv1.Fallback       { return nil }
-func (j *hashJoin) Sealed() engine.Sealed            { return j.sealed }
-
-// Units returns the units a Classify streams: the larger side's blocks, by
-// id.
-func (j *hashJoin) Units() [][]uint64 { return j.units }
-
-func (j *hashJoin) Classify(context.Context, engine.Options, func(*vennv1.ClassifyResponse) error) (engine.Stats, error) {
-	if h := j.hot; h != nil {
-		hot := *h
-		return engine.Stats{}, &hot
-	}
-	return engine.Stats{}, errNoClassify
-}
 
 // fallbackJoin is the Join of a run that fell back: sort_merge's, with
 // its default settings, reporting why.
