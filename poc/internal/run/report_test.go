@@ -467,6 +467,15 @@ func TestReport_Seal_and_Classify(t *testing.T) {
 			Ingest:    &vennv1.Usage{WallSeconds: 4},
 			Seal:      &vennv1.Usage{WallSeconds: 0}, // nothing to write, so no time passes
 			Sidecar:   wantSidecar(),
+			// The bubble's clock stands still while blocks are sorted, and
+			// the run neither spilled nor merged.
+			Diagnostics: map[string]float64{
+				"sort_merge.sort_seconds":        0,
+				"sort_merge.seal_sort_seconds":   0,
+				"sort_merge.spill_merge_seconds": 0,
+				"sort_merge.seal_merges":         0,
+				"sort_merge.seal_merges_skipped": 0,
+			},
 		}
 		if !proto.Equal(sealed.GetReport(), want) {
 			t.Errorf("SealReport %v, want %v", sealed.GetReport(), want)
@@ -507,6 +516,17 @@ func TestReport_Seal_and_Classify(t *testing.T) {
 		if wall := report.GetUsage().GetWallSeconds(); wall != 3 {
 			t.Errorf("ClassifyReport's wall time %v s, want 3", wall)
 		}
+		// The join's figures, as "classify finished" logs them: a run in
+		// memory, so blocks and no files.
+		diag := report.GetDiagnostics()
+		for _, k := range []string{"join_files", "join_blocks", "join_tasks", "read_buffer_bytes", "read_reserved_bytes", "reads", "bytes_read", "batches", "streamed_keys", "max_match_bytes"} {
+			if _, ok := diag["sort_merge."+k]; !ok || len(diag) != 10 {
+				t.Errorf("ClassifyReport's diagnostics %v, want sort_merge.%s among 10", diag, k)
+			}
+		}
+		if diag["sort_merge.join_files"] != 0 || diag["sort_merge.join_blocks"] < 1 || diag["sort_merge.batches"] < 1 || diag["sort_merge.join_tasks"] < 1 {
+			t.Errorf("ClassifyReport's diagnostics %v, want no files, and blocks, tasks and batches", diag)
+		}
 
 		// A Classify that fails sends no report.
 		_, failed, err := classifyReport(t, r, func() error { return errors.New("client went away") })
@@ -542,6 +562,21 @@ func TestReport_Seal_and_Classify(t *testing.T) {
 			}
 			if _, ok := attrs[c.kept]; !ok {
 				t.Errorf("%s: no %s, which it carried before reports", c.msg, c.kept)
+			}
+			if c.msg == "classify finished" {
+				// The report's figures are the record's own.
+				for field, key := range map[string]string{
+					"venn.join_files": "join_files", "venn.join_blocks": "join_blocks", "venn.join_tasks": "join_tasks",
+					"venn.join_read_buffer_bytes": "read_buffer_bytes", "venn.join_reads": "reads", "venn.join_bytes_read": "bytes_read",
+					"venn.join_batches": "batches", "venn.join_streamed_keys": "streamed_keys", "venn.max_match_bytes": "max_match_bytes",
+				} {
+					if v, ok := attrs[field]; !ok || float64(v.Int64()) != report.GetDiagnostics()["sort_merge."+key] {
+						t.Errorf("%s: %s %v, the report's sort_merge.%s %v", c.msg, field, v, key, report.GetDiagnostics()["sort_merge."+key])
+					}
+				}
+				if l := attrs["venn.join_workers_limit"]; l.String() != "none" && l.String() != "tasks" {
+					t.Errorf("%s: venn.join_workers_limit %v, want none or tasks", c.msg, l)
+				}
 			}
 			v, ok := attrs[measure.ReportKey]
 			if !ok {

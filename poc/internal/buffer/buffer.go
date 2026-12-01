@@ -26,6 +26,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"poc/internal/mem"
 	"poc/internal/merge"
@@ -50,10 +51,27 @@ func BlockSize(limit int64) int {
 	return int(max(4<<10, min(1<<20, limit/32))) &^ 15
 }
 
+// Observer is told what a buffer's sorting and spills take: sort_merge's
+// diagnostics. Its methods are called concurrently, once per block or
+// spill, never per record, and must be quick: some are called with the
+// buffer's locks held.
+type Observer interface {
+	// Sorted reports one block's sort, of records records, which took d:
+	// by the writer that filled it, or by a spill that took it partly full
+	// while the buffer was open, unless bySeal, when Seal took it partly
+	// full. Each block is sorted once at most.
+	Sorted(bySeal bool, records int, d time.Duration)
+	// SpillMerged reports one spill's merge of the blocks, which took d:
+	// from its start until write returned the file, which the merge writes
+	// as it goes. A spill that fails reports nothing.
+	SpillMerged(d time.Duration)
+}
+
 // Buffer is a run's records. It is safe for concurrent use.
 type Buffer struct {
 	pool      *mem.Pool
 	blockSize int
+	obs       Observer // or nil
 
 	// mu is held for reading by an Append section while it fills a block,
 	// and for writing to take the blocks, so that a spill sees no record
@@ -77,8 +95,12 @@ type Buffer struct {
 }
 
 // New returns an empty Buffer whose blocks reserve their memory from pool.
-func New(pool *mem.Pool) *Buffer {
-	b := &Buffer{pool: pool, blockSize: BlockSize(pool.Limit())}
+func New(pool *mem.Pool) *Buffer { return NewObserved(pool, nil) }
+
+// NewObserved is New, telling obs, unless it is nil, what the buffer's
+// sorting and spills take.
+func NewObserved(pool *mem.Pool, obs Observer) *Buffer {
+	b := &Buffer{pool: pool, blockSize: BlockSize(pool.Limit()), obs: obs}
 	if int64(b.blockSize)+blockOverhead < spill.MaxFileBytes {
 		panic("buffer: a block holds less than a File")
 	}
@@ -135,7 +157,7 @@ func (b *Buffer) Append(side record.Side, n int, rec func(i int) (hash uint64, k
 			case i == n:
 				b.pushOpen(blk)
 			case blk.ne > 0:
-				blk.sort()
+				b.sort(blk, false)
 				b.lmu.Lock()
 				b.full = append(b.full, blk)
 				b.lmu.Unlock()
@@ -167,6 +189,20 @@ func (b *Buffer) Append(side record.Side, n int, rec func(i int) (hash uint64, k
 		}
 	}
 	return n, nil
+}
+
+// sort sorts blk, unless it is sorted, and tells the observer how long a
+// sort of records took: bySeal is set when Seal sorts it.
+func (b *Buffer) sort(blk *block, bySeal bool) {
+	if blk.sorted || blk.ne == 0 {
+		blk.sort()
+		return
+	}
+	start := time.Now()
+	blk.sort()
+	if b.obs != nil {
+		b.obs.Sorted(bySeal, blk.ne, time.Since(start))
+	}
 }
 
 func (b *Buffer) popOpen() *block {
@@ -271,13 +307,19 @@ func (b *Buffer) Spill(write WriteFunc) error {
 	var bytes int64
 	srcs := make([]merge.Source, len(blocks))
 	for i, blk := range blocks {
-		blk.sort()
+		// Only a buffer that isn't sealed has blocks to sort: Seal sorts
+		// every block it keeps.
+		b.sort(blk, false)
 		bytes += int64(blk.n)
 		srcs[i] = &source{buf: blk.buf, ents: blk.ents()}
 	}
+	start := time.Now()
 	m := merge.New(srcs)
 	m.Init()
 	f, err := write(bytes, m)
+	if err == nil && b.obs != nil {
+		b.obs.SpillMerged(time.Since(start))
+	}
 	if err != nil {
 		b.mu.Lock()
 		b.lmu.Lock()
@@ -316,7 +358,7 @@ func (b *Buffer) Seal() (spilled bool, err error) {
 	defer b.lmu.Unlock()
 	for _, blk := range b.open {
 		if blk.ne > 0 {
-			blk.sort()
+			b.sort(blk, true)
 			b.full = append(b.full, blk)
 		} else {
 			b.drop(blk)

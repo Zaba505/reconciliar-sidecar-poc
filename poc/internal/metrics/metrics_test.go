@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/z5labs/bedrock"
 	"github.com/z5labs/humus/humustest"
@@ -261,5 +262,110 @@ func TestObserve_needs_its_sources_and_is_called_once(t *testing.T) {
 	}
 	if err := in.Observe(src); err == nil {
 		t.Error("a second Observe succeeded, want an error: two callbacks would split the peaks")
+	}
+}
+
+// TestSortMerge_diagnostics_names_units_and_attributes checks sort_merge's
+// diagnostics against the proposal's table: each one's name, instrument,
+// unit and attributes, the run's among them.
+func TestSortMerge_diagnostics_names_units_and_attributes(t *testing.T) {
+	tel := humustest.NewTelemetry()
+	in, err := metrics.New(meterProvider(t, tel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := metrics.Run{Algorithm: "sort_merge", Workload: "w"}
+	ctx := t.Context()
+	in.BlockSorted(ctx, run, metrics.PhaseIngest, 2*time.Second)
+	in.BlockSorted(ctx, run, metrics.PhaseIngest, time.Second)
+	in.BlockSorted(ctx, run, metrics.PhaseSeal, 500*time.Millisecond)
+	in.SpillMerged(ctx, run, 3*time.Second)
+	in.SealMerges(ctx, run, 4, 1)
+	in.SealMerges(ctx, run, 2, 0) // nothing skipped: no point added to skipped
+	for _, l := range []string{"none", "match", "tasks", "read_buffer"} {
+		in.JoinPlanned(ctx, run, 3, l)
+	}
+
+	rm, err := tel.Metrics(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	units := map[string]string{}
+	data := map[string]metricdata.Aggregation{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			units[m.Name], data[m.Name] = m.Unit, m.Data
+		}
+	}
+	runAttrs := []attribute.KeyValue{metrics.AlgorithmKey.String("sort_merge"), metrics.WorkloadKey.String("w")}
+	with := func(kvs ...attribute.KeyValue) attribute.Set {
+		return attribute.NewSet(append(slices.Clone(runAttrs), kvs...)...)
+	}
+	type point struct {
+		set   attribute.Set
+		value float64
+	}
+	counter := func(name string) []point {
+		var out []point
+		switch s := data[name].(type) {
+		case metricdata.Sum[float64]:
+			if !s.IsMonotonic {
+				t.Errorf("%s is not monotonic: want a Counter", name)
+			}
+			for _, p := range s.DataPoints {
+				out = append(out, point{p.Attributes, p.Value})
+			}
+		case metricdata.Sum[int64]:
+			if !s.IsMonotonic {
+				t.Errorf("%s is not monotonic: want a Counter", name)
+			}
+			for _, p := range s.DataPoints {
+				out = append(out, point{p.Attributes, float64(p.Value)})
+			}
+		default:
+			t.Errorf("%s is a %T, want a Counter", name, data[name])
+		}
+		return out
+	}
+	check := func(name, unit string, got []point, want ...point) {
+		t.Helper()
+		if units[name] != unit {
+			t.Errorf("%s in %q, want %q", name, units[name], unit)
+		}
+		if len(got) != len(want) {
+			t.Errorf("%s: %v, want %v", name, got, want)
+			return
+		}
+		for _, w := range want {
+			if !slices.ContainsFunc(got, func(p point) bool { return p.set.Equals(&w.set) && math.Abs(p.value-w.value) < 1e-9 }) {
+				t.Errorf("%s: no point of %v with %v: %v", name, w.value, w.set.ToSlice(), got)
+			}
+		}
+	}
+	check("venn.sort_merge.sort.time", "s", counter("venn.sort_merge.sort.time"),
+		point{with(metrics.PhaseKey.String("ingest")), 3}, point{with(metrics.PhaseKey.String("seal")), 0.5})
+	check("venn.sort_merge.spill.merge.time", "s", counter("venn.sort_merge.spill.merge.time"), point{with(), 3})
+	check("venn.sort_merge.seal.merges", "{merge}", counter("venn.sort_merge.seal.merges"),
+		point{with(metrics.MergeKey.String("merged")), 6}, point{with(metrics.MergeKey.String("skipped")), 1})
+
+	h, ok := data["venn.sort_merge.join.workers"].(metricdata.Histogram[int64])
+	if !ok {
+		t.Fatalf("venn.sort_merge.join.workers is a %T, want an int64 Histogram", data["venn.sort_merge.join.workers"])
+	}
+	bounds, _ := metrics.Buckets("{worker}")
+	var got []point
+	for _, p := range h.DataPoints {
+		got = append(got, point{p.Attributes, float64(p.Sum)})
+		if p.Count != 1 || !slices.Equal(p.Bounds, bounds) {
+			t.Errorf("venn.sort_merge.join.workers: %d points with bounds %v, want 1 with the counts'", p.Count, p.Bounds)
+		}
+	}
+	var want []point
+	for _, l := range []string{"none", "match", "tasks", "read_buffer"} {
+		want = append(want, point{with(metrics.LimitKey.String(l)), 3})
+	}
+	check("venn.sort_merge.join.workers", "{worker}", got, want...)
+	if metrics.LimitKey != "venn.limit.reason" || metrics.MergeKey != "venn.outcome" {
+		t.Errorf("attribute keys %s and %s, want venn.limit.reason and venn.outcome", metrics.LimitKey, metrics.MergeKey)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"pgregory.net/rapid"
 
@@ -185,6 +186,109 @@ func TestBuffer_a_failed_spill_keeps_the_records_in_memory(t *testing.T) {
 	}
 	if n != 3 || len(b.Files()) != 0 {
 		t.Errorf("%d records, %d files after the failed spill; want 3 records in memory", n, len(b.Files()))
+	}
+}
+
+// observer counts what a buffer tells it: the sorts and the records they
+// sorted, by whether Seal sorted them, and the spills merged.
+type observer struct {
+	mu      sync.Mutex
+	sorts   [2]int // by bySeal: 0 for the writer or a spill, 1 for Seal
+	records [2]int
+	spills  int
+}
+
+func (o *observer) Sorted(bySeal bool, records int, d time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	i := 0
+	if bySeal {
+		i = 1
+	}
+	if records <= 0 || d < 0 {
+		panic(fmt.Sprintf("a sort of %d records in %v", records, d))
+	}
+	o.sorts[i]++
+	o.records[i] += records
+}
+
+func (o *observer) SpillMerged(d time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if d < 0 {
+		panic(fmt.Sprintf("a spill merged in %v", d))
+	}
+	o.spills++
+}
+
+func (o *observer) state() (sorts, records [2]int, spills int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.sorts, o.records, o.spills
+}
+
+// TestBuffer_tells_its_observer_each_blocks_sort_once fills blocks, which
+// their writer sorts, spills one partly full, which the spill sorts, and
+// seals with one partly full, which Seal sorts: the records sorted add up
+// to those appended, so no block is sorted twice or not at all, though a
+// spill failed and records were appended after it, and each spill that
+// wrote a file is told once.
+func TestBuffer_tells_its_observer_each_blocks_sort_once(t *testing.T) {
+	pool := mem.NewPool(1 << 20)
+	o := &observer{}
+	b := NewObserved(pool, o)
+	appended := 0
+	add := func(n int) {
+		t.Helper()
+		for i := range n {
+			r := rec{record.Side(i % 2), fmt.Appendf(nil, "key-%d", i%500), fmt.Appendf(nil, "value-%d-%d", appended, i)}
+			if err := appendAll(t, b, r.side, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		appended += n
+	}
+
+	// The writers sort the blocks they fill; the last is partly full.
+	add(5000)
+	sorts, records, spills := o.state()
+	if sorts[0] < 2 || records[0] >= appended || records[0] == 0 || sorts[1] != 0 || spills != 0 {
+		t.Fatalf("after filling blocks: %v sorts of %v records, %d spills; want the full blocks' sorts, by their writers", sorts, records, spills)
+	}
+	full := sorts[0]
+
+	// A spill sorts the partly full block, and sorts it once though it
+	// fails and the next succeeds.
+	s := &spiller{err: errors.New("disk on fire")}
+	if err := b.Spill(s.write); err == nil {
+		t.Fatal("Spill succeeded, want the write's error")
+	}
+	sorts, records, spills = o.state()
+	if sorts[0] != full+1 || records[0] != appended || spills != 0 {
+		t.Fatalf("after a failed spill: %v sorts of %v records, %d spills; want the partly full block's sort too, of every record, and no spill", sorts, records, spills)
+	}
+	// The blocks a failed spill keeps are full: appends after it fill a new
+	// one, which the next spill sorts, and the kept ones it doesn't.
+	add(1000)
+	s.err = nil
+	if err := b.Spill(s.write); err != nil {
+		t.Fatal(err)
+	}
+	if sorts, records, spills = o.state(); records[0] != appended || records[1] != 0 || spills != 1 {
+		t.Fatalf("after the spill: %v sorts of %v records, %d spills; want every record sorted once, and one spill", sorts, records, spills)
+	}
+
+	// Seal sorts the partly full block left; a spill after it sorts none.
+	add(3000)
+	if _, err := b.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Spill(s.write); err != nil {
+		t.Fatal(err)
+	}
+	sorts, records, spills = o.state()
+	if sorts[1] != 1 || records[0]+records[1] != appended || spills != 2 {
+		t.Errorf("after Seal: %v sorts of %v records, %d spills; want one sort by Seal, every record sorted once, and two spills", sorts, records, spills)
 	}
 }
 
