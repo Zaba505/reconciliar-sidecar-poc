@@ -194,15 +194,16 @@ func (m *Manager) Create() (string, error) {
 		return "", err
 	}
 	id := u.String()
+	rec := measure.New(m.inst, metrics.Run{Algorithm: algorithm}, m.sidecar, m.cfg.OutputBatchBytes)
 	r := &Run{
 		m:   m,
 		id:  id,
 		dir: filepath.Join(m.cfg.DataDir, "runs", id),
-		rec: measure.New(m.inst, metrics.Run{Algorithm: algorithm}, m.sidecar, m.cfg.OutputBatchBytes),
+		rec: rec,
 		// Until Create counts it, so that a Delete before then doesn't
 		// count an end the run never had a start for.
 		uncounted: true,
-		buf:       buffer.New(m.pool),
+		buf:       buffer.NewObserved(m.pool, rec.SortMerge()),
 		cancels:   map[int]context.CancelCauseFunc{},
 	}
 
@@ -938,6 +939,8 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 
 	start := time.Now()
 	merged, err := r.seal()
+	// Every merge Seal considered, whether or not the run sealed.
+	r.rec.SortMerge().SealMerges(context.Background(), merged.Merges, merged.Skipped)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -950,7 +953,8 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 		return nil, err
 	}
 	wall := time.Since(start)
-	report := r.rec.Sealed([2]measure.Side{r.totals[record.Left].Side, r.totals[record.Right].Side}, r.keys, wall)
+	report := r.rec.Sealed([2]measure.Side{r.totals[record.Left].Side, r.totals[record.Right].Side}, r.keys, wall,
+		r.rec.SortMerge().SealDiagnostics(merged.Merges, merged.Skipped))
 	// The sample's figures are in the report: no Ingest can follow.
 	r.freeKeys()
 	files := r.buf.Files()
@@ -1054,11 +1058,14 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 	start := time.Now()
 	opts := r.joinOptions(filter, totals)
 	opts.Workers = r.m.inst.Workers
+	opts.Planned = func(ctx context.Context, workers int, limit join.Limit) {
+		r.rec.SortMerge().JoinPlanned(ctx, workers, string(limit))
+	}
 	stats, err := join.Run(ctx, r.m.pool, r.m.fsys, r.buf, opts, send)
 	if err != nil {
 		return err
 	}
-	measured := measure.Classify{Wall: time.Since(start), Workers: stats.Workers}
+	measured := measure.Classify{Wall: time.Since(start), Workers: stats.Workers, Diagnostics: stats.Diagnostics()}
 	report := r.rec.Classified(measured)
 	if err := send(&vennv1.ClassifyResponse{Report: report}); err != nil {
 		return err
@@ -1071,6 +1078,7 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 		"venn.join_files", stats.Files,
 		"venn.join_blocks", stats.Blocks,
 		"venn.join_workers", stats.Workers,
+		"venn.join_workers_limit", string(stats.Limit),
 		"venn.join_tasks", stats.Tasks,
 		"venn.join_read_buffer_bytes", stats.ReadBuffer,
 		"venn.join_reads", stats.Reads,

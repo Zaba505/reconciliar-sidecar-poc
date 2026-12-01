@@ -83,6 +83,8 @@ type Recorder struct {
 	sidecar *vennv1.Sidecar
 	batch   int64 // the size at which a Classify sends a batch
 
+	sortMerge SortMerge
+
 	mu sync.Mutex
 	// From the first Ingest message to the end of the last stream.
 	ingestStart, ingestEnd time.Time
@@ -114,7 +116,9 @@ func New(inst *metrics.Instruments, attrs metrics.Run, sidecar *vennv1.Sidecar, 
 	if inst == nil {
 		inst = metrics.Discard()
 	}
-	return &Recorder{inst: inst, attrs: attrs, sidecar: sidecar, batch: batch}
+	r := &Recorder{inst: inst, attrs: attrs, sidecar: sidecar, batch: batch}
+	r.sortMerge.inst, r.sortMerge.attrs = inst, attrs
+	return r
 }
 
 // Attrs returns the attributes of every metric about the run.
@@ -247,9 +251,10 @@ func (r *Recorder) maxConcurrent() uint32 {
 // Sealed builds the run's SealReport, and records the metrics of its data
 // shape and of what each algorithm would need for it: sides are its sides'
 // shapes, keys its key sample and hash ranges,
-// nil if it had no Ingest message, and wall is the time the SealRun that
-// sealed it took. It is called once, when the run is sealed.
-func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration) *vennv1.SealReport {
+// nil if it had no Ingest message, wall is the time the SealRun that
+// sealed it took, and diagnostics are its algorithm's figures, keyed
+// "<algorithm>.<name>". It is called once, when the run is sealed.
+func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration, diagnostics map[string]float64) *vennv1.SealReport {
 	var shape KeyShape
 	var ranges [2]Ranges
 	if keys != nil {
@@ -282,11 +287,12 @@ func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration) *vennv1
 	}
 	needs := Estimate(&sides, &shape, &ranges, Workers{N: int(r.sidecar.GetJoinParallelism()), BatchBytes: r.batch})
 	report := &vennv1.SealReport{
-		Data:      data,
-		NeedBytes: needs.Map(),
-		Ingest:    &vennv1.Usage{WallSeconds: r.ingest.Seconds()},
-		Seal:      &vennv1.Usage{WallSeconds: wall.Seconds()},
-		Sidecar:   proto.CloneOf(r.sidecar),
+		Data:        data,
+		NeedBytes:   needs.Map(),
+		Ingest:      &vennv1.Usage{WallSeconds: r.ingest.Seconds()},
+		Seal:        &vennv1.Usage{WallSeconds: wall.Seconds()},
+		Sidecar:     proto.CloneOf(r.sidecar),
+		Diagnostics: diagnostics,
 	}
 	final := r.final(r.data)
 	r.mu.Unlock()
@@ -367,13 +373,16 @@ func classes(counts []uint64) []uint64 {
 type Classify struct {
 	Wall    time.Duration // from its start to the end of its join
 	Workers int           // the join workers it ran
+	// Its algorithm's figures, keyed "<algorithm>.<name>".
+	Diagnostics map[string]float64
 }
 
 // Classified builds the ClassifyReport of a Classify whose join ended.
 func (r *Recorder) Classified(c Classify) *vennv1.ClassifyReport {
 	return &vennv1.ClassifyReport{
-		Usage:   &vennv1.Usage{WallSeconds: c.Wall.Seconds()},
-		Workers: uint32(max(c.Workers, 0)),
+		Usage:       &vennv1.Usage{WallSeconds: c.Wall.Seconds()},
+		Workers:     uint32(max(c.Workers, 0)),
+		Diagnostics: c.Diagnostics,
 	}
 }
 

@@ -870,3 +870,58 @@ func TestCompact_merges_files_until_one_worker_reads_them(t *testing.T) {
 		t.Fatal(d)
 	}
 }
+
+// TestRun_reports_what_limited_its_workers reaches each Limit: a Join that
+// runs the workers it wanted; one whose largest Matches would take too
+// much of the budget; one with fewer tasks than workers; and one that
+// gives up workers rather than read its files through small buffers. Each
+// tells Planned once, with the workers it then runs.
+func TestRun_reports_what_limited_its_workers(t *testing.T) {
+	for _, tt := range []struct {
+		want        Limit
+		limit       int64
+		recs        func() []oracle.Record
+		parallelism int
+		batch       int64
+		maxMatch    int64
+	}{
+		{LimitNone, 64 << 20, func() []oracle.Record { return randomRecords(rand.New(rand.NewPCG(1, 2)), 8000, 1500, 300) }, 3, 4096, 0},
+		{LimitMatch, 4 << 20, func() []oracle.Record { return randomRecords(rand.New(rand.NewPCG(16, 16)), 50_000, 10_000, 300) }, 64, 1 << 20, 3 << 20},
+		{LimitTasks, 64 << 20, func() []oracle.Record {
+			// One key: one fence, so one task.
+			recs := randomRecords(rand.New(rand.NewPCG(3, 4)), 2000, 1, 100)
+			for i := range recs {
+				recs[i].Key = []byte("one")
+			}
+			return recs
+		}, 4, 4096, 0},
+		{LimitReadBuffer, 2 << 20, func() []oracle.Record { return randomRecords(rand.New(rand.NewPCG(14, 14)), 200_000, 50_000, 200) }, 4, 16 << 10, 0},
+	} {
+		t.Run(string(tt.want), func(t *testing.T) {
+			e := newEnv(t, tt.limit)
+			recs := tt.recs()
+			e.ingest(t, recs, 100)
+			e.seal(t)
+			opts := e.options(tt.parallelism, tt.batch)
+			opts.MaxMatchBytes = tt.maxMatch
+			var planned []string
+			opts.Planned = func(_ context.Context, workers int, limit Limit) {
+				planned = append(planned, fmt.Sprintf("%d %s", workers, limit))
+			}
+			batches, st, err := e.join(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d := oracle.DiffOrdered(oracle.Classify(recs), results(batches)); d != "" {
+				t.Fatal(d)
+			}
+			t.Logf("%d files, %d tasks, %d of %d workers: %s", st.Files, st.Tasks, st.Workers, tt.parallelism, st.Limit)
+			if st.Limit != tt.want || (st.Workers < tt.parallelism) != (tt.want != LimitNone) {
+				t.Errorf("%d of %d workers, limited by %q; want %q", st.Workers, tt.parallelism, st.Limit, tt.want)
+			}
+			if want := fmt.Sprintf("%d %s", st.Workers, st.Limit); len(planned) != 1 || planned[0] != want {
+				t.Errorf("Planned was told %v, want once: %s", planned, want)
+			}
+		})
+	}
+}

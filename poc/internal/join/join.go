@@ -132,7 +132,28 @@ type Options struct {
 	// Workers, if not nil, is told each time one of Run's workers starts,
 	// with 1, and stops, with -1.
 	Workers func(ctx context.Context, delta int64)
+	// Planned, if not nil, is told once Run has planned its workers: how
+	// many will run, and what kept them below Parallelism, if anything.
+	Planned func(ctx context.Context, workers int, limit Limit)
 }
+
+// Limit is what kept a Join's workers below the parallelism it wanted: the
+// rule that cut their number last, and so set it.
+type Limit string
+
+const (
+	// LimitNone is a Join that runs the workers it wanted.
+	LimitNone Limit = "none"
+	// LimitMatch is a Join whose workers' largest Matches would take more
+	// than three quarters of the budget.
+	LimitMatch Limit = "match"
+	// LimitTasks is a Join of fewer tasks than the workers it wanted: a run
+	// of too few bytes, or of too few fences with any.
+	LimitTasks Limit = "tasks"
+	// LimitReadBuffer is a Join that gave up workers rather than read its
+	// files through small buffers.
+	LimitReadBuffer Limit = "read_buffer"
+)
 
 // MaxMatch returns the largest Match a Join may send under a budget of
 // limit bytes.
@@ -154,6 +175,27 @@ type Stats struct {
 	Batches        int64
 	Streamed       int64 // one-sided keys too large for a Match, streamed
 	MaxMatch       int64
+	Limit          Limit // what kept Workers below Parallelism
+}
+
+// Diagnostics returns the figures of the Join, as sort_merge's diagnostics
+// of a ClassifyReport: the run files and blocks each worker merged, its
+// tasks, the size of one cursor's read buffer, the bytes reserved for read
+// buffers and decoding, the reads and the bytes they read, the batches,
+// the one-sided keys streamed, and the maximum match size.
+func (st Stats) Diagnostics() map[string]float64 {
+	return map[string]float64{
+		"sort_merge.join_files":          float64(st.Files),
+		"sort_merge.join_blocks":         float64(st.Blocks),
+		"sort_merge.join_tasks":          float64(st.Tasks),
+		"sort_merge.read_buffer_bytes":   float64(st.ReadBuffer),
+		"sort_merge.read_reserved_bytes": float64(st.ReadBytes),
+		"sort_merge.reads":               float64(st.Reads),
+		"sort_merge.bytes_read":          float64(st.BytesRead),
+		"sort_merge.batches":             float64(st.Batches),
+		"sort_merge.streamed_keys":       float64(st.Streamed),
+		"sort_merge.max_match_bytes":     float64(st.MaxMatch),
+	}
 }
 
 // task is fences lo to hi-1, merged by one worker.
@@ -248,6 +290,10 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 	batch := opts.OutputBatchBytes
 	maxMatch := MaxMatch(pool.Limit(), opts)
 	want := maxWorkers(pool.Limit(), max(opts.Parallelism, 1), maxMatch, batch)
+	limit := LimitNone
+	if want < max(opts.Parallelism, 1) {
+		limit = LimitMatch
+	}
 	var reserved int64
 	defer func() { pool.Release(reserved) }()
 	reserve := func(n int64) error {
@@ -288,6 +334,9 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 	tasks := plan(sizes[:], want*tasksPerWorker)
 	st := Stats{Files: len(files), Blocks: snap.Blocks(), Tasks: len(tasks), MaxMatch: maxMatch}
 	workers := min(want, len(tasks))
+	if workers < want {
+		limit = LimitTasks
+	}
 	var opened []*os.File
 	defer func() {
 		for _, f := range opened {
@@ -299,6 +348,7 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 		dec := spill.DecoderBytes(files)
 		for workers > 1 && readBuffer(pool, workers, len(files), dec, maxMatch, batch) < max(goodReadBuf, least) {
 			workers--
+			limit = LimitReadBuffer
 		}
 		st.ReadBuffer = readBuffer(pool, workers, len(files), dec, maxMatch, batch)
 		if st.ReadBuffer < least {
@@ -325,7 +375,10 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 		pool.Release(extra)
 		reserved -= extra
 	}
-	st.Workers = workers
+	st.Workers, st.Limit = workers, limit
+	if opts.Planned != nil {
+		opts.Planned(ctx, workers, limit)
+	}
 	fan := len(files) + snap.Blocks()
 	if err := reserve(int64(workers)*(merge.Bytes(fan)+int64(fan)*sourceBytes) + int64(len(tasks))*16); err != nil {
 		return st, err

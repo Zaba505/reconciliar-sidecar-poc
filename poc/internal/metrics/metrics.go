@@ -50,6 +50,8 @@ const (
 	RegionKey     = attribute.Key("venn.region")
 	PartitionsKey = attribute.Key("venn.partitions")
 	EstimateKey   = attribute.Key("venn.estimate.algorithm")
+	LimitKey      = attribute.Key("venn.limit.reason")
+	MergeKey      = attribute.Key("venn.outcome")
 )
 
 // The values of venn.data.part, venn.scope and venn.stat.
@@ -67,6 +69,12 @@ const (
 	RegionLeftOnly  = "left_only"
 	RegionRightOnly = "right_only"
 	RegionBoth      = "both"
+)
+
+// The values of venn.outcome, of a merge Seal considers.
+const (
+	MergeMerged  = "merged"
+	MergeSkipped = "skipped"
 )
 
 // Run is the attributes every metric about a run carries.
@@ -194,13 +202,19 @@ type Instruments struct {
 	keySize       metric.Int64Histogram
 	skew          metric.Float64Histogram
 	estimateFit   metric.Float64Histogram
+
+	// sort_merge's diagnostics.
+	sortTime       metric.Float64Counter
+	spillMergeTime metric.Float64Counter
+	sealMerges     metric.Int64Counter
+	joinWorkers    metric.Int64Histogram
 }
 
 // New creates the sidecar's synchronous instruments on a meter of mp.
 // Observe adds the observable ones once their sources exist.
 func New(mp metric.MeterProvider) (*Instruments, error) {
 	in := &Instruments{meter: mp.Meter(ScopeName)}
-	var errs [19]error
+	var errs [23]error
 	in.runCreated, errs[0] = in.meter.Int64Counter("venn.run.created",
 		metric.WithUnit("{run}"), metric.WithDescription("Runs created."))
 	in.runEnded, errs[1] = in.meter.Int64Counter("venn.run.ended",
@@ -239,6 +253,14 @@ func New(mp metric.MeterProvider) (*Instruments, error) {
 		"The largest partition's bytes over the mean, of each side of each run with bytes, at 64, 256 and 1,024 partitions of the hash, at Seal.")
 	in.estimateFit, errs[18] = Float64Histogram(in.meter, "venn.estimate.fit", "1",
 		"The memory each algorithm would need for each run, estimated at Seal, over what it gets with its default settings: below 1, it fits.")
+	in.sortTime, errs[19] = in.meter.Float64Counter("venn.sort_merge.sort.time",
+		metric.WithUnit("s"), metric.WithDescription("Time sorting blocks, by phase: each block's, whenever it is sorted, by the writer that filled it or the spill or Seal that takes it partly full."))
+	in.spillMergeTime, errs[20] = in.meter.Float64Counter("venn.sort_merge.spill.merge.time",
+		metric.WithUnit("s"), metric.WithDescription("Time merging a run's blocks into the file each spill writes, which the merge writes as it goes."))
+	in.sealMerges, errs[21] = in.meter.Int64Counter("venn.sort_merge.seal.merges",
+		metric.WithUnit("{merge}"), metric.WithDescription("Merges of run files Seal considered, merged or skipped for want of memory."))
+	in.joinWorkers, errs[22] = Int64Histogram(in.meter, "venn.sort_merge.join.workers", "{worker}",
+		"The join workers each Classify planned, by what kept them below VENN_JOIN_PARALLELISM, if anything.")
 	if err := errors.Join(errs[:]...); err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}
@@ -501,6 +523,38 @@ func (in *Instruments) RecordSeal(ctx context.Context, f Final, s Seal) {
 			in.matchSize.Record(ctx, clamp(k.MatchSize), final)
 		}
 	}
+}
+
+// BlockSorted adds the time one block's sort took, in phase, to
+// venn.sort_merge.sort.time. It is called once per block.
+func (in *Instruments) BlockSorted(ctx context.Context, r Run, phase string, d time.Duration) {
+	in.sortTime.Add(ctx, d.Seconds(), r.attrs(PhaseKey.String(phase)))
+}
+
+// SpillMerged adds the time one spill's merge took to
+// venn.sort_merge.spill.merge.time. It is called once per spill.
+func (in *Instruments) SpillMerged(ctx context.Context, r Run, d time.Duration) {
+	in.spillMergeTime.Add(ctx, d.Seconds(), r.attrs())
+}
+
+// SealMerges counts the merges a Seal considered in
+// venn.sort_merge.seal.merges: merged, those it wrote, and skipped, those
+// it left undone for want of memory. It is called once per Seal that
+// considered merges.
+func (in *Instruments) SealMerges(ctx context.Context, r Run, merged, skipped int) {
+	if merged > 0 {
+		in.sealMerges.Add(ctx, int64(merged), r.attrs(MergeKey.String(MergeMerged)))
+	}
+	if skipped > 0 {
+		in.sealMerges.Add(ctx, int64(skipped), r.attrs(MergeKey.String(MergeSkipped)))
+	}
+}
+
+// JoinPlanned records the join workers a Classify planned, and what kept
+// them below the parallelism it wanted, in venn.sort_merge.join.workers.
+// It is called once per Classify, when it is planned.
+func (in *Instruments) JoinPlanned(ctx context.Context, r Run, workers int, reason string) {
+	in.joinWorkers.Record(ctx, int64(max(workers, 0)), r.attrs(LimitKey.String(reason)))
 }
 
 // clamp returns n as an int64, at most MaxInt64.
