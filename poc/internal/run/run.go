@@ -320,16 +320,21 @@ type Run struct {
 	deleteErr  error
 
 	sealMu sync.Mutex // held while Seal writes
+	keysMu sync.Mutex // held while the key sample is reserved
 
-	mu          sync.Mutex
-	state       State
-	deleted     bool
-	cancels     map[int]context.CancelCauseFunc // of the contexts from WithContext
-	nextCancel  int
-	streams     int  // open ingest streams
-	sealing     bool // Seal is writing
-	committed   uint32
-	totals      [2]sideTotals
+	mu         sync.Mutex
+	state      State
+	deleted    bool
+	cancels    map[int]context.CancelCauseFunc // of the contexts from WithContext
+	nextCancel int
+	streams    int  // open ingest streams
+	sealing    bool // Seal is writing
+	committed  uint32
+	totals     [2]sideTotals
+	// keys is the run's key sample and hash ranges, from its first Ingest
+	// message, which reserves them under keysMu, to its Seal or its
+	// deletion, which release them.
+	keys        *measure.Keys
 	sealed      *vennv1.SealRunResponse
 	classifying bool
 	// For venn.run.ended: a Classify ended OK, a Classify began, and the
@@ -400,6 +405,7 @@ func (r *Run) remove() error {
 	if !classifying {
 		r.ended()
 	}
+	r.freeKeys()
 	r.mu.Unlock()
 
 	r.files.Lock()
@@ -533,11 +539,20 @@ func (f runFiles) Remove(files []*spill.File) {
 
 // Ingest is one open ingest stream of a run. It gathers the stream's data
 // shape in plain counters of its own, reserved from the pool while it is
-// open, and merges them into the run's when it commits.
+// open, and merges them into the run's when it commits. The run's key
+// sample it adds to as records are accepted, a message's records under one
+// lock, or a few.
 type Ingest struct {
 	r      *Run
 	stream measure.Stream
 	totals [2]sideTotals
+	// ranges is each side's bytes per range of the hash.
+	ranges [2]measure.Ranges
+	// pending holds the records of the message being appended whose hash
+	// passed the sample's cutoff, np of them, until they are added to the
+	// sample.
+	pending [128]candidate
+	np      int
 	// last holds a copy of the last key of each side, to which the next
 	// message's first key is compared, while seen says there is one.
 	// lastBytes is reserved for them.
@@ -548,6 +563,13 @@ type Ingest struct {
 	failRun   bool // the disk limit was hit
 	done      bool // committed or abandoned
 	released  bool // the stream's reservation was released
+}
+
+// candidate is a record of a message, the i-th, of hash hash, whose hash
+// passed the key sample's cutoff.
+type candidate struct {
+	hash uint64
+	i    int
 }
 
 // streamBytes is what an open stream reserves for its counters.
@@ -598,13 +620,16 @@ func (in *Ingest) release() {
 }
 
 // Append appends one message's records to side. size is the decoded
-// message's size, which is reserved while its records are copied. Each key
-// is hashed once, here, and its hash handed to the buffer.
+// message's size, at least its keys' bytes, which is reserved while its
+// records are copied. The run's first message reserves its key sample and
+// hash ranges too. Each key is hashed once, here, and its hash handed to the
+// buffer.
 func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64) error {
 	r := in.r
 	r.mu.Lock()
 	err := r.stateErr(Open)
 	deleted := r.deleted
+	keys := r.keys
 	r.mu.Unlock()
 	if deleted {
 		return ErrAborted
@@ -625,23 +650,57 @@ func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64)
 	if n := len(records); shape && n > 0 {
 		grow = max(int64(len(records[n-1].GetKey()))-int64(cap(in.last[side])), 0)
 	}
+	if shape && keys == nil {
+		var err error
+		if keys, err = r.installKeys(); err != nil {
+			in.failOnDisk(err)
+			return err
+		}
+	}
 	pool := r.m.pool
 	if err := pool.Reserve(size + grow); err != nil {
 		in.failOnDisk(err)
 		return err
 	}
-	defer func() { pool.Release(size + grow) }()
+	// kept is what the copies of keys this message's records admitted to
+	// the sample take, less what the keys they evicted took: kept from the
+	// message's reservation, which covers them, rather than released.
+	var kept int64
+	defer func() { in.releaseMessage(size + grow - kept) }()
 	hash := r.m.hash
 	// The buffer may ask for a record more than once, in order, so the
-	// last hash is kept.
+	// last hash is kept. Asking for record i means every record before it
+	// was accepted.
 	hashed, h := -1, uint64(0)
 	n, err := r.buf.Append(side, len(records), func(i int) (uint64, []byte, []byte) {
-		k := records[i].GetKey()
+		k, v := records[i].GetKey(), records[i].GetValue()
 		if i != hashed {
 			hashed, h = i, hash(k)
+			if shape {
+				in.ranges[side][measure.HashRange(h)] += uint64(len(k) + len(v))
+				if len(k) > 0 && keys != nil && h <= keys.Cutoff() {
+					if in.np == len(in.pending) {
+						kept += in.flush(keys, side, records)
+					}
+					in.pending[in.np] = candidate{hash: h, i: i}
+					in.np++
+				}
+			}
 		}
-		return h, k, records[i].GetValue()
+		return h, k, v
 	})
+	if shape {
+		if hashed >= n {
+			// The record the buffer refused was counted when it was asked
+			// for: take it out.
+			k, v := records[hashed].GetKey(), records[hashed].GetValue()
+			in.ranges[side][measure.HashRange(h)] -= uint64(len(k) + len(v))
+			if in.np > 0 && in.pending[in.np-1].i >= n {
+				in.np--
+			}
+		}
+		kept += in.flush(keys, side, records)
+	}
 	if n > 0 {
 		in.accepted = true
 		if shape {
@@ -666,6 +725,71 @@ func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64)
 		return err
 	}
 	return nil
+}
+
+// installKeys reserves the run's key sample and hash ranges and gives them
+// to the run, if it has none yet, and returns the run's: nil if the run was
+// deleted. Streams whose first messages arrive at once reserve them once.
+// It fails with the error of the reservation.
+func (r *Run) installKeys() (*measure.Keys, error) {
+	r.keysMu.Lock()
+	defer r.keysMu.Unlock()
+	r.mu.Lock()
+	keys := r.keys
+	r.mu.Unlock()
+	if keys != nil {
+		return keys, nil
+	}
+	// Reserving may spill this run, which takes r.mu: never reserve while
+	// holding it.
+	if err := r.m.pool.Reserve(measure.KeysBytes); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.deleted || r.state != Open {
+		r.m.pool.Release(measure.KeysBytes)
+		return r.keys, nil
+	}
+	r.keys = measure.NewKeys()
+	return r.keys, nil
+}
+
+// freeKeys releases the run's key sample and hash ranges, if it has them.
+// r.mu must be held.
+func (r *Run) freeKeys() {
+	if r.keys != nil {
+		r.m.pool.Release(r.keys.Free())
+		r.keys = nil
+	}
+}
+
+// flush adds the pending records of side, which were accepted, to the key
+// sample, and returns what the copies of keys it admitted take, less those
+// it evicted.
+func (in *Ingest) flush(keys *measure.Keys, side record.Side, records []*vennv1.Record) int64 {
+	if in.np == 0 {
+		return 0
+	}
+	p := in.pending[:in.np]
+	in.np = 0
+	return keys.Add(side, len(p), func(j int) (uint64, []byte, int) {
+		rec := records[p[j].i]
+		return p[j].hash, rec.GetKey(), len(rec.GetValue())
+	})
+}
+
+// releaseMessage releases n bytes of a message's reservation: its size,
+// less what the copies of keys its records admitted to the key sample take,
+// plus what the keys they evicted took. n is negative only if the message's
+// size understated its keys, which it can't as decoded: then the rest is
+// reserved, if it fits.
+func (in *Ingest) releaseMessage(n int64) {
+	if n >= 0 {
+		in.r.m.pool.Release(n)
+		return
+	}
+	_ = in.r.m.pool.TryReserve(-n)
 }
 
 // count adds recs, records of side that were accepted, to the stream's
@@ -738,6 +862,10 @@ func (in *Ingest) Commit() error {
 	for s := range r.totals {
 		r.totals[s].Merge(&in.totals[s].Side)
 		r.totals[s].empty += in.totals[s].empty
+		// A stream had keys installed by the time it accepted a record.
+		if r.keys != nil {
+			r.keys.Ranges[s].Merge(&in.ranges[s])
+		}
 	}
 	r.committed++
 	r.streams--
@@ -811,7 +939,9 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 		return nil, err
 	}
 	wall := time.Since(start)
-	report := r.rec.Sealed([2]measure.Side{r.totals[record.Left].Side, r.totals[record.Right].Side}, wall)
+	report := r.rec.Sealed([2]measure.Side{r.totals[record.Left].Side, r.totals[record.Right].Side}, r.keys, wall)
+	// The sample's figures are in the report: no Ingest can follow.
+	r.freeKeys()
 	files := r.buf.Files()
 	r.m.log.Info("run sealed",
 		"venn.run_id", r.id,

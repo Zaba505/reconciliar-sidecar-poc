@@ -1,11 +1,15 @@
 package run
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
+	"math"
+	"math/bits"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -114,7 +118,119 @@ func shapeOf(streams ...[]oracle.Record) *vennv1.DataShape {
 			last[r.Side], seen[r.Side] = r.Key, true
 		}
 	}
+	keysOf(d, slices.Concat(streams...))
 	return d
+}
+
+// directKey is what keysOf counts of one key.
+type directKey struct {
+	hash    uint64
+	key     string
+	records [2]uint64
+	values  [2]uint64
+	match   uint64 // the size of its Match, measured as proto does
+}
+
+// sampleOf returns the bottom-k sample of recs, counted directly: their
+// SampleKeys distinct non-empty keys of the smallest hashes, two keys of a
+// hash in byte order, each with every one of its records, and how many
+// distinct non-empty keys there are.
+func sampleOf(recs []oracle.Record) ([]directKey, int) {
+	byKey := map[string]*directKey{}
+	match := map[string]*vennv1.Match{}
+	for _, r := range recs {
+		if len(r.Key) == 0 {
+			continue
+		}
+		k := byKey[string(r.Key)]
+		if k == nil {
+			k = &directKey{hash: record.Hash(r.Key), key: string(r.Key)}
+			byKey[string(r.Key)] = k
+			match[k.key] = &vennv1.Match{Key: r.Key}
+		}
+		k.records[r.Side]++
+		k.values[r.Side] += uint64(len(r.Value))
+		if r.Side == oracle.Left {
+			match[k.key].Left = append(match[k.key].Left, r.Value)
+		} else {
+			match[k.key].Right = append(match[k.key].Right, r.Value)
+		}
+	}
+	all := make([]directKey, 0, len(byKey))
+	for _, k := range byKey {
+		if k.records[0] > 0 && k.records[1] > 0 {
+			k.match = uint64(proto.Size(match[k.key]))
+		}
+		all = append(all, *k)
+	}
+	slices.SortFunc(all, func(a, b directKey) int {
+		if c := cmp.Compare(a.hash, b.hash); c != 0 {
+			return c
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	return all[:min(len(all), measure.SampleKeys)], len(all)
+}
+
+// keysOf sets d's figures from the key sample and the hash ranges, counted
+// directly from recs, every record of the run: the distinct keys of each
+// region, estimated as the bottom-k estimator does past SampleKeys; records
+// per key; and the partition skew, each partition's bytes summed record by
+// record from the top bits of its hash.
+func keysOf(d *vennv1.DataShape, recs []oracle.Record) {
+	sample, distinct := sampleOf(recs)
+	var regions [3]uint64
+	var records [2]uint64
+	var keys [2]int
+	sides := [2]*vennv1.SideShape{d.Left, d.Right}
+	for _, k := range sample {
+		switch {
+		case k.records[1] == 0:
+			regions[0]++
+		case k.records[0] == 0:
+			regions[1]++
+		default:
+			regions[2]++
+		}
+		for s, n := range k.records {
+			if n > 0 {
+				records[s] += n
+				keys[s]++
+				sides[s].RecordsPerKeyMax = max(sides[s].RecordsPerKeyMax, n)
+			}
+		}
+	}
+	for s := range sides {
+		if keys[s] > 0 {
+			sides[s].RecordsPerKeyMean = float64(records[s]) / float64(keys[s])
+		}
+	}
+	if distinct > measure.SampleKeys {
+		u := (float64(sample[len(sample)-1].hash) + 1) / (1 << 64)
+		scale := float64(measure.SampleKeys-1) / u / float64(len(sample))
+		for i := range regions {
+			regions[i] = uint64(math.Round(float64(regions[i]) * scale))
+		}
+	}
+	d.KeysLeftOnly, d.KeysRightOnly, d.KeysBoth = regions[0], regions[1], regions[2]
+
+	for s := range sides {
+		for _, p := range measure.Partitions {
+			parts := make([]uint64, p)
+			var total uint64
+			for _, r := range recs {
+				if int(r.Side) == s {
+					n := uint64(len(r.Key) + len(r.Value))
+					parts[record.Hash(r.Key)>>(64-bits.Len(uint(p))+1)] += n
+					total += n
+				}
+			}
+			if total == 0 {
+				break
+			}
+			sides[s].PartitionSkew = append(sides[s].PartitionSkew, float64(slices.Max(parts))*float64(p)/float64(total))
+		}
+	}
 }
 
 // overlapOf returns the share of msgs's bytes, sent one after another, that
@@ -365,7 +481,11 @@ func histogram(t *testing.T, tel *humustest.Telemetry, name string) []metricdata
 				out = append(out, h.DataPoints...)
 			case metricdata.Histogram[int64]:
 				for _, p := range h.DataPoints {
-					out = append(out, metricdata.HistogramDataPoint[float64]{Attributes: p.Attributes, Count: p.Count, Sum: float64(p.Sum)})
+					fp := metricdata.HistogramDataPoint[float64]{Attributes: p.Attributes, Count: p.Count, Sum: float64(p.Sum)}
+					if v, ok := p.Max.Value(); ok {
+						fp.Max = metricdata.NewExtrema(float64(v))
+					}
+					out = append(out, fp)
 				}
 			default:
 				t.Fatalf("%s is a %T, want a histogram", name, m.Data)
@@ -495,8 +615,8 @@ func TestReport_Seal_of_a_run_that_spilled(t *testing.T) {
 	}
 	// The codec the run files are written with: a budget too small for
 	// testCodec writes them without one.
-	codec := spill.FormatFor(testCodec, 256<<10).Codec.String()
-	if got := report.GetSidecar(); got.GetMemoryBudgetBytes() != 256<<10 || got.GetMaxRuns() != 3 || got.GetSpillCodec() != codec {
+	codec := spill.FormatFor(testCodec, e.pool.Limit()).Codec.String()
+	if got := report.GetSidecar(); got.GetMemoryBudgetBytes() != uint64(e.pool.Limit()) || got.GetMaxRuns() != 3 || got.GetSpillCodec() != codec {
 		t.Errorf("sidecar %v, want newEnv's settings and the %s codec", got, codec)
 	}
 }

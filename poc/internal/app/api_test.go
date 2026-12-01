@@ -24,7 +24,9 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	vennv1 "poc/gen/venn/v1"
+	"poc/internal/measure"
 	"poc/internal/oracle"
+	"poc/internal/record"
 )
 
 // testApp is the App running in-process on a humustest Host, inside the
@@ -268,6 +270,7 @@ func TestAPI_lifecycle(t *testing.T) {
 				}
 			}
 		}
+		keyShape(t, shape, records)
 		// The sidecar's settings: the budget is 70% of the cgroup's limit.
 		sidecar := &vennv1.Sidecar{
 			Id:                "venn-0",
@@ -591,11 +594,13 @@ func TestAPI_DeleteRun_aborts_streams(t *testing.T) {
 
 func TestAPI_memory_exhausted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := startApp(t, map[string]string{"VENN_MEMORY_LIMIT_BYTES": "64KiB"})
+		// Room for a run's key sample and a stream's counters, about 105
+		// KiB, and a little more.
+		a := startApp(t, map[string]string{"VENN_MEMORY_LIMIT_BYTES": "256KiB"})
 		defer a.stop(t)
 		ctx := t.Context()
 		id := a.create(t)
-		err := a.ingest(ctx, batch(id, oracle.Left, oracle.Record{Key: []byte("k"), Value: make([]byte, 100<<10)}))
+		err := a.ingest(ctx, batch(id, oracle.Left, oracle.Record{Key: []byte("k"), Value: make([]byte, 300<<10)}))
 		wantErr(t, "Ingest of a message larger than the budget", err, codes.ResourceExhausted, vennv1.ErrorReason_ERROR_REASON_MEMORY_EXHAUSTED)
 		if _, err := a.client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id}); err != nil {
 			t.Errorf("a message rejected before any record must leave the run OPEN: %v", err)
@@ -604,7 +609,7 @@ func TestAPI_memory_exhausted(t *testing.T) {
 		// A record that doesn't fit next to its message, even with every
 		// buffer spilled, fails the stream after a record was accepted.
 		id = a.create(t)
-		big := batch(id, oracle.Left, oracle.Record{Key: []byte("a")}, oracle.Record{Key: []byte("b"), Value: make([]byte, 32<<10)})
+		big := batch(id, oracle.Left, oracle.Record{Key: []byte("a")}, oracle.Record{Key: []byte("b"), Value: make([]byte, 96<<10)})
 		err = a.ingest(ctx, big)
 		wantErr(t, "Ingest past the budget", err, codes.ResourceExhausted, vennv1.ErrorReason_ERROR_REASON_MEMORY_EXHAUSTED)
 		_, err = a.client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
@@ -630,7 +635,7 @@ func spillFiles(t *testing.T, dir string) int {
 
 func TestAPI_ingest_past_the_budget_spills(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := startApp(t, map[string]string{"VENN_MEMORY_LIMIT_BYTES": "128KiB", "VENN_OUTPUT_BATCH_BYTES": "4KiB", "VENN_JOIN_PARALLELISM": "1"})
+		a := startApp(t, map[string]string{"VENN_MEMORY_LIMIT_BYTES": "256KiB", "VENN_OUTPUT_BATCH_BYTES": "4KiB", "VENN_JOIN_PARALLELISM": "1"})
 		defer a.stop(t)
 		ctx := t.Context()
 		id := a.create(t)
@@ -639,7 +644,7 @@ func TestAPI_ingest_past_the_budget_spills(t *testing.T) {
 			records = append(records, oracle.Record{Side: oracle.Side(i / 10 % 2), Key: fmt.Appendf(nil, "%d", i%60), Value: make([]byte, 2<<10)})
 		}
 		if err := a.ingest(ctx, batches(id, records, 4)...); err != nil {
-			t.Fatalf("Ingest of 400 KiB with a 128 KiB budget: %v", err)
+			t.Fatalf("Ingest of 400 KiB with a 256 KiB budget: %v", err)
 		}
 		if n := spillFiles(t, a.runDir(id)); n == 0 {
 			t.Fatal("no spill files after ingesting past the budget")
@@ -665,7 +670,7 @@ func TestAPI_ingest_past_the_budget_spills(t *testing.T) {
 
 func TestAPI_disk_exhausted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := startApp(t, map[string]string{"VENN_MEMORY_LIMIT_BYTES": "64KiB", "VENN_DISK_LIMIT_BYTES": "128KiB"})
+		a := startApp(t, map[string]string{"VENN_MEMORY_LIMIT_BYTES": "256KiB", "VENN_DISK_LIMIT_BYTES": "128KiB"})
 		defer a.stop(t)
 		ctx := t.Context()
 		id := a.create(t)
@@ -806,4 +811,70 @@ func TestAPI_reports_read_back_from_the_log(t *testing.T) {
 			}
 		}
 	})
+}
+
+// keyShape sets shape's figures of the key sample and the hash ranges,
+// counted directly from records: fewer distinct keys than the sample holds,
+// so the sample's figures are exact.
+func keyShape(t *testing.T, shape *vennv1.DataShape, records []oracle.Record) {
+	t.Helper()
+	type counts struct{ records [2]uint64 }
+	keys := map[string]*counts{}
+	sides := [2]*vennv1.SideShape{shape.Left, shape.Right}
+	var parts [2][1024]uint64
+	for _, r := range records {
+		parts[r.Side][record.Hash(r.Key)>>54] += uint64(len(r.Key) + len(r.Value))
+		if len(r.Key) == 0 {
+			continue
+		}
+		if keys[string(r.Key)] == nil {
+			keys[string(r.Key)] = &counts{}
+		}
+		keys[string(r.Key)].records[r.Side]++
+	}
+	if len(keys) > measure.SampleKeys {
+		t.Fatalf("%d distinct keys: more than the sample holds", len(keys))
+	}
+	var total [2]uint64
+	var on [2]int
+	for _, c := range keys {
+		switch {
+		case c.records[1] == 0:
+			shape.KeysLeftOnly++
+		case c.records[0] == 0:
+			shape.KeysRightOnly++
+		default:
+			shape.KeysBoth++
+		}
+		for s, n := range c.records {
+			if n > 0 {
+				total[s] += n
+				on[s]++
+				sides[s].RecordsPerKeyMax = max(sides[s].RecordsPerKeyMax, n)
+			}
+		}
+	}
+	for s, ss := range sides {
+		if on[s] > 0 {
+			ss.RecordsPerKeyMean = float64(total[s]) / float64(on[s])
+		}
+		var bytes uint64
+		for _, n := range parts[s] {
+			bytes += n
+		}
+		if bytes == 0 {
+			continue
+		}
+		for _, p := range measure.Partitions {
+			var most uint64
+			for i := range p {
+				var n uint64
+				for _, b := range parts[s][i*1024/p : (i+1)*1024/p] {
+					n += b
+				}
+				most = max(most, n)
+			}
+			ss.PartitionSkew = append(ss.PartitionSkew, float64(most)*float64(p)/float64(bytes))
+		}
+	}
 }

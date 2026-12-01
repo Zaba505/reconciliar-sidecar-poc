@@ -26,6 +26,7 @@ import (
 
 	vennv1 "poc/gen/venn/v1"
 	"poc/internal/join"
+	"poc/internal/measure"
 	"poc/internal/mem"
 	"poc/internal/oracle"
 	"poc/internal/record"
@@ -345,7 +346,9 @@ func TestRun_DISK_EXHAUSTED_at_Seal_leaves_the_run_OPEN(t *testing.T) {
 }
 
 func TestRun_DISK_EXHAUSTED_during_a_Classify_leaves_the_run_SEALED(t *testing.T) {
-	e := newEnvWithDisk(t, 64<<10, 1)
+	// Room for the other run's key sample too, which it holds until it is
+	// sealed.
+	e := newEnvWithDisk(t, 64<<10+measure.KeysBytes, 1)
 	e.m.cfg.JoinParallelism = 1
 	otherID, other := e.create(t)
 	msgs, _ := messages(randomRecords(rand.New(rand.NewPCG(5, 5)), 100, 50, 200), 10)
@@ -393,7 +396,8 @@ func TestRun_DISK_EXHAUSTED_during_a_Classify_leaves_the_run_SEALED(t *testing.T
 // TestRun_concurrent_runs_spill_one_another ingests and seals three runs
 // at once, and then joins them one at a time.
 func TestRun_concurrent_runs_spill_one_another(t *testing.T) {
-	e := newEnv(t, 512<<10)
+	// newEnv makes room for one run's data shape: this test has three.
+	e := newEnv(t, 512<<10+2*shapeBytes)
 	type sealed struct {
 		id      string
 		r       *Run
@@ -692,7 +696,8 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 		msgs, _ := messages(records, rapid.IntRange(1, 60).Draw(rt, "per message"))
 		streams := rapid.IntRange(1, 3).Draw(rt, "streams")
 		limit := rapid.Int64Range(128<<10, 512<<10).Draw(rt, "budget")
-		pool := mem.NewPool(limit)
+		// On top of the budget, what the data shape takes.
+		pool := mem.NewPool(limit + measure.KeysBytes + int64(streams)*streamBytes)
 		disk := spill.NewDisk(h.FS(), 1<<30)
 		m, err := NewManager(h.FS(), pool, disk, Config{
 			DataDir:          h.Path(fmt.Sprintf("data/%d", examples)),
@@ -723,7 +728,7 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 			rt.Fatalf("sealed %d records, ingested %d", got, len(records))
 		}
 		want := oracle.Classify(records)
-		maxMatch := join.MaxMatch(limit, r.joinOptions(join.Filter{}, [2]uint64{}))
+		maxMatch := join.MaxMatch(pool.Limit(), r.joinOptions(join.Filter{}, [2]uint64{}))
 		got, err := classifyRun(r)
 		if hk := firstHotKey(want, maxMatch); hk != nil {
 			hot++
