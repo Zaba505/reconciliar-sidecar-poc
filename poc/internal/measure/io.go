@@ -45,16 +45,20 @@ type phaseIO struct {
 }
 
 func (p phaseIO) AddIO(c *spill.IO)          { p.r.addIO(p.phase, c) }
+func (p phaseIO) AddTime(t *Time)            { p.r.addTime(p.phase, t) }
 func (p phaseIO) Spilled(trigger, by string) { p.r.spilled(p.phase, trigger, by) }
 func (p phaseIO) Caused()                    { p.r.caused(p.phase) }
 
-// addIO records c in the IO metrics of phase, and adds it to the run's.
+// addIO records c in the IO metrics of phase, and adds it to the run's,
+// and to venn.time what it adds.
 func (r *Recorder) addIO(phase int, c *spill.IO) {
 	m := metricsIO(c)
 	r.inst.RecordIO(context.Background(), r.attrs, phaseNames[phase], &m)
 	r.mu.Lock()
 	r.io[phase].Merge(c)
+	add := r.timeAdded(phase)
 	r.mu.Unlock()
+	r.inst.AddTime(context.Background(), r.attrs, phaseNames[phase], &add)
 }
 
 // metricsIO returns c as the metrics record it.
@@ -84,14 +88,15 @@ func (r *Recorder) ReadStreams(ctx context.Context, phase string, streams int) {
 	r.inst.ReadStreams(ctx, r.attrs, phase, streams)
 }
 
-// ClassifyIO counts the calls one Classify makes to the run's files, and
-// the spills of the run while it runs, and those of other runs its
-// reservations make. They are the run's too, in phase classify. It is a
-// Sink.
+// ClassifyIO counts the calls one Classify makes to the run's files, the
+// spills of the run while it runs, and those of other runs its reservations
+// make, and where its time went. They are the run's too, in phase classify.
+// It is a Sink.
 type ClassifyIO struct {
 	r              *Recorder
 	mu             sync.Mutex
 	io             spill.IO
+	time           Time
 	spills, caused uint32
 }
 
@@ -102,6 +107,13 @@ func (c *ClassifyIO) AddIO(x *spill.IO) {
 	c.r.addIO(classify, x)
 	c.mu.Lock()
 	c.io.Merge(x)
+	c.mu.Unlock()
+}
+
+func (c *ClassifyIO) AddTime(t *Time) {
+	c.r.addTime(classify, t)
+	c.mu.Lock()
+	c.time.Merge(t)
 	c.mu.Unlock()
 }
 
@@ -134,12 +146,21 @@ func (c *ClassifyIO) Totals() spill.IO {
 	return c.io
 }
 
-// usage returns the Usage of a phase of wall time whose calls did c: its
-// reads and writes, if it made any, and the files it created; its spills,
-// and those of other runs it caused; and its footprint.
-func usage(wall time.Duration, c *spill.IO, spills, caused uint32, fp Footprint) *vennv1.Usage {
+// Time returns where the Classify's time went so far, but for its calls'.
+func (c *ClassifyIO) Time() Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.time
+}
+
+// usage returns the Usage of a phase of wall time whose calls did c, and
+// whose goroutines' time went as t says: its seconds by activity; its reads
+// and writes, if it made any, and the files it created; its spills, and
+// those of other runs it caused; and its footprint.
+func usage(wall time.Duration, c *spill.IO, t *Time, spills, caused uint32, fp Footprint) *vennv1.Usage {
 	u := &vennv1.Usage{
 		WallSeconds:     wall.Seconds(),
+		Seconds:         seconds(Times(t, c)),
 		Spills:          spills,
 		SpillsCaused:    caused,
 		MemoryPeakBytes: uint64(max(fp.MemoryPeak, 0)),

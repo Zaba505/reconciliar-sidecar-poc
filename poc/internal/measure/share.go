@@ -94,10 +94,13 @@ type Account struct {
 	MemorySeconds        float64
 }
 
-// Sink is where a phase's calls to the run's files, and its spills, are
-// counted.
+// Sink is where a phase's calls to the run's files, its spills, and where
+// its time went are counted.
 type Sink interface {
 	spill.IOSink
+	// AddTime adds t, the time of a stream, spill, Seal or join task of the
+	// run, once it is done.
+	AddTime(t *Time)
 	// Spilled counts a spill of the run, which trigger made, one of
 	// metrics' Trigger constants, at a reservation of a run of algorithm
 	// by, empty if no run's.

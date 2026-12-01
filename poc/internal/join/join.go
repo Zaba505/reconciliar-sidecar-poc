@@ -35,6 +35,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/z5labs/humus"
 
@@ -150,6 +151,14 @@ type Options struct {
 	// ReadStreams, if not nil, is told once Run has planned its workers
 	// the files it reads at once: its files times its workers.
 	ReadStreams func(ctx context.Context, streams int)
+	// Time, if not nil, is told where Run's goroutines spent their time:
+	// at the end of each task, after IO is told its counts, the task's span
+	// on its worker and the part of it the worker waited for its batches to
+	// be sent; and as Run returns, the span of Run's own goroutine, less
+	// the time it spent sending the workers' batches, which they count as
+	// their wait. Each worker calls it on its own goroutine, so it must be
+	// safe for concurrent use.
+	Time func(span, send time.Duration)
 }
 
 // Limit is what kept a Join's workers below the parallelism it wanted: the
@@ -330,6 +339,11 @@ func readBufferOf(limit, free int64, workers, files int, dec, maxMatch, batch in
 // that of the first of them in the plan, so it doesn't depend on which
 // worker got there first.
 func Run(ctx context.Context, pool mem.Reserver, fsys humus.FS, buf *buffer.Buffer, opts Options, send func(*vennv1.ClassifyResponse) error) (Stats, error) {
+	begun := time.Now()
+	var sending time.Duration // in the send loop, while the workers ran
+	if opts.Time != nil {
+		defer func() { opts.Time(time.Since(begun)-sending, 0) }()
+	}
 	batch := opts.OutputBatchBytes
 	maxMatch := MaxMatch(pool.Limit(), opts)
 	want := maxWorkers(pool.Limit(), max(opts.Parallelism, 1), maxMatch, batch)
@@ -492,11 +506,15 @@ func Run(ctx context.Context, pool mem.Reserver, fsys humus.FS, buf *buffer.Buff
 					return
 				}
 				w.ctx, w.e.ctx = tctx, tctx
+				start := time.Now()
 				err := w.run(tasks[t])
 				if err != nil && tctx.Err() != nil {
 					err = context.Cause(tctx)
 				}
 				w.io.Flush(opts.IO)
+				if waited := w.e.takeWaited(); opts.Time != nil {
+					opts.Time(time.Since(start), waited)
+				}
 				if n := w.e.takeSent(); n > 0 && opts.Sent != nil {
 					opts.Sent(ctx, n)
 				}
@@ -517,6 +535,7 @@ func Run(ctx context.Context, pool mem.Reserver, fsys humus.FS, buf *buffer.Buff
 	// send every batch fails the same way, and the workers stop. Once ctx
 	// is done nothing more is sent, though a worker had a batch queued.
 	var sendErr error
+	loop := time.Now()
 	for r := range sends {
 		if sendErr == nil && ctx.Err() != nil {
 			sendErr = context.Cause(ctx)
@@ -526,6 +545,7 @@ func Run(ctx context.Context, pool mem.Reserver, fsys humus.FS, buf *buffer.Buff
 		}
 		r.sent <- sendErr
 	}
+	sending = time.Since(loop)
 
 	var counts [2]uint64
 	for _, w := range ws {

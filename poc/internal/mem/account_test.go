@@ -14,11 +14,14 @@ type owned struct {
 	a    *Account
 	size int64
 	by   []*Account
+	// delay is how long a spill takes.
+	delay time.Duration
 }
 
 func (o *owned) SpillSize() int64 { return o.size }
 
 func (o *owned) Spill(by *Account) error {
+	time.Sleep(o.delay)
 	o.by = append(o.by, by)
 	o.a.Release(o.size)
 	o.size = 0
@@ -176,6 +179,43 @@ func TestAccount_spills_know_whose_reservation_made_them(t *testing.T) {
 	if n := len(x.by); n != 2 || x.by[1] != nil {
 		t.Errorf("x spilled for %v, want last for no Account", x.by)
 	}
+}
+
+// TestAccount_a_wait_leaves_out_spilling_its_own_run times reservations in
+// a bubble, whose clock moves only when every goroutine waits, where each
+// spill takes a known time. A reservation that spills another run waits for
+// that spill. One that spills its own run does the run's own work, which
+// the run's spill counts, and doesn't wait.
+func TestAccount_a_wait_leaves_out_spilling_its_own_run(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPool(1000)
+		x, y := newOwned(t, p, 600), newOwned(t, p, 300)
+		x.delay, y.delay = 3*time.Second, 5*time.Second
+		p.SetSource(func() []Spillable { return []Spillable{x, y} })
+
+		// x is the largest: y's reservation spills it, and waits 3 s.
+		if err := y.a.Reserve(200); err != nil {
+			t.Fatal(err)
+		}
+		if w := y.a.Waits(); w[WaitOther] != (Waits{N: 1, Time: 3 * time.Second}) || w[WaitOwn] != (Waits{}) {
+			t.Errorf("y's waits %+v, want one of 3 s on x's spill", w)
+		}
+
+		// Now y is the largest: its own reservation spills it, which takes
+		// 5 s of y's own work, and no wait.
+		if err := y.a.Reserve(400); err != nil {
+			t.Fatal(err)
+		}
+		if err := y.a.Reserve(200); err != nil {
+			t.Fatal(err)
+		}
+		if len(y.by) != 1 {
+			t.Fatalf("y spilled %d times, want once", len(y.by))
+		}
+		if w := y.a.Waits(); w[WaitOwn] != (Waits{N: 1}) || w[WaitOther].Time != 3*time.Second {
+			t.Errorf("y's waits %+v, want one on its own spill that took no time of waiting, and the 3 s on x's", w)
+		}
+	})
 }
 
 func TestAccount_FreeAlone_leaves_out_other_Accounts(t *testing.T) {
