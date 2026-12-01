@@ -389,7 +389,10 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 	sched := newSchedule(ctx, len(tasks))
 	ws := make([]*worker, workers)
 	var wg sync.WaitGroup
-	drop := dropRecord.Swap(false)
+	// The record left out is the first any worker meets, so that it is
+	// left out whichever worker takes which task.
+	drop := new(atomic.Bool)
+	drop.Store(dropRecord.Swap(false))
 	for i := range ws {
 		w := &worker{
 			pool:     pool,
@@ -400,8 +403,8 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 			e:        newEmitter(pool, opts.Filter, batch, sends, batch),
 			save:     make([]int64, fan),
 			dec:      spill.NewDecoder(files),
+			drop:     drop,
 		}
-		w.drop.Store(drop && i == 0)
 		reserved -= batch // the emitter's to release
 		srcs := make([]merge.Source, fan)
 		if len(files) > 0 {
@@ -542,9 +545,9 @@ type worker struct {
 	e        *emitter
 	f        Filter
 	maxMatch int64
-	save     []int64 // the sources' positions, for a rewind
-	extra    int64   // reserved for read buffers that grew
-	drop     atomic.Bool
+	save     []int64      // the sources' positions, for a rewind
+	extra    int64        // reserved for read buffers that grew
+	drop     *atomic.Bool // shared by the Join's workers
 
 	// A key with more left records than a Match may hold, and no right
 	// ones, is streamed: its records are left_only results one by one.
@@ -606,8 +609,7 @@ func (w *worker) run(t task) error {
 		head := src.Head()
 		h, _ := record.ParseHeader(head)
 		key := head[h.Len : h.Len+h.KeyLen]
-		if w.drop.Load() {
-			w.drop.Store(false)
+		if w.drop.Load() && w.drop.CompareAndSwap(true, false) {
 			if err := m.Pop(); err != nil {
 				return err
 			}
