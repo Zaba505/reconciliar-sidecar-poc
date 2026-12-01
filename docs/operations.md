@@ -65,6 +65,8 @@ Histograms recorded once per run, at Seal or at the run's end, also carry two at
 - `venn.join.fallback`: `true` if the run fell back to another algorithm. Always `false` for now.
 - `venn.run.budget_ratio`: the run's data, the key and value bytes of both sides, over the memory budget: `under_1`, `1_to_10`, `10_to_100` or `over_100`. Each class includes its lower bound, so a run of exactly the budget is `1_to_10`. Compare runs' costs within one class, since a small run's fixed costs weigh more.
 
+Today both such histograms, `venn.run.data` and `venn.run.duration`, are recorded at the run's end; those recorded at Seal come with the data shape.
+
 A run's **end** is the end of its first Classify that ends `OK`, so that a run counts once however often it is classified. A run deleted without one has no end; `venn.run.ended` still counts it.
 
 ### The sidecar's own
@@ -118,4 +120,4 @@ It goes in three places:
 
 - **`SealRunResponse.report`.** A repeated SealRun of a sealed run returns the same report.
 - **The last `ClassifyResponse`** of every Classify that ends `OK`, not only the first. Workers send their batches concurrently, so the report is a message of its own, sent after every batch, with no results. A Classify that fails sends no report. A client that counts messages should count batches of results instead.
-- **The log.** The "run sealed" and "classify finished" records carry their report as `venn.report`, a JSON object whose keys are the fields' names in `venn.proto`, beside `venn.run_id`, `venn.join.algorithm` and `venn.join.fallback`. Every number of a reported message is there, zero or not, so the names are the same in every record, and the object is the message's JSON form, which `protojson` reads back. A new "run created" record carries `venn.run_id` and `venn.join.algorithm`. The records keep the fields they had before reports.
+- **The log.** The "run sealed" and "classify finished" records carry their report as `venn.report`, a JSON object whose keys are the fields' names in `venn.proto`, beside `venn.run_id`, `venn.join.algorithm` and `venn.join.fallback`. Every scalar of each message the report sets is there, zero or not; a message the report doesn't set, an empty map and an empty list are left out. The object is the message's JSON form, which `protojson` reads back: a count above 2^63 − 1 is written as a decimal string, and a NaN or an infinity as `"NaN"`, `"Infinity"` or `"-Infinity"`, as `protojson` writes them. A new "run created" record carries `venn.run_id` and `venn.join.algorithm`. The records keep the fields they had before reports.

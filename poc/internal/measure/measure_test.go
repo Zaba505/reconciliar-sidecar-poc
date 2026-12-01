@@ -3,6 +3,7 @@ package measure_test
 import (
 	"context"
 	"log/slog"
+	"math"
 	"testing"
 	"time"
 
@@ -152,9 +153,35 @@ func TestLogValue_reads_back(t *testing.T) {
 		}
 	}
 
+	// What a log can't hold as a number goes as protojson writes it: a
+	// uint64 above MaxInt64, which the OpenTelemetry bridge would make a
+	// float, and the floats JSON has no numbers for.
+	odd := &vennv1.ClassifyReport{
+		Results:     &vennv1.ResultTotals{Matches: math.MaxInt64 + 1},
+		Diagnostics: map[string]float64{"nan": math.NaN(), "inf": math.Inf(1), "-inf": math.Inf(-1)},
+	}
+	v := measure.LogValue(odd)
+	var back vennv1.ClassifyReport
+	if err := measure.ReadLogValue(v, &back); err != nil {
+		t.Fatalf("read back %v: %v", odd, err)
+	}
+	if m := back.GetResults().GetMatches(); m != math.MaxInt64+1 {
+		t.Errorf("matches read back %d, want %d", m, uint64(math.MaxInt64+1))
+	}
+	if d := back.GetDiagnostics(); !math.IsNaN(d["nan"]) || !math.IsInf(d["inf"], 1) || !math.IsInf(d["-inf"], -1) {
+		t.Errorf("diagnostics read back %v, want NaN, +Inf and -Inf", d)
+	}
+	for _, a := range v.Group() {
+		if a.Key == "results" {
+			if m := a.Value.Group()[0]; m.Key != "matches" || m.Value.Kind() != slog.KindString {
+				t.Errorf("results' first field %v, want matches as a decimal string", m)
+			}
+		}
+	}
+
 	// Every scalar field of a set message is there, zero or not, named as
 	// in venn.proto; an unset message is not.
-	v := measure.LogValue(&vennv1.ClassifyReport{Usage: &vennv1.Usage{}})
+	v = measure.LogValue(&vennv1.ClassifyReport{Usage: &vennv1.Usage{}})
 	names := map[string]slog.Value{}
 	for _, a := range v.Group() {
 		names[a.Key] = a.Value

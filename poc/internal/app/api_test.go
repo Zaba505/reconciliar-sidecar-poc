@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"github.com/z5labs/humus/humustest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	vennv1 "poc/gen/venn/v1"
@@ -682,6 +684,85 @@ func TestAPI_hot_key(t *testing.T) {
 		again, err := a.client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
 		if err != nil || !proto.Equal(again, sealed) {
 			t.Errorf("SealRun after HOT_KEY: %v, %v; want the run still SEALED with %v", again, err, sealed)
+		}
+	})
+}
+
+// TestAPI_reports_read_back_from_the_log reads the reports back from the
+// records the sidecar writes to stdout, through its own telemetry, as a
+// reader of its logs would.
+func TestAPI_reports_read_back_from_the_log(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		p, exit := humustest.Start(t, initForTest(e.cgroup),
+			humustest.WithApp(humus.WithHost(e.host.Host()), humus.WithTelemetry(Telemetry)),
+			humustest.WithEnv(e.with(map[string]string{"VENN_LISTEN": ":7443", "HOSTNAME": "venn-0"})),
+		)
+		synctest.Wait()
+		a := &testApp{env: e, client: vennv1.NewVennClient(grpcservertest.NewClient(t, e.host, "localhost:7443", e.ca.Pool()))}
+		ctx := t.Context()
+		id := a.create(t)
+		if err := a.ingest(ctx, batches(id, testRecords(600), 50)...); err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := a.client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, classified, err := a.classifyReport(ctx, &vennv1.ClassifyRequest{RunId: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Signal(syscall.SIGTERM)
+		if st := <-exit; st.Code() != 0 {
+			t.Fatalf("exit %d: %v", st.Code(), st.Cause())
+		}
+
+		records := map[string]map[string]any{}
+		dec := json.NewDecoder(strings.NewReader(p.Stdout()))
+		dec.UseNumber()
+		for {
+			var rec struct {
+				Body       string         `json:"body"`
+				Attributes map[string]any `json:"attributes"`
+			}
+			if err := dec.Decode(&rec); errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				t.Fatalf("stdout is not JSON: %v", err)
+			}
+			if rec.Attributes["venn.run_id"] == id.GetValue() {
+				records[rec.Body] = rec.Attributes
+			}
+		}
+		if c := records["run created"]; c == nil || c["venn.join.algorithm"] != "sort_merge" {
+			t.Errorf("run created record %v, want one naming the algorithm", c)
+		}
+		for _, c := range []struct {
+			msg  string
+			got  proto.Message
+			want proto.Message
+		}{
+			{"run sealed", &vennv1.SealReport{}, sealed.GetReport()},
+			{"classify finished", &vennv1.ClassifyReport{}, classified},
+		} {
+			attrs := records[c.msg]
+			if attrs == nil {
+				t.Errorf("no %s record", c.msg)
+				continue
+			}
+			if attrs["venn.join.algorithm"] != "sort_merge" || attrs["venn.join.fallback"] != false {
+				t.Errorf("%s: %v, want the algorithm and venn.join.fallback false", c.msg, attrs)
+			}
+			b, err := json.Marshal(attrs["venn.report"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := protojson.Unmarshal(b, c.got); err != nil {
+				t.Errorf("%s: read venn.report %s: %v", c.msg, b, err)
+			} else if !proto.Equal(c.got, c.want) {
+				t.Errorf("%s: venn.report read back %v, want %v", c.msg, c.got, c.want)
+			}
 		}
 	})
 }

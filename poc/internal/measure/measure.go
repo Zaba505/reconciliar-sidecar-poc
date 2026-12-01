@@ -103,8 +103,11 @@ func (r *Recorder) StreamEnded() {
 func (r *Recorder) Sealed(sides [2]Side, wall time.Duration) *vennv1.SealReport {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Seal waits for every open stream to end, so the last end follows
+	// the first message; the clamp keeps a negative time out of the
+	// histogram if that ever changes.
 	if !r.ingestStart.IsZero() {
-		r.ingest = r.ingestEnd.Sub(r.ingestStart)
+		r.ingest = max(r.ingestEnd.Sub(r.ingestStart), 0)
 	}
 	r.seal = wall
 	r.data = sides[record.Left].Bytes() + sides[record.Right].Bytes()
@@ -160,6 +163,6 @@ func (r *Recorder) final(data uint64) metrics.Final {
 	return metrics.Final{
 		Run:         r.attrs,
 		Fallback:    false,
-		BudgetRatio: metrics.BudgetRatio(data, int64(min(r.sidecar.GetMemoryBudgetBytes(), 1<<63-1))),
+		BudgetRatio: metrics.BudgetRatio(data, r.sidecar.GetMemoryBudgetBytes()),
 	}
 }

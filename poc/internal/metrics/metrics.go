@@ -7,7 +7,9 @@
 // make a series per run. Every metric about a run carries the run's
 // attributes, venn.join.algorithm and venn.workload. Histograms recorded
 // once per run, at Seal or at the run's end, also carry venn.join.fallback
-// and venn.run.budget_ratio, which are final by then.
+// and venn.run.budget_ratio, which are final by then. Today every such
+// histogram is recorded at the run's end; those of Seal come with the data
+// shape.
 package metrics
 
 import (
@@ -66,8 +68,8 @@ func (f Final) attrs(extra ...attribute.KeyValue) metric.MeasurementOption {
 // BudgetRatio returns venn.run.budget_ratio: a run's data, the key and
 // value bytes of both sides, over the memory budget, as under_1, 1_to_10,
 // 10_to_100 or over_100. Each class includes its lower bound.
-func BudgetRatio(data uint64, budget int64) string {
-	b := uint64(max(budget, 1))
+func BudgetRatio(data, budget uint64) string {
+	b := max(budget, 1)
 	switch {
 	case data < b:
 		return "under_1"
