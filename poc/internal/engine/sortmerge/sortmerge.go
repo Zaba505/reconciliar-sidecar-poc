@@ -47,6 +47,11 @@ func (Algorithm) Name() string { return Name }
 // so it only rejects a settings message carrying a field the sidecar
 // doesn't know.
 func (Algorithm) Resolve(settings *vennv1.JoinAlgorithm) (*vennv1.JoinAlgorithm, error) {
+	// A member of the oneof this sidecar doesn't have arrives as an unknown
+	// field of JoinAlgorithm, with no member set.
+	if err := engine.CheckUnknown("join_algorithm", settings); err != nil {
+		return nil, err
+	}
 	if _, ok := settings.GetAlgorithm().(*vennv1.JoinAlgorithm_SortMerge); !ok {
 		return nil, &engine.SettingError{Algorithm: Name, Field: "algorithm", Reason: "is not sort_merge"}
 	}
@@ -58,6 +63,10 @@ func (Algorithm) Resolve(settings *vennv1.JoinAlgorithm) (*vennv1.JoinAlgorithm,
 	}
 	return Defaults(), nil
 }
+
+// BlockSize returns the size of sort_merge's blocks under a budget of limit
+// bytes, which the sidecar's spill write buffer is sized to.
+func BlockSize(limit int64) int { return buffer.BlockSize(limit) }
 
 // Defaults returns sort_merge with its default settings.
 func Defaults() *vennv1.JoinAlgorithm {
@@ -126,9 +135,7 @@ func (s *Store) write(bytes int64, m *merge.Merger, c engine.Spill, queue *time.
 	}
 	var f *spill.File
 	var err error
-	*queue += s.env.Spill.Write(s.env.Dir.FS(), s.env.Dir.Next(), func(w *spill.Writer, cerr error) {
-		start := time.Now()
-		defer func() { s.spillNanos.Add(int64(time.Since(start))) }()
+	queued, held := s.env.Spill.Write(s.env.Dir.FS(), s.env.Dir.Next(), func(w *spill.Writer, cerr error) {
 		if cerr != nil {
 			err = cerr
 			return
@@ -140,6 +147,8 @@ func (s *Store) write(bytes int64, m *merge.Merger, c engine.Spill, queue *time.
 		}
 		f, err = w.Finish()
 	})
+	*queue += queued
+	s.spillNanos.Add(int64(held))
 	if err != nil {
 		disk.Release(most)
 		return nil, err
@@ -225,14 +234,14 @@ func (s *Store) seal(ctx context.Context) (join.MergeStats, error) {
 		return join.MergeStats{}, context.Cause(ctx)
 	}
 	sink := s.env.Recorder.IO(metrics.PhaseSeal)
-	opts := s.options(engine.Filter{}, [2]uint64{})
+	opts := s.JoinOptions(engine.Filter{}, [2]uint64{})
 	opts.IO = sink
 	return join.Compact(ctx, s.env.Memory, s.env.Dir.FS(), s.buf, runFiles{s, sink}, opts)
 }
 
-// options returns the options of the join of a Classify of the run, or of
-// a merge.
-func (s *Store) options(filter engine.Filter, totals [2]uint64) join.Options {
+// JoinOptions returns the options of the join of a Classify of the run, or
+// of a merge, from the sidecar's settings.
+func (s *Store) JoinOptions(filter engine.Filter, totals [2]uint64) join.Options {
 	set := s.env.Settings()
 	return join.Options{
 		Filter:           filter,
@@ -312,7 +321,7 @@ func (j *sortJoin) Sealed() engine.Sealed            { return j.sealed }
 func (j *sortJoin) Classify(ctx context.Context, o engine.Options, send func(*vennv1.ClassifyResponse) error) (engine.Stats, error) {
 	s := j.s
 	rec := s.env.Recorder
-	opts := s.options(o.Filter, o.Totals)
+	opts := s.JoinOptions(o.Filter, o.Totals)
 	opts.Workers = rec.Workers
 	opts.Planned = func(ctx context.Context, workers int, limit join.Limit, granted float64) {
 		rec.SortMerge().JoinPlanned(ctx, workers, string(limit))

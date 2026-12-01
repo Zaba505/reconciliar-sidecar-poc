@@ -9,7 +9,6 @@ import (
 
 	"github.com/z5labs/humus"
 
-	"poc/internal/buffer"
 	"poc/internal/measure"
 	"poc/internal/mem"
 	"poc/internal/spill"
@@ -115,10 +114,15 @@ func (d *Dir) Release() { d.mu.RUnlock() }
 func (d *Dir) Add(n int64) { d.bytes.Add(n) }
 
 // Remove removes the directory and every file in it, once no file is being
-// written, and releases the bytes they took.
-func (d *Dir) Remove() error {
+// written, and releases the bytes they took. It calls free, if not nil,
+// first, once no file is being written: what frees the run's memory, which
+// a Seal's merge in progress may still be replacing files in.
+func (d *Dir) Remove(free func()) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if free != nil {
+		free()
+	}
 	if err := d.fs.RemoveAll(d.path); err != nil {
 		return fmt.Errorf("remove run directory: %w", err)
 	}
@@ -141,10 +145,11 @@ type SpillBuffer struct {
 }
 
 // NewSpillBuffer reserves from pool, and returns, the write buffer of
-// spills encoded with codec. It fails if pool can't hold it, with its
+// spills encoded with codec, of size bytes rounded down to spill.Align: the
+// size of the blocks spills write. It fails if pool can't hold it, with its
 // encoder or its codec trial.
-func NewSpillBuffer(pool *mem.Pool, codec spill.Codec) (*SpillBuffer, error) {
-	size := buffer.BlockSize(pool.Limit()) &^ (spill.Align - 1)
+func NewSpillBuffer(pool *mem.Pool, codec spill.Codec, size int) (*SpillBuffer, error) {
+	size &^= spill.Align - 1
 	format := spill.FormatFor(codec, pool.Limit())
 	reserved := int64(size) + spill.Align + format.EncoderBytes()
 	trial := codec == spill.None
@@ -181,16 +186,18 @@ func (b *SpillBuffer) Unlock() { b.mu.Unlock() }
 
 // Write creates the file at path through the buffer, holding it until
 // write returns, and tries the file's blocks with the codec trial, if
-// there is one. It returns how long it waited for the buffer.
-func (b *SpillBuffer) Write(fs humus.FS, path string, write func(w *spill.Writer, err error)) time.Duration {
+// there is one. It returns how long it waited for the buffer, and how long
+// it held it: the file's creation and write.
+func (b *SpillBuffer) Write(fs humus.FS, path string, write func(w *spill.Writer, err error)) (queued, held time.Duration) {
 	waiting := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	queued := time.Since(waiting)
+	start := time.Now()
+	queued = start.Sub(waiting)
 	w, err := spill.Create(fs, path, b.buf, b.enc)
 	if err == nil && b.trial != nil {
 		w.Try(b.trial)
 	}
 	write(w, err)
-	return queued
+	return queued, time.Since(start)
 }

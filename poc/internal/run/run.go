@@ -134,7 +134,7 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 	if err != nil {
 		return nil, err
 	}
-	wb, err := engine.NewSpillBuffer(pool, cfg.SpillCodec)
+	wb, err := engine.NewSpillBuffer(pool, cfg.SpillCodec, sortmerge.BlockSize(pool.Limit()))
 	if err != nil {
 		return nil, err
 	}
@@ -445,14 +445,15 @@ func (r *Run) remove() error {
 	r.freeKeys()
 	r.mu.Unlock()
 
-	// A Classify still reads the run's memory until it sees the abort, so
-	// it frees it when it ends. Otherwise the pool would credit memory the
-	// Classify still holds.
+	// Once no file of the run is being written: a Seal's merge in progress
+	// still replaces the Store's files until it ends. A Classify still reads
+	// the run's memory until it sees the abort, so it frees it when it ends.
+	// Otherwise the pool would credit memory the Classify still holds.
+	var free func()
 	if !classifying {
-		r.store.Free()
+		free = r.store.Free
 	}
-	// Once no file of the run is being written.
-	return r.dir.Remove()
+	return r.dir.Remove(free)
 }
 
 // ended counts the run's end in venn.run.ended, once it is deleted and no
