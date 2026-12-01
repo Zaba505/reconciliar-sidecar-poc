@@ -28,7 +28,7 @@ The test data comes from `e2e/gen`, which marshals realistic records as protobuf
 ```
 docs/              documentation
   PROPOSAL.md        design proposal (§ references point here)
-  proposal/v2/       draft of v2: join algorithms, metrics, random assignment
+  proposal/v2/       draft of v2: join algorithms, their settings, measurements
   PLAN.md            implementation plan for this POC
   POC-RESULTS.md     full measurement report
 proto/             venn.v1 API (shared with the proposal)
