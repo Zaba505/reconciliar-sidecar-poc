@@ -22,7 +22,7 @@ import (
 	"log/slog"
 	"maps"
 	"path/filepath"
-	"runtime/metrics"
+	rtmetrics "runtime/metrics"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -36,6 +36,7 @@ import (
 	"poc/internal/join"
 	"poc/internal/mem"
 	"poc/internal/merge"
+	"poc/internal/metrics"
 	"poc/internal/record"
 	"poc/internal/spill"
 )
@@ -72,10 +73,15 @@ type Config struct {
 	MaxRuns          int
 	OutputBatchBytes int64
 	JoinParallelism  int
-	MaxMatchBytes    int64        // 0 means a worker's share of the budget
-	SpillCodec       spill.Codec  // of run files' blocks; None writes no blocks
-	Logger           *slog.Logger // nil discards
+	MaxMatchBytes    int64                // 0 means a worker's share of the budget
+	SpillCodec       spill.Codec          // of run files' blocks; None writes no blocks
+	Logger           *slog.Logger         // nil discards
+	Metrics          *metrics.Instruments // nil records nothing
 }
+
+// algorithm is the join algorithm of every run, until CreateRun names one
+// (#25).
+const algorithm = "sort_merge"
 
 // Manager holds every run. It is safe for concurrent use.
 type Manager struct {
@@ -84,6 +90,7 @@ type Manager struct {
 	disk *spill.Disk
 	cfg  Config
 	log  *slog.Logger
+	inst *metrics.Instruments
 
 	// wbuf is the write buffer of every spill, and enc its encoder,
 	// reserved for the Manager's life. The pool spills one run at a time,
@@ -108,13 +115,17 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	inst := cfg.Metrics
+	if inst == nil {
+		inst = metrics.Discard()
+	}
 	size := buffer.BlockSize(pool.Limit()) &^ (spill.Align - 1)
 	format := spill.FormatFor(cfg.SpillCodec, pool.Limit())
 	reserved := int64(size) + spill.Align + format.EncoderBytes()
 	if err := pool.Reserve(reserved); err != nil {
 		return nil, fmt.Errorf("reserve the spill write buffer: %w", err)
 	}
-	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, wbuf: spill.AlignedBuffer(size),
+	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, inst: inst, wbuf: spill.AlignedBuffer(size),
 		format: format, enc: spill.NewEncoder(format), reserved: reserved, runs: map[string]*Run{}}
 	pool.SetSource(m.spillable)
 	return m, nil
@@ -133,7 +144,30 @@ func (m *Manager) spillable() []mem.Spillable {
 	return out
 }
 
-// Create creates an OPEN run and returns its ID.
+// Counts returns the runs in each state, but those being deleted.
+func (m *Manager) Counts() metrics.RunCounts {
+	m.mu.Lock()
+	runs := slices.Collect(maps.Values(m.runs))
+	m.mu.Unlock()
+	var c metrics.RunCounts
+	for _, r := range runs {
+		r.mu.Lock()
+		switch {
+		case r.deleted:
+		case r.state == Open:
+			c.Open++
+		case r.state == Sealed:
+			c.Sealed++
+		case r.state == Failed:
+			c.Failed++
+		}
+		r.mu.Unlock()
+	}
+	return c
+}
+
+// Create creates an OPEN run and returns its ID. It counts the run in
+// venn.run.created, and its deletion counts it in venn.run.ended.
 func (m *Manager) Create() (string, error) {
 	u, err := uuid.NewV7()
 	if err != nil {
@@ -141,11 +175,15 @@ func (m *Manager) Create() (string, error) {
 	}
 	id := u.String()
 	r := &Run{
-		m:       m,
-		id:      id,
-		dir:     filepath.Join(m.cfg.DataDir, "runs", id),
-		buf:     buffer.New(m.pool),
-		cancels: map[int]context.CancelCauseFunc{},
+		m:     m,
+		id:    id,
+		dir:   filepath.Join(m.cfg.DataDir, "runs", id),
+		attrs: metrics.Run{Algorithm: algorithm},
+		// Until Create counts it, so that a Delete before then doesn't
+		// count an end the run never had a start for.
+		uncounted: true,
+		buf:       buffer.New(m.pool),
+		cancels:   map[int]context.CancelCauseFunc{},
 	}
 
 	m.mu.Lock()
@@ -160,6 +198,12 @@ func (m *Manager) Create() (string, error) {
 		_ = m.Delete(id)
 		return "", fmt.Errorf("create run directory: %w", err)
 	}
+	r.mu.Lock()
+	if !r.deleted { // else Close deleted it already, and it is gone
+		r.uncounted = false
+		m.inst.RunCreated(context.Background(), r.attrs)
+	}
+	r.mu.Unlock()
 	return id, nil
 }
 
@@ -232,10 +276,11 @@ type sideTotals struct {
 // Run is one run. It is safe for concurrent use. It is the Spillable the
 // pool spills its records through.
 type Run struct {
-	m   *Manager
-	id  string
-	dir string
-	buf *buffer.Buffer
+	m     *Manager
+	id    string
+	dir   string
+	attrs metrics.Run
+	buf   *buffer.Buffer
 
 	// files is held for reading while a file of the run is written, and for
 	// writing while delete removes the run's directory, so that nothing
@@ -264,7 +309,14 @@ type Run struct {
 	totals      [2]sideTotals
 	sealed      *vennv1.SealRunResponse
 	classifying bool
+	// For venn.run.ended: a Classify ended OK, a Classify began, and the
+	// run is not counted in venn.run.created (yet), so its end isn't
+	// either.
+	classified, classifyBegan, uncounted bool
 }
+
+// Attrs returns the attributes of every metric about the run.
+func (r *Run) Attrs() metrics.Run { return r.attrs }
 
 // WithContext returns a context derived from parent that is also
 // cancelled, with cause ErrAborted, when the run is deleted. The run's
@@ -320,6 +372,11 @@ func (r *Run) remove() error {
 		cancel(ErrAborted)
 	}
 	classifying := r.classifying
+	// A Classify in progress counts the run's end when it ends, so that
+	// its outcome is known.
+	if !classifying {
+		r.ended()
+	}
 	r.mu.Unlock()
 
 	r.files.Lock()
@@ -335,6 +392,22 @@ func (r *Run) remove() error {
 	}
 	r.m.disk.Release(r.diskBytes.Swap(0))
 	return nil
+}
+
+// ended counts the run's end in venn.run.ended, once it is deleted and no
+// Classify is in progress. r.mu must be held.
+func (r *Run) ended() {
+	if r.uncounted {
+		return
+	}
+	outcome := metrics.Unclassified
+	switch {
+	case r.classified:
+		outcome = metrics.Classified
+	case r.state == Failed || r.classifyBegan:
+		outcome = metrics.Failed
+	}
+	r.m.inst.RunEnded(context.Background(), r.attrs, outcome)
 }
 
 func (r *Run) isDeleted() bool {
@@ -644,7 +717,7 @@ func (r *Run) joinOptions(filter join.Filter, totals [2]uint64) join.Options {
 // Classify streams the results of a SEALED run to send: the full outer
 // join of its sides. Only one Classify runs at a time. Deleting the run
 // ends it with ErrAborted.
-func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv1.ClassifyResponse) error) error {
+func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv1.ClassifyResponse) error) (err error) {
 	r.mu.Lock()
 	if err := r.stateErr(Sealed); err != nil {
 		r.mu.Unlock()
@@ -655,12 +728,17 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 		return errorf(vennv1.ErrorReason_ERROR_REASON_CLASSIFY_IN_PROGRESS, "another Classify of the run is in progress")
 	}
 	r.classifying = true
+	r.classifyBegan = true
 	totals := [2]uint64{r.totals[record.Left].records, r.totals[record.Right].records}
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
 		r.classifying = false
+		r.classified = r.classified || err == nil
 		deleted := r.deleted
+		if deleted {
+			r.ended()
+		}
 		r.mu.Unlock()
 		if deleted {
 			r.buf.Free()
@@ -670,7 +748,9 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 	ctx, cancel := r.WithContext(ctx)
 	defer cancel()
 	start := time.Now()
-	stats, err := join.Run(ctx, r.m.pool, r.m.fsys, r.buf, r.joinOptions(filter, totals), send)
+	opts := r.joinOptions(filter, totals)
+	opts.Workers = r.m.inst.Workers
+	stats, err := join.Run(ctx, r.m.pool, r.m.fsys, r.buf, opts, send)
 	if err != nil {
 		return err
 	}
@@ -698,7 +778,7 @@ func (r *Run) Classify(ctx context.Context, filter join.Filter, send func(*vennv
 // held since the process started, since it returns the pages it frees to
 // the OS but never unmaps them.
 func goPeak() int64 {
-	s := []metrics.Sample{{Name: "/memory/classes/total:bytes"}}
-	metrics.Read(s)
+	s := []rtmetrics.Sample{{Name: "/memory/classes/total:bytes"}}
+	rtmetrics.Read(s)
 	return int64(s[0].Value.Uint64())
 }

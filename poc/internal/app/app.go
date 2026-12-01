@@ -9,11 +9,13 @@ import (
 	"github.com/z5labs/humus/grpc/grpchealth"
 	"github.com/z5labs/humus/grpc/grpcserver"
 	"go.opentelemetry.io/contrib/bridges/otelslog"
+	"go.opentelemetry.io/contrib/instrumentation/runtime"
 	"google.golang.org/grpc"
 
 	vennv1 "poc/gen/venn/v1"
 	"poc/internal/api"
 	"poc/internal/mem"
+	"poc/internal/metrics"
 	"poc/internal/run"
 	"poc/internal/spill"
 )
@@ -45,8 +47,14 @@ func initWith(ctx context.Context, s *humus.Setup, cgroupFile string) ([]humus.S
 	}
 
 	log := otelslog.NewLogger(loggerName, otelslog.WithLoggerProvider(s.Telemetry.LoggerProvider))
+	mp := s.Telemetry.MeterProvider
+	inst, err := metrics.New(mp)
+	if err != nil {
+		return nil, err
+	}
 	pool := mem.NewPool(cfg.MemoryLimit)
-	runs, err := run.NewManager(s.Host.FS, pool, spill.NewDisk(s.Host.FS, cfg.DiskLimit), run.Config{
+	disk := spill.NewDisk(s.Host.FS, cfg.DiskLimit)
+	runs, err := run.NewManager(s.Host.FS, pool, disk, run.Config{
 		DataDir:          cfg.DataDir,
 		MaxRuns:          cfg.MaxRuns,
 		OutputBatchBytes: cfg.OutputBatchBytes,
@@ -54,17 +62,26 @@ func initWith(ctx context.Context, s *humus.Setup, cgroupFile string) ([]humus.S
 		MaxMatchBytes:    cfg.MaxMatchBytes,
 		SpillCodec:       cfg.SpillCodec,
 		Logger:           log,
+		Metrics:          inst,
 	})
 	if err != nil {
 		return nil, err
 	}
 	s.OnStop(runs.Close)
+	if err := inst.Observe(metrics.Sources{Memory: pool, Disk: disk, Runs: runs.Counts, Settings: settingsOf(cfg)}); err != nil {
+		return nil, err
+	}
+	// humus v0.16.0 doesn't start the Go runtime's metrics, so the sidecar
+	// does. go.schedule.duration comes from the producer Telemetry adds.
+	if err := runtime.Start(runtime.WithMeterProvider(mp)); err != nil {
+		return nil, err
+	}
 
 	svc, err := grpcserver.NewService(s, cfg.GRPC, grpc.MaxRecvMsgSize(cfg.MaxRecvMessageBytes))
 	if err != nil {
 		return nil, err
 	}
-	vennv1.RegisterVennServer(svc, api.New(runs))
+	vennv1.RegisterVennServer(svc, api.New(runs, inst))
 
 	probes, err := grpchealth.NewService(s, grpchealth.Settings{Addr: cfg.HealthAddr})
 	if err != nil {
@@ -82,4 +99,16 @@ func initWith(ctx context.Context, s *humus.Setup, cgroupFile string) ([]humus.S
 		"venn.spill_codec", cfg.SpillCodec.String(),
 	)
 	return []humus.Service{svc, probes}, nil
+}
+
+// settingsOf returns cfg's numeric settings, for venn.config.
+func settingsOf(cfg Settings) []metrics.Setting {
+	return []metrics.Setting{
+		{Name: "memory_budget", Value: cfg.MemoryLimit},
+		{Name: "disk_limit", Value: cfg.DiskLimit},
+		{Name: "join_parallelism", Value: int64(cfg.JoinParallelism)},
+		{Name: "max_runs", Value: int64(cfg.MaxRuns)},
+		{Name: "max_match_bytes", Value: cfg.MaxMatchBytes},
+		{Name: "output_batch_bytes", Value: cfg.OutputBatchBytes},
+	}
 }

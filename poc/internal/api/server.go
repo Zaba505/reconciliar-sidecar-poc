@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -16,6 +17,7 @@ import (
 	vennv1 "poc/gen/venn/v1"
 	"poc/internal/join"
 	"poc/internal/mem"
+	"poc/internal/metrics"
 	"poc/internal/record"
 	"poc/internal/run"
 	"poc/internal/spill"
@@ -25,84 +27,133 @@ import (
 type Server struct {
 	vennv1.UnimplementedVennServer
 	runs *run.Manager
+	inst *metrics.Instruments
 }
 
-// New returns a Server of runs.
-func New(runs *run.Manager) *Server {
-	return &Server{runs: runs}
+// New returns a Server of runs that counts its errors in inst's
+// venn.errors. A nil inst records nothing.
+func New(runs *run.Manager, inst *metrics.Instruments) *Server {
+	if inst == nil {
+		inst = metrics.Discard()
+	}
+	return &Server{runs: runs, inst: inst}
 }
 
-func (s *Server) CreateRun(context.Context, *vennv1.CreateRunRequest) (*vennv1.CreateRunResponse, error) {
+// The methods, as otelgrpc's rpc.method names them.
+var (
+	methodCreateRun = strings.TrimPrefix(vennv1.Venn_CreateRun_FullMethodName, "/")
+	methodIngest    = strings.TrimPrefix(vennv1.Venn_Ingest_FullMethodName, "/")
+	methodSealRun   = strings.TrimPrefix(vennv1.Venn_SealRun_FullMethodName, "/")
+	methodClassify  = strings.TrimPrefix(vennv1.Venn_Classify_FullMethodName, "/")
+	methodDeleteRun = strings.TrimPrefix(vennv1.Venn_DeleteRun_FullMethodName, "/")
+)
+
+// fail returns err's status. If it carries an ErrorDetail, it counts it in
+// venn.errors, with r's attributes when the run is known; r is nil when it
+// isn't.
+func (s *Server) fail(ctx context.Context, method string, r *run.Run, err error) error {
+	err = toStatus(err)
+	st, ok := status.FromError(err)
+	if !ok {
+		return err
+	}
+	for _, d := range st.Details() {
+		detail, ok := d.(*vennv1.ErrorDetail)
+		if !ok {
+			continue
+		}
+		var attrs *metrics.Run
+		if r != nil {
+			a := r.Attrs()
+			attrs = &a
+		}
+		s.inst.Error(ctx, method, detail.GetReason().String(), attrs)
+		break
+	}
+	return err
+}
+
+func (s *Server) CreateRun(ctx context.Context, _ *vennv1.CreateRunRequest) (*vennv1.CreateRunResponse, error) {
 	id, err := s.runs.Create()
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, s.fail(ctx, methodCreateRun, nil, err)
 	}
 	return &vennv1.CreateRunResponse{RunId: &vennv1.RunId{Value: id}}, nil
 }
 
-func (s *Server) SealRun(_ context.Context, req *vennv1.SealRunRequest) (*vennv1.SealRunResponse, error) {
+func (s *Server) SealRun(ctx context.Context, req *vennv1.SealRunRequest) (*vennv1.SealRunResponse, error) {
 	r, err := s.lookup(req.GetRunId())
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, s.fail(ctx, methodSealRun, nil, err)
 	}
 	resp, err := r.Seal()
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, s.fail(ctx, methodSealRun, r, err)
 	}
 	return resp, nil
 }
 
-func (s *Server) DeleteRun(_ context.Context, req *vennv1.DeleteRunRequest) (*vennv1.DeleteRunResponse, error) {
+func (s *Server) DeleteRun(ctx context.Context, req *vennv1.DeleteRunRequest) (*vennv1.DeleteRunResponse, error) {
 	id, err := run.ParseID(req.GetRunId())
 	if err == nil {
 		err = s.runs.Delete(id)
 	}
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, s.fail(ctx, methodDeleteRun, nil, err)
 	}
 	return &vennv1.DeleteRunResponse{}, nil
 }
 
 func (s *Server) Classify(req *vennv1.ClassifyRequest, stream grpc.ServerStreamingServer[vennv1.ClassifyResponse]) error {
+	ctx := stream.Context()
 	for _, rg := range req.GetRegions() {
 		if rg < vennv1.Region_REGION_LEFT_ONLY || rg > vennv1.Region_REGION_BOTH {
-			return toStatus(invalid("regions holds %v, which is not a region", rg))
+			return s.fail(ctx, methodClassify, nil, invalid("regions holds %v, which is not a region", rg))
 		}
 	}
 	r, err := s.lookup(req.GetRunId())
 	if err != nil {
-		return toStatus(err)
+		return s.fail(ctx, methodClassify, nil, err)
 	}
-	return toStatus(r.Classify(stream.Context(), join.NewFilter(req.GetRegions()), stream.Send))
+	if err := r.Classify(ctx, join.NewFilter(req.GetRegions()), stream.Send); err != nil {
+		return s.fail(ctx, methodClassify, r, err)
+	}
+	return nil
 }
 
 func (s *Server) Ingest(stream grpc.ClientStreamingServer[vennv1.IngestRequest, vennv1.IngestResponse]) error {
-	return toStatus(s.ingest(stream))
+	r, err := s.ingest(stream)
+	if err != nil {
+		return s.fail(stream.Context(), methodIngest, r, err)
+	}
+	return nil
 }
 
-func (s *Server) ingest(stream grpc.ClientStreamingServer[vennv1.IngestRequest, vennv1.IngestResponse]) error {
+// ingest receives one Ingest stream. It returns the run, once the first
+// message named one that exists, and the stream's error.
+func (s *Server) ingest(stream grpc.ClientStreamingServer[vennv1.IngestRequest, vennv1.IngestResponse]) (*run.Run, error) {
 	rx := receiver{stream: stream, ch: make(chan received, 1)}
 	msg, err := rx.next(stream.Context())
 	if errors.Is(err, io.EOF) {
-		return stream.SendAndClose(&vennv1.IngestResponse{})
+		return nil, stream.SendAndClose(&vennv1.IngestResponse{})
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Everything about the first message is checked before a record is
 	// accepted, so that rejecting it leaves the run as it was (§10).
 	r, err := s.lookup(msg.GetRunId())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	side, batch, err := batchOf(msg)
 	if err != nil {
-		return err
+		return r, err
 	}
 	in, err := r.BeginIngest()
 	if err != nil {
-		return err
+		return r, err
 	}
 	defer in.Abandon()
 	ctx, cancel := r.WithContext(stream.Context())
@@ -111,26 +162,26 @@ func (s *Server) ingest(stream grpc.ClientStreamingServer[vennv1.IngestRequest, 
 	id := msg.GetRunId().GetValue()
 	for {
 		if err := in.Append(side, batch.GetRecords(), int64(proto.Size(msg))); err != nil {
-			return err
+			return r, err
 		}
 		msg, err = rx.next(ctx)
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return err
+			return r, err
 		}
 		if msg.GetRunId().GetValue() != id {
-			return invalid("every message of an Ingest stream must name the same run")
+			return r, invalid("every message of an Ingest stream must name the same run")
 		}
 		if side, batch, err = batchOf(msg); err != nil {
-			return err
+			return r, err
 		}
 	}
 	if err := in.Commit(); err != nil {
-		return err
+		return r, err
 	}
-	return stream.SendAndClose(&vennv1.IngestResponse{})
+	return r, stream.SendAndClose(&vennv1.IngestResponse{})
 }
 
 // batchOf returns the side and records of an IngestRequest.
