@@ -6,8 +6,9 @@
 // in memory as one sorted run file, at <seq>.run in the run's directory,
 // through the sidecar's one write buffer. Seal writes what a run that
 // spilled still holds in memory as its last file, and merges files if
-// there are too many for a Classify to read at once; a run that never
-// spilled stays in memory. Its Join is internal/join's. A Classify never
+// there are too many for a Classify to read at once, or more than its one
+// setting, max_join_files, allows; a run that never spilled stays in
+// memory. Its Join is internal/join's. A Classify never
 // writes, unless the pool needs the memory of a run it is about to read
 // and spills it.
 package sortmerge
@@ -16,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -43,9 +45,9 @@ var _ engine.Algorithm = Algorithm{}
 func (Algorithm) Name() string { return Name }
 
 // Resolve returns settings, which must name sort_merge, with every unset
-// setting filled in with its default. sort_merge has no settings yet (#27),
-// so it only rejects a settings message carrying a field the sidecar
-// doesn't know.
+// setting filled in with its default. Its one setting, max_join_files, has
+// no range to check, and its default is 0, which is reported as it is. It
+// rejects a settings message carrying a field the sidecar doesn't know.
 func (Algorithm) Resolve(settings *vennv1.JoinAlgorithm) (*vennv1.JoinAlgorithm, error) {
 	// A member of the oneof this sidecar doesn't have arrives as an unknown
 	// field of JoinAlgorithm, with no member set.
@@ -61,7 +63,9 @@ func (Algorithm) Resolve(settings *vennv1.JoinAlgorithm) (*vennv1.JoinAlgorithm,
 			return nil, err
 		}
 	}
-	return Defaults(), nil
+	return &vennv1.JoinAlgorithm{Algorithm: &vennv1.JoinAlgorithm_SortMerge{SortMerge: &vennv1.SortMerge{
+		MaxJoinFiles: sm.GetMaxJoinFiles(),
+	}}}, nil
 }
 
 // BlockSize returns the size of sort_merge's blocks under a budget of limit
@@ -215,7 +219,10 @@ func (s *Store) Seal(ctx context.Context) (engine.Join, error) {
 }
 
 // seal does Seal's I/O: if the run spilled, it spills the rest and merges
-// files.
+// files, as far as max_join_files asks. Each merge replaces its files with
+// the one it wrote only once that is written, so a Seal that fails partway
+// leaves the run's files merged as far as it got, and the next Seal goes
+// on from there.
 func (s *Store) seal(ctx context.Context) (join.MergeStats, error) {
 	spilled, err := s.buf.Seal()
 	if errors.Is(err, buffer.ErrFreed) {
@@ -236,6 +243,8 @@ func (s *Store) seal(ctx context.Context) (join.MergeStats, error) {
 	sink := s.env.Recorder.IO(metrics.PhaseSeal)
 	opts := s.JoinOptions(engine.Filter{}, [2]uint64{})
 	opts.IO = sink
+	// Clamped, so that no value wraps to 0 or below where int is 32 bits.
+	opts.MaxJoinFiles = int(min(s.settings.GetSortMerge().GetMaxJoinFiles(), math.MaxInt32))
 	return join.Compact(ctx, s.env.Memory, s.env.Dir.FS(), s.buf, runFiles{s, sink}, opts)
 }
 

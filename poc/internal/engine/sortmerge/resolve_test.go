@@ -2,6 +2,7 @@ package sortmerge
 
 import (
 	"errors"
+	"math"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -28,6 +29,22 @@ func TestResolve_fills_in_the_defaults(t *testing.T) {
 	}
 }
 
+func TestResolve_keeps_max_join_files(t *testing.T) {
+	for _, n := range []uint32{0, 1, 64, math.MaxUint32} {
+		settings := &vennv1.JoinAlgorithm{Algorithm: &vennv1.JoinAlgorithm_SortMerge{SortMerge: &vennv1.SortMerge{MaxJoinFiles: n}}}
+		got, err := Algorithm{}.Resolve(settings)
+		if err != nil {
+			t.Fatalf("max_join_files %d: %v", n, err)
+		}
+		if got.GetSortMerge().GetMaxJoinFiles() != n || got.GetSortMerge() == nil {
+			t.Errorf("Resolve with max_join_files %d = %v, want it resolved as %d", n, got, n)
+		}
+		if got == settings || got.GetSortMerge() == settings.GetSortMerge() {
+			t.Errorf("Resolve with max_join_files %d returned the request's message, want a copy", n)
+		}
+	}
+}
+
 // settingsWith returns the bytes of a JoinAlgorithm whose sort_merge
 // settings carry field num, a varint, which SortMerge doesn't have: as a
 // newer client would send a setting this sidecar doesn't know.
@@ -44,7 +61,7 @@ func TestResolve_rejects_a_setting_it_does_not_know(t *testing.T) {
 	for _, c := range []struct {
 		num  protowire.Number
 		want string
-	}{{1, "1"}, {7, "7"}, {1 << 20, "1048576"}} {
+	}{{2, "2"}, {7, "7"}, {1 << 20, "1048576"}} {
 		var settings vennv1.JoinAlgorithm
 		if err := proto.Unmarshal(settingsWith(c.num), &settings); err != nil {
 			t.Fatal(err)

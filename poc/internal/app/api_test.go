@@ -557,6 +557,52 @@ func TestAPI_CreateRun_names_the_algorithm(t *testing.T) {
 	})
 }
 
+// TestAPI_CreateRun_reports_max_join_files creates runs with sort_merge's
+// max_join_files unset, 0 and set: CreateRun and SealRun report the value
+// resolved, 0 for the default.
+func TestAPI_CreateRun_reports_max_join_files(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := startApp(t, nil)
+		defer a.stop(t)
+		ctx := t.Context()
+		for _, c := range []struct {
+			what string
+			sm   *vennv1.SortMerge
+			want uint32
+		}{
+			{"unset settings", nil, 0},
+			{"0", &vennv1.SortMerge{}, 0},
+			{"1", &vennv1.SortMerge{MaxJoinFiles: 1}, 1},
+			{"64", &vennv1.SortMerge{MaxJoinFiles: 64}, 64},
+		} {
+			resp, err := a.client.CreateRun(ctx, &vennv1.CreateRunRequest{JoinAlgorithm: &vennv1.JoinAlgorithm{
+				Algorithm: &vennv1.JoinAlgorithm_SortMerge{SortMerge: c.sm},
+			}})
+			if err != nil {
+				t.Fatalf("CreateRun with max_join_files %s: %v", c.what, err)
+			}
+			want := &vennv1.JoinAlgorithm{Algorithm: &vennv1.JoinAlgorithm_SortMerge{SortMerge: &vennv1.SortMerge{MaxJoinFiles: c.want}}}
+			if got := resp.GetJoinAlgorithm(); !proto.Equal(got, want) || got.GetSortMerge() == nil {
+				t.Errorf("CreateRun with max_join_files %s reports %v, want %v", c.what, got, want)
+			}
+			id := resp.GetRunId()
+			if err := a.ingest(ctx, batches(id, testRecords(30), 10)...); err != nil {
+				t.Fatal(err)
+			}
+			sealed, err := a.client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !proto.Equal(sealed.GetJoinAlgorithm(), want) {
+				t.Errorf("SealRun with max_join_files %s reports %v, want %v", c.what, sealed.GetJoinAlgorithm(), want)
+			}
+			if _, err := a.client.DeleteRun(ctx, &vennv1.DeleteRunRequest{RunId: id}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
 func TestAPI_CreateRun_workload(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := startApp(t, map[string]string{"VENN_MAX_RUNS": "1"})
