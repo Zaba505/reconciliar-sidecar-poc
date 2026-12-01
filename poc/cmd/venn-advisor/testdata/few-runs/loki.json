@@ -1,0 +1,76 @@
+{
+  "/loki/api/v1/query_range?direction=forward\u0026end=1796136062000000000\u0026limit=5000\u0026query=%7Bservice_name%3D%22venn-sidecar%22%7D+%7C%3D+%22classify+finished%22+%7C+venn_run_id+%21%3D+%22%22+%7C+venn_workload%3D%22payments%22+%7C+keep+venn_run_id%2C+venn_report_usage_wall_seconds\u0026start=1796132462000000000": {
+    "data": {
+      "result": [
+        {
+          "stream": {
+            "venn_report_usage_wall_seconds": "0.018988347",
+            "venn_run_id": "01a2320c-5c99-7aec-ac9f-97d87c027b23"
+          },
+          "values": [
+            [
+              "1796136000719211901",
+              "classify finished"
+            ]
+          ]
+        }
+      ],
+      "resultType": "streams"
+    },
+    "status": "success"
+  },
+  "/loki/api/v1/query_range?direction=forward\u0026end=1796136062000000000\u0026limit=5000\u0026query=%7Bservice_name%3D%22venn-sidecar%22%7D+%7C%3D+%22run+created%22+%7C+venn_run_id+%21%3D+%22%22+%7C+venn_workload%3D%22payments%22+%7C+keep+venn_run_id%2C+venn_join_settings\u0026start=1796132462000000000": {
+    "data": {
+      "result": [
+        {
+          "stream": {
+            "venn_join_settings": "{\"sort_merge\":{\"max_join_files\":0}}",
+            "venn_run_id": "01a2320c-5c99-7aec-ac9f-97d87c027b23"
+          },
+          "values": [
+            [
+              "1796136000665852662",
+              "run created"
+            ]
+          ]
+        }
+      ],
+      "resultType": "streams"
+    },
+    "status": "success"
+  },
+  "/loki/api/v1/query_range?direction=forward\u0026end=1796136062000000000\u0026limit=5000\u0026query=%7Bservice_name%3D%22venn-sidecar%22%7D+%7C%3D+%22run+sealed%22+%7C+venn_run_id+%21%3D+%22%22+%7C+venn_workload%3D%22payments%22+%7C+keep+venn_run_id%2C+venn_workload%2C+venn_join_algorithm%2C+venn_join_fallback%2C+venn_report_data_left_key_bytes%2C+venn_report_data_left_value_bytes%2C+venn_report_data_right_key_bytes%2C+venn_report_data_right_value_bytes%2C+venn_report_sidecar_id%2C+venn_report_sidecar_memory_budget_bytes%2C+venn_report_ingest_wall_seconds%2C+venn_report_seal_wall_seconds%2C+venn_report_ingest_seconds_compute%2C+venn_report_need_bytes_hash%2C+venn_report_diagnostics_sort_merge_sort_seconds%2C+venn_report_diagnostics_sort_merge_seal_sort_seconds\u0026start=1796132462000000000": {
+    "data": {
+      "result": [
+        {
+          "stream": {
+            "venn_join_algorithm": "sort_merge",
+            "venn_join_fallback": "false",
+            "venn_report_data_left_key_bytes": "294660",
+            "venn_report_data_left_value_bytes": "4215295",
+            "venn_report_data_right_key_bytes": "295614",
+            "venn_report_data_right_value_bytes": "3090270",
+            "venn_report_diagnostics_sort_merge_seal_sort_seconds": "0.000592547",
+            "venn_report_diagnostics_sort_merge_sort_seconds": "0.004000824",
+            "venn_report_ingest_seconds_compute": "0.013899572",
+            "venn_report_ingest_wall_seconds": "0.025970969",
+            "venn_report_need_bytes_hash": "14899672",
+            "venn_report_seal_wall_seconds": "0.000606847",
+            "venn_report_sidecar_id": "venn-sidecar-1",
+            "venn_report_sidecar_memory_budget_bytes": "751619276",
+            "venn_run_id": "01a2320c-5c99-7aec-ac9f-97d87c027b23",
+            "venn_workload": "payments"
+          },
+          "values": [
+            [
+              "1796136000699153222",
+              "run sealed"
+            ]
+          ]
+        }
+      ],
+      "resultType": "streams"
+    },
+    "status": "success"
+  }
+}

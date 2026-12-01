@@ -3,3 +3,6 @@ e2e
 **/*_test.go
 Containerfile
 .containerignore
+compose.yaml
+stack
+cmd/venn-advisor/testdata

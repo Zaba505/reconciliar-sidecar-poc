@@ -1,0 +1,54 @@
+Advice from 2026-12-01T13:41:59Z to 2026-12-01T14:41:59Z (1h0m0s), workload payments.
+Mimir counted 15 runs. Loki holds 15 run reports, from 2 sidecars: venn-sidecar-0, venn-sidecar-1.
+
+Memory: low
+  container memory limit   1024MiB
+  VENN_MEMORY_LIMIT_BYTES  751619276  (now 751619276)
+  GOMEMLIMIT               921MiB     (now 900MiB)
+  The budget, 716.8 MiB, already holds what the sizing rule asks at the 95th percentile of run size, 8.3 MiB: keep it, and the container's limit and GOMEMLIMIT with it.
+  - runs that ended in the window: 15
+  - 95th percentile of run size: 56.8 MiB
+  - its histogram bucket's lower bound: 16.0 MiB
+  - its histogram bucket's upper bound: 64.0 MiB
+  - VENN_JOIN_PARALLELISM: 4
+  - the budget sqrt(0.3 MiB × workers × data) asks: 8.3 MiB
+  - VENN_MEMORY_LIMIT_BYTES now: 716.8 MiB
+
+Spill codec: low
+  VENN_SPILL_CODEC  none  (now none)
+  Reading and writing run files take 0% of the runs' time, not most of it: a codec's CPU would cost more than its IO saves.
+  - runs that ended in the window: 15
+  - the runs' time, but for waiting on the client: 0.601 s
+  - of it, reading and writing run files: 0.000 s
+  - their share: 0.0%
+  - of it, encoding and decoding: 0.000 s
+
+Join parallelism: low
+  VENN_JOIN_PARALLELISM  4  (now 4)
+  Joining takes 41% of the runs' time, not most of it: more workers wouldn't shorten the runs much.
+  - runs that ended in the window: 15
+  - the share of the runs' wall time spent joining, in Classify: 41.1%
+  - the share of Classify's time waiting for the client to take results: 73.1%
+  - the share of Classify calls that ran every worker allowed: 100.0%
+  - the goroutines busy in Classify, on average: 1
+  - VENN_JOIN_PARALLELISM: 4
+  - GOMAXPROCS: 32
+
+Join algorithm, workload payments, budget ratio under_1: low
+  join_algorithm  {"sort_merge":{"max_join_files":0}}
+  Only {"sort_merge":{"max_join_files":0}} has the 10 runs a comparison needs: there is nothing to compare it with yet; run other arms on a share of runs.
+  {"sort_merge":{"max_join_files":0}}:
+    - runs: 15
+    - sidecars: 2
+    - runs that fell back: 0
+    - wall seconds per GiB: 5.77 s/GiB (95% interval 4.77 s/GiB to 6.77 s/GiB)
+
+Would hash fit?, workload payments: low
+  try hash  yes
+  Hash would fit 100% of the runs and save the 39% of the ingest's compute spent sorting: run it on a share of runs to compare.
+  - runs that named sort_merge: 15
+  - runs that named hash already: 0
+  - the share whose need_bytes["hash"] is within half the budget: 100.0%
+  - seconds sorting blocks during ingest, which hash wouldn't spend: 0.081 s
+  - their share of the ingest's compute: 39.3%
+  - the larger side, which hash reads a second time, on average: 6.7 MiB

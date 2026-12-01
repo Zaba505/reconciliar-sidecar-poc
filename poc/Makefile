@@ -30,7 +30,7 @@ REFERENCE := e2e/gen/reference
 # a directory that doesn't exist is left out.
 PROTOBUF_INCLUDE ?= $(HOME)/github.com/protocolbuffers/protobuf/src
 
-.PHONY: proto test image preflight e2e e2e-short run reference
+.PHONY: proto test image preflight e2e e2e-short run reference stack-up stack-down stack-drive advise
 
 proto:
 	PATH="$(GOBIN):$$PATH" protoc -I $(PROTO_DIR) \
@@ -94,3 +94,33 @@ run: image
 		-e VENN_TLS_CERT_FILE=/etc/venn/tls/server.pem \
 		-e VENN_TLS_KEY_FILE=/etc/venn/tls/server-key.pem \
 		$(IMAGE)
+
+# The local observability stack (compose.yaml): the sidecar, exporting its
+# metrics, logs and traces over OTLP, and Mimir, Loki, Tempo and Grafana, at
+# http://127.0.0.1:3000. stack-up builds the image and starts it; the
+# sidecar listens on 127.0.0.1:7443 with a certificate stack-up writes.
+# Rootless podman maps the host user to root in the container, so the key
+# must be readable by others for the sidecar's user to read it: it is a
+# test key, made for this stack.
+STACK_TLS := .local/stack/tls
+STACK = VENN_IMAGE=$(IMAGE) $(ENGINE) compose -f compose.yaml
+
+stack-up: image
+	go run ./e2e/harness/cmd/gencert -dir $(STACK_TLS)
+	chmod 644 $(STACK_TLS)/server-key.pem
+	$(STACK) up -d
+
+stack-down:
+	$(STACK) down -v
+
+# Drives reconciliations through the stack's sidecar: DRIVE_FLAGS are the
+# driver's (go run ./e2e/gen/cmd/drive -h), such as -runs 40.
+DRIVE_FLAGS ?=
+stack-drive:
+	go run ./e2e/gen/cmd/drive -addr 127.0.0.1:7443,127.0.0.1:7444 -ca $(STACK_TLS)/ca.pem $(DRIVE_FLAGS)
+
+# Recommends a configuration from the stack's metrics and run reports:
+# ADVISE_FLAGS are venn-advisor's, such as -window 1h -format json.
+ADVISE_FLAGS ?=
+advise:
+	go run ./cmd/venn-advisor -mimir http://127.0.0.1:9009 -loki http://127.0.0.1:3100 $(ADVISE_FLAGS)

@@ -43,9 +43,11 @@ var logLevels = map[string]log.Severity{
 	"error": log.SeverityError,
 }
 
-// Telemetry is the sidecar's telemetry.Builder. Logs go to stdout as JSON.
-// VENN_METRICS_EXPORTER sets where metrics go, and VENN_LOG_LEVEL the
-// lowest severity logged. The resource is service.name,
+// Telemetry is the sidecar's telemetry.Builder. VENN_METRICS_EXPORTER,
+// VENN_LOGS_EXPORTER and VENN_TRACES_EXPORTER set where each signal goes:
+// by default, logs to stdout as JSON and nothing else. VENN_OTLP_ENDPOINT
+// is the collector the otlp ones send to, and VENN_LOG_LEVEL the lowest
+// severity logged. The resource is service.name,
 // service.instance.id (instanceID), and the data directory's
 // venn.data_dir.fs_type and venn.data_dir.direct_io (dataDirAttributes).
 func Telemetry(ctx context.Context, p bedrock.Process, dial telemetry.Dialer) (telemetry.SDK, error) {
@@ -230,15 +232,23 @@ func (w *syncWriter) Write(p []byte) (int, error) {
 // telemetrySettings reads the telemetry variables over telemetry's defaults.
 func telemetrySettings(ctx context.Context, env bedrock.Environment) (telemetry.Settings, error) {
 	type vars struct {
-		metrics telemetry.Exporter
-		level   log.Severity
+		metrics, logs, traces telemetry.Exporter
+		endpoint              string
+		level                 log.Severity
 	}
+	exporter := func(name string, def telemetry.Exporter) config.Value[telemetry.Exporter] {
+		return config.Env(env, name).
+			Map(func(s string) telemetry.Exporter { return telemetry.Exporter(s) }).
+			Default(def).
+			Validate(telemetry.CheckExporter)
+	}
+	def := telemetry.DefaultSettings()
 	v, err := config.Struct(func(r *config.Resolver) vars {
 		return vars{
-			metrics: r.Get(config.Env(env, "VENN_METRICS_EXPORTER").
-				Map(func(s string) telemetry.Exporter { return telemetry.Exporter(s) }).
-				Default(telemetry.ExporterNone).
-				Validate(telemetry.CheckExporter)),
+			metrics:  r.Get(exporter("VENN_METRICS_EXPORTER", telemetry.ExporterNone)),
+			logs:     r.Get(exporter("VENN_LOGS_EXPORTER", telemetry.ExporterConsole)),
+			traces:   r.Get(exporter("VENN_TRACES_EXPORTER", telemetry.ExporterNone)),
+			endpoint: r.Get(config.Env(env, "VENN_OTLP_ENDPOINT").Default(def.OTLP.Endpoint).Validate(telemetry.CheckOTLPEndpoint)),
 			level: r.Get(config.Env(env, "VENN_LOG_LEVEL").
 				Parse(config.OneOf("debug", "info", "warn", "error")).
 				Map(func(s string) log.Severity { return logLevels[s] }).
@@ -248,7 +258,7 @@ func telemetrySettings(ctx context.Context, env bedrock.Environment) (telemetry.
 	if err != nil {
 		return telemetry.Settings{}, err
 	}
-	s := telemetry.DefaultSettings()
+	s := def
 	s.ServiceName = serviceName
 	var attrs []attribute.KeyValue
 	if id := instanceID(env); id != "" {
@@ -259,6 +269,9 @@ func telemetrySettings(ctx context.Context, env bedrock.Environment) (telemetry.
 		s.ResourceOptions = []resource.Option{resource.WithAttributes(attrs...)}
 	}
 	s.Metrics = v.metrics
+	s.Logs = v.logs
+	s.Traces = v.traces
+	s.OTLP.Endpoint = v.endpoint
 	s.LogLevel = v.level
 	return s, nil
 }

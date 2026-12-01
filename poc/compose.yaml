@@ -1,0 +1,99 @@
+# A local observability stack for the sidecar: Mimir, Loki, Tempo and
+# Grafana, and an OpenTelemetry Collector that routes the sidecar's OTLP to
+# them: metrics to Mimir, logs to Loki, traces to Tempo. `make stack-up`
+# starts it, `make stack-drive` drives reconciliations through it, and
+# `make stack-down` takes it down. It runs under `podman compose` and
+# `docker compose` alike. See docs/operations.md, "The local stack".
+name: venn-stack
+
+# Two sidecars, so that a comparison of arms can count sidecars, not only
+# runs (docs/proposal/v2/experiments.md, Interference).
+x-sidecar: &sidecar
+  image: ${VENN_IMAGE:-venn-sidecar:dev}
+  pull_policy: never
+  mem_limit: ${VENN_STACK_MEMORY:-1g}
+  environment:
+    VENN_TLS_CERT_FILE: /etc/venn/tls/server.pem
+    VENN_TLS_KEY_FILE: /etc/venn/tls/server-key.pem
+    VENN_METRICS_EXPORTER: otlp
+    VENN_LOGS_EXPORTER: otlp
+    VENN_TRACES_EXPORTER: otlp
+    VENN_OTLP_ENDPOINT: otelcol:4317
+    VENN_WORKLOADS: ${VENN_WORKLOADS:-payments,card_settlement}
+    VENN_SPILL_CODEC: ${VENN_SPILL_CODEC:-none}
+    # About 90% of the container's limit (docs/operations.md).
+    GOMEMLIMIT: ${VENN_STACK_GOMEMLIMIT:-900MiB}
+  depends_on:
+    - otelcol
+
+services:
+  sidecar-0:
+    <<: *sidecar
+    hostname: venn-sidecar-0
+    volumes:
+      - ./.local/stack/tls:/etc/venn/tls:ro,z
+      - venn-data-0:/var/lib/venn
+    ports:
+      - 127.0.0.1:7443:7443
+
+  sidecar-1:
+    <<: *sidecar
+    hostname: venn-sidecar-1
+    volumes:
+      - ./.local/stack/tls:/etc/venn/tls:ro,z
+      - venn-data-1:/var/lib/venn
+    ports:
+      - 127.0.0.1:7444:7443
+
+  otelcol:
+    image: docker.io/otel/opentelemetry-collector-contrib:0.131.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./stack/otelcol.yaml:/etc/otelcol/config.yaml:ro,z
+    depends_on:
+      - mimir
+      - loki
+      - tempo
+
+  mimir:
+    image: docker.io/grafana/mimir:2.17.0
+    command: ["-config.file=/etc/mimir/mimir.yaml"]
+    volumes:
+      - ./stack/mimir.yaml:/etc/mimir/mimir.yaml:ro,z
+    ports:
+      - 127.0.0.1:9009:9009
+
+  loki:
+    image: docker.io/grafana/loki:3.5.3
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    volumes:
+      - ./stack/loki.yaml:/etc/loki/loki.yaml:ro,z
+    ports:
+      - 127.0.0.1:3100:3100
+
+  tempo:
+    image: docker.io/grafana/tempo:2.8.2
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - ./stack/tempo.yaml:/etc/tempo/tempo.yaml:ro,z
+    ports:
+      - 127.0.0.1:3200:3200
+
+  grafana:
+    image: docker.io/grafana/grafana:12.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./stack/grafana/datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro,z
+    ports:
+      - 127.0.0.1:3000:3000
+    depends_on:
+      - mimir
+      - loki
+      - tempo
+
+volumes:
+  venn-data-0:
+  venn-data-1:

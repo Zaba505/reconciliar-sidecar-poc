@@ -89,14 +89,17 @@ The sidecar is configured through environment variables. A bad value stops it at
 | `VENN_SPILL_CODEC` | `none` | Compression of run files: `none`, `s2` or `zstd`. A prototype; `zstd` needs a budget of at least 8 MiB. With `none`, spills run a [codec trial](#codec). See [SPILL_COMPRESSION.md](SPILL_COMPRESSION.md) |
 | `VENN_WORKLOADS` | unset | The [workload labels](#the-workload-label) the sidecar records, separated by commas, such as `payments,card_settlement`. Any other label is recorded as `other`. Unset: the first 8 distinct labels it sees. A label that breaks the format, or an empty one, stops startup |
 | `VENN_LOG_KEYS` | `false` | Include keys in logs and `HOT_KEY` errors |
-| `VENN_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. Logs go to stdout as JSON. |
+| `VENN_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `VENN_METRICS_EXPORTER` | `none` | `none`, `console` or `otlp` (OpenTelemetry). See [Metrics](#metrics) |
+| `VENN_LOGS_EXPORTER` | `console` | `console`, to stdout as JSON; `otlp`; or `none` |
+| `VENN_TRACES_EXPORTER` | `none` | `none`, `console` or `otlp` |
+| `VENN_OTLP_ENDPOINT` | `localhost:4317` | The collector the `otlp` exporters send to over OTLP/gRPC, as `host:port` |
 
 **Always set `GOMEMLIMIT` to about 90% of the container's memory limit** when you run the sidecar at the default budget. Without it the container is OOM-killed under load (see [Memory](performance.md#memory)). To choose the budget, see the [sizing rule](design.md#sizing-the-budget-a-join-runs-at-full-speed-in).
 
 ## Metrics
 
-With `VENN_METRICS_EXPORTER=console` the sidecar writes its metrics to stdout as JSON, among the log records. With `otlp` it sends them over OTLP/gRPC to a collector at `localhost:4317`. Either way they are exported once a minute and at shutdown. They follow the [Conventions](proposal/v2/metrics.md#conventions) of proposal v2: names under `venn.`, UCUM units, and histograms with explicit boundaries, one set per unit.
+With `VENN_METRICS_EXPORTER=console` the sidecar writes its metrics to stdout as JSON, among the log records. With `otlp` it sends them over OTLP/gRPC to the collector at `VENN_OTLP_ENDPOINT`, `localhost:4317` by default, as `VENN_LOGS_EXPORTER` and `VENN_TRACES_EXPORTER` do logs and traces. Either way they are exported once a minute and at shutdown. They follow the [Conventions](proposal/v2/metrics.md#conventions) of proposal v2: names under `venn.`, UCUM units, and histograms with explicit boundaries, one set per unit.
 
 No metric carries a run ID or a setting's value, since either would make a series per run; the [run report](#the-run-report) carries both. Every metric about a run carries the run's attributes:
 
@@ -340,3 +343,67 @@ It goes in three places:
 - **`SealRunResponse.report`.** A repeated SealRun of a sealed run returns the same report.
 - **The last `ClassifyResponse`** of every Classify that ends `OK`, not only the first. Workers send their batches concurrently, so the report is a message of its own, sent after every batch, with no results. A Classify that fails sends no report. A client that counts messages should count batches of results instead.
 - **The log.** The "run sealed" and "classify finished" records carry their report as `venn.report`, a JSON object whose keys are the fields' names in `venn.proto`, beside `venn.run_id`, `venn.join.algorithm` and `venn.join.fallback`. Every scalar of each message the report sets is there, zero or not; a message the report doesn't set, an empty map and an empty list are left out. The object is the message's JSON form, which `protojson` reads back: a count above 2^63 − 1 is written as a decimal string, and a NaN or an infinity as `"NaN"`, `"Infinity"` or `"-Infinity"`, as `protojson` writes them. A new "run created" record carries `venn.run_id`, `venn.join.algorithm` and `venn.join.settings`, the algorithm with its settings resolved, as `CreateRunResponse.join_algorithm` returns them: their JSON form, as a string, such as `{"sort_merge":{"max_join_files":0}}`, with the fields' names in `venn.proto` and every setting, zero or not. If they can't be written, the record carries `venn.join.settings_error`, saying why, in its place. The records keep the fields they had before reports, but for two changes: "classify finished"'s `venn.pool_peak_bytes` and `venn.disk_peak_bytes` are the run's own peaks since its creation, no longer the pool's and the disk's since the process started; and its `venn.go_peak_bytes`, which was the whole process's, is gone, since [the Go runtime's](#the-go-runtimes) metrics record it.
+
+## The local stack
+
+`poc/compose.yaml` runs the sidecar with an observability stack around it, so that its metrics, logs and traces can be seen, and [the advisor](#the-advisor) run on them. It works with `podman compose` and `docker compose`; the Makefile uses whichever engine it finds.
+
+```sh
+cd poc
+make stack-up                          # build the image, write a test certificate, start the stack
+make stack-drive DRIVE_FLAGS='-runs 40' # drive reconciliations through it
+make advise ADVISE_FLAGS='-window 1h'   # recommend a configuration
+make stack-down                        # take it down, and its volumes
+```
+
+| Service | What it is | On the host |
+|---|---|---|
+| `sidecar-0`, `sidecar-1` | Two sidecars, 1 GiB each (`VENN_STACK_MEMORY`), exporting metrics, logs and traces over OTLP to the collector. Two, so that a comparison of arms can count sidecars, not only runs | API at `127.0.0.1:7443` and `127.0.0.1:7444`, with the certificate in `.local/stack/tls` |
+| `otelcol` | An OpenTelemetry Collector, which sends each signal to its backend's own OTLP endpoint: metrics to Mimir's `/otlp/v1/metrics`, logs to Loki's `/otlp/v1/logs`, traces to Tempo | |
+| `mimir` | Mimir, as one process, with multitenancy off | `http://127.0.0.1:9009`; PromQL at `/prometheus/api/v1/query` |
+| `loki` | Loki, as one process | `http://127.0.0.1:3100` |
+| `tempo` | Tempo, as one process | `http://127.0.0.1:3200` |
+| `grafana` | Grafana, with Mimir, Loki and Tempo provisioned as data sources, and anonymous access | `http://127.0.0.1:3000` |
+
+The sidecars export their metrics once a minute, so a run shows in Mimir up to a minute after it ends. Their records reach Loki as they are logged. The stack keeps its data in its containers: `make stack-down` drops it.
+
+**Driving runs.** `e2e/gen/cmd/drive` takes runs through their whole life, from CreateRun to DeleteRun, on data from the e2e generator. Each run draws a sidecar, a workload (`payments` or `card_settlement`), an arm and a size at random, as an [experiment](proposal/v2/experiments.md) would; `-h` lists its flags. An arm is written as the algorithm's name, then a colon and its settings, as in `-arms 'sort_merge;hash;sort_merge:max_join_files=4'`. To see runs spill, start the stack with a small container, such as `VENN_STACK_MEMORY=32m VENN_STACK_GOMEMLIMIT=28MiB make stack-up`, and drive runs of hundreds of MiB (`-max-bytes 768MiB`).
+
+**Names in Mimir.** Mimir's OTLP ingestion translates the metrics' names for PromQL, with `otel_metric_suffixes_enabled`, which the stack sets: dots become underscores, and the unit, and `_total` on counters, are added. `venn.time` becomes `venn_time_seconds_total`, `venn.run.data` `venn_run_data_bytes`, and `venn.run.cost` `venn_run_cost_seconds_per_GiBy`; a unit in braces is left out, as in `venn_run_created_total`, and a gauge of unit `1` gains `_ratio`, as in `venn_config_ratio`. Attributes become labels the same way: `venn.join.algorithm` is `venn_join_algorithm`. `service.name` becomes the `job` label, `venn-sidecar`, and `service.instance.id` the `instance` label.
+
+**Records in Loki.** An OTLP log record's attributes are kept as structured metadata, flattened: "run sealed"'s `venn.report`, a group, becomes one label per field, so its `need_bytes["hash"]` is `venn_report_need_bytes_hash` and its `data.left.key_bytes` `venn_report_data_left_key_bytes`. The record's line is its message, such as `run sealed`.
+
+## The advisor
+
+`venn-advisor`, in `poc/cmd/venn-advisor`, recommends a configuration from a window of the sidecars' telemetry: their metrics, from Mimir's Prometheus-compatible API, and their run reports, from Loki. Each value comes with the figures behind it and a confidence, and a rule without enough runs says "not enough runs" instead of guessing.
+
+```sh
+go run ./cmd/venn-advisor -mimir http://127.0.0.1:9009 -loki http://127.0.0.1:3100 -window 1h
+go run ./cmd/venn-advisor -window 24h -workload payments -format json
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-mimir`, `-mimir-path` | `http://127.0.0.1:9009`, `/prometheus/api/v1/query` | Mimir's base URL, and its instant query API's path |
+| `-loki`, `-loki-path` | `http://127.0.0.1:3100`, `/loki/api/v1/query_range` | Loki's base URL, and its range query API's path |
+| `-tenant` | none | Sent to both as `X-Scope-OrgID`. Leave it empty where multitenancy is off |
+| `-window`, `-end` | `24h`, now | The window, and its end in RFC 3339. Every figure is of runs that ended in it |
+| `-workload` | every workload | Advise on runs with this `venn.workload` only |
+| `-min-runs` | `10` | The fewest runs a rule decides on, and an arm is compared on |
+| `-job`, `-loki-selector` | `venn-sidecar`, `{service_name="venn-sidecar"}` | How the sidecar's series and records are found |
+| `-format` | `text` | `text`, or `json` for automation |
+| `-record` | none | Writes every response to `mimir.json` and `loki.json` in a directory, for the golden tests to replay |
+
+**The rules.** Each is from something already documented or measured.
+
+- **Memory.** The [sizing rule](design.md#sizing-the-budget-a-join-runs-at-full-speed-in), a budget of at least `sqrt(0.3 MiB × workers × data)`, applied to the 95th percentile of `venn.run.data`, with `workers` `VENN_JOIN_PARALLELISM` from `venn.config`. The percentile is interpolated within its histogram bucket, as PromQL's `histogram_quantile` does, and the buckets grow by factors of 4, so the evidence names the bucket's bounds. If the budget is short, the container's limit is raised to the need over 70%, rounded up to 64 MiB, and the budget and `GOMEMLIMIT` with it, to 70% and 90% of the limit, the shares [Configuration](#configuration) gives them. Otherwise it keeps the budget it has: the rule only raises.
+- **Spill codec.** `s2` only when reading and writing run files, `venn.time`'s `disk_read` and `disk_write`, take most of the runs' time, leaving out the time waiting on the client; and not then if the [codec trial](#codec) says s2 would save under a tenth of the bytes. Otherwise `none`.
+- **Join parallelism.** Raised, to twice what it is or `GOMAXPROCS` if that is less, only when joining, `venn.run.duration{classify}`, takes most of the runs' wall time; most Classify calls ran every worker allowed (`venn.sort_merge.join.workers` with `venn.limit.reason` `none`); Classify waits on the client for less than half its time; and cores are idle, `go.processor.limit` above the parallelism. Otherwise kept.
+- **Algorithm and settings,** per workload and `venn.run.budget_ratio`: from the run reports, the arm, an algorithm with its settings as "run created" logs them, that costs least: its runs' wall seconds, ingest, Seal and their first `OK` Classify, over their GiB of data. A run that fell back counts against the arm that named it. Each arm's 95% interval treats each sidecar as a cluster, since runs on one sidecar aren't independent: a ratio of totals, its variance from each sidecar's residual, with Student's t. An arm on one sidecar has no interval. See [Experiments](proposal/v2/experiments.md).
+- **Whether `hash` would fit,** per workload, before any run names it: the share of `sort_merge` runs whose `need_bytes["hash"]` is within half the budget, and what it would save, the seconds `sort_merge` spent sorting blocks during ingest over the ingest's compute. It says to try `hash` when it would fit at least half the runs and save at least a tenth of the ingest's compute. See [Experiments › Example](proposal/v2/experiments.md#example-would-hash-suit-a-workload).
+
+**Confidence.** A rule decided on fewer than `-min-runs` runs is "not enough runs", and gives no value. Past that, a rule's confidence is low below 3 times `-min-runs`, medium below 10 times, and high after. A comparison of arms is low when only one arm has enough runs, when an arm has no interval, or when the cheapest arm's interval overlaps another's; medium when it is clear of every other's; and high when, besides, every arm has 3 times `-min-runs` runs.
+
+**Counting runs in a window.** A counter's first sample is lost to `increase()`, and a series born in the window, such as a new pod's, may have only one. So the advisor takes each series' growth as its last value less its value before the window, 0 for a series born in it, and `increase()` only for a series whose counter reset, as a restarted sidecar's does.
+
+**Determinism.** The same responses always give the same advice: everything is sorted, and the window ends at `-end`, not when the advisor runs. Its golden tests check this, on responses recorded from the local stack.

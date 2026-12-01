@@ -38,9 +38,33 @@ func TestTelemetrySettings(t *testing.T) {
 	}
 }
 
+func TestTelemetrySettings_logs_traces_and_the_collector(t *testing.T) {
+	s, err := telemetrySettings(t.Context(), bedrock.NewStaticEnvironment(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Logs != telemetry.ExporterConsole || s.Traces != telemetry.ExporterNone || s.OTLP.Endpoint != "localhost:4317" {
+		t.Errorf("by default: logs %q, traces %q, endpoint %q; want console, none, localhost:4317", s.Logs, s.Traces, s.OTLP.Endpoint)
+	}
+	s, err = telemetrySettings(t.Context(), bedrock.NewStaticEnvironment(map[string]string{
+		"VENN_LOGS_EXPORTER":   "otlp",
+		"VENN_TRACES_EXPORTER": "otlp",
+		"VENN_OTLP_ENDPOINT":   "collector:4317",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Logs != telemetry.ExporterOTLP || s.Traces != telemetry.ExporterOTLP || s.OTLP.Endpoint != "collector:4317" {
+		t.Errorf("set: logs %q, traces %q, endpoint %q; want otlp, otlp, collector:4317", s.Logs, s.Traces, s.OTLP.Endpoint)
+	}
+}
+
 func TestTelemetrySettings_rejects_a_bad_value(t *testing.T) {
 	for name, value := range map[string]string{
 		"VENN_METRICS_EXPORTER": "prometheus",
+		"VENN_LOGS_EXPORTER":    "file",
+		"VENN_TRACES_EXPORTER":  "jaeger",
+		"VENN_OTLP_ENDPOINT":    "collector",
 		"VENN_LOG_LEVEL":        "verbose",
 	} {
 		_, err := telemetrySettings(t.Context(), bedrock.NewStaticEnvironment(map[string]string{name: value}))

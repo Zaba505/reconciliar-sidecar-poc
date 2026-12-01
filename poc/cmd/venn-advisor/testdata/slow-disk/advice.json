@@ -1,0 +1,420 @@
+{
+  "start": "2026-12-01T13:40:00Z",
+  "end": "2026-12-01T14:40:00Z",
+  "runs": 40,
+  "reports": 40,
+  "sidecars": [
+    "venn-sidecar-0",
+    "venn-sidecar-1"
+  ],
+  "recommendations": [
+    {
+      "rule": "memory",
+      "settings": [
+        {
+          "name": "container memory limit",
+          "value": "64MiB"
+        },
+        {
+          "name": "VENN_MEMORY_LIMIT_BYTES",
+          "value": "44MiB",
+          "current": "23488102"
+        },
+        {
+          "name": "GOMEMLIMIT",
+          "value": "57MiB",
+          "current": "28MiB"
+        }
+      ],
+      "confidence": "medium",
+      "reason": "the sizing rule asks a budget of 32.3 MiB at the 95th percentile of run size, more than the 22.4 MiB it has: raise the container's limit, the budget and GOMEMLIMIT together",
+      "evidence": [
+        {
+          "name": "runs",
+          "label": "runs that ended in the window",
+          "value": 40,
+          "unit": "{run}"
+        },
+        {
+          "name": "run_bytes_p95",
+          "label": "95th percentile of run size",
+          "value": 912680550.4,
+          "unit": "By"
+        },
+        {
+          "name": "run_bytes_p95_bucket_low",
+          "label": "its histogram bucket's lower bound",
+          "value": 268435456,
+          "unit": "By"
+        },
+        {
+          "name": "run_bytes_p95_bucket_high",
+          "label": "its histogram bucket's upper bound",
+          "value": 1073741824,
+          "unit": "By"
+        },
+        {
+          "name": "join_parallelism",
+          "label": "VENN_JOIN_PARALLELISM",
+          "value": 4,
+          "unit": "{worker}"
+        },
+        {
+          "name": "budget_needed",
+          "label": "the budget sqrt(0.3 MiB × workers × data) asks",
+          "value": 33888315.168793455,
+          "unit": "By"
+        },
+        {
+          "name": "budget",
+          "label": "VENN_MEMORY_LIMIT_BYTES now",
+          "value": 23488102,
+          "unit": "By"
+        }
+      ]
+    },
+    {
+      "rule": "spill_codec",
+      "settings": [
+        {
+          "name": "VENN_SPILL_CODEC",
+          "value": "s2",
+          "current": "none"
+        }
+      ],
+      "confidence": "medium",
+      "reason": "reading and writing run files take 69% of the runs' time: s2 writes fewer bytes, for a little CPU",
+      "evidence": [
+        {
+          "name": "runs",
+          "label": "runs that ended in the window",
+          "value": 40,
+          "unit": "{run}"
+        },
+        {
+          "name": "busy_seconds",
+          "label": "the runs' time, but for waiting on the client",
+          "value": 733.5038873639999,
+          "unit": "s"
+        },
+        {
+          "name": "disk_seconds",
+          "label": "of it, reading and writing run files",
+          "value": 508.46207451000004,
+          "unit": "s"
+        },
+        {
+          "name": "disk_share",
+          "label": "their share",
+          "value": 0.6931961551523131,
+          "unit": "1"
+        },
+        {
+          "name": "codec_seconds",
+          "label": "of it, encoding and decoding",
+          "value": 4.913862172999999,
+          "unit": "s"
+        },
+        {
+          "name": "s2_ratio",
+          "label": "s2's ratio of bytes out to bytes in, from the codec trial",
+          "value": 0.7042355116732104,
+          "unit": "1"
+        }
+      ]
+    },
+    {
+      "rule": "join_parallelism",
+      "settings": [
+        {
+          "name": "VENN_JOIN_PARALLELISM",
+          "value": "4",
+          "current": "4"
+        }
+      ],
+      "confidence": "medium",
+      "reason": "only 0% of Classify calls ran every worker allowed: the budget, the tasks or the matches limited the rest, so more wouldn't run",
+      "evidence": [
+        {
+          "name": "runs",
+          "label": "runs that ended in the window",
+          "value": 40,
+          "unit": "{run}"
+        },
+        {
+          "name": "classify_share",
+          "label": "the share of the runs' wall time spent joining, in Classify",
+          "value": 0.6748874762397988,
+          "unit": "1"
+        },
+        {
+          "name": "classify_client_share",
+          "label": "the share of Classify's time waiting for the client to take results",
+          "value": 0.026235279978003324,
+          "unit": "1"
+        },
+        {
+          "name": "full_parallelism_share",
+          "label": "the share of Classify calls that ran every worker allowed",
+          "value": 0,
+          "unit": "1"
+        },
+        {
+          "name": "classify_parallelism",
+          "label": "the goroutines busy in Classify, on average",
+          "value": 0.8072310105329782,
+          "unit": "{worker}"
+        },
+        {
+          "name": "join_parallelism",
+          "label": "VENN_JOIN_PARALLELISM",
+          "value": 4,
+          "unit": "{worker}"
+        },
+        {
+          "name": "processors",
+          "label": "GOMAXPROCS",
+          "value": 32,
+          "unit": "{thread}"
+        }
+      ]
+    },
+    {
+      "rule": "join_algorithm",
+      "workload": "payments",
+      "budget_ratio": "under_1",
+      "confidence": "not enough runs",
+      "reason": "not enough runs: no arm has the 5 runs a comparison needs",
+      "evidence": [
+        {
+          "name": "runs",
+          "label": "runs",
+          "arm": "{\"hash\":{\"memory_percent\":50}}",
+          "value": 3,
+          "unit": "{run}"
+        },
+        {
+          "name": "sidecars",
+          "label": "sidecars",
+          "arm": "{\"hash\":{\"memory_percent\":50}}",
+          "value": 1,
+          "unit": "{sidecar}"
+        },
+        {
+          "name": "fallbacks",
+          "label": "runs that fell back",
+          "arm": "{\"hash\":{\"memory_percent\":50}}",
+          "value": 3,
+          "unit": "{run}"
+        },
+        {
+          "name": "cost_per_gib",
+          "label": "wall seconds per GiB",
+          "arm": "{\"hash\":{\"memory_percent\":50}}",
+          "value": 32.82299803838846,
+          "unit": "s/GiBy"
+        }
+      ]
+    },
+    {
+      "rule": "join_algorithm",
+      "workload": "payments",
+      "budget_ratio": "1_to_10",
+      "settings": [
+        {
+          "name": "join_algorithm",
+          "value": "{\"sort_merge\":{\"max_join_files\":0}}"
+        }
+      ],
+      "confidence": "low",
+      "reason": "{\"sort_merge\":{\"max_join_files\":0}} costs least per GiB, but its interval overlaps another arm's: keep comparing",
+      "evidence": [
+        {
+          "name": "runs",
+          "label": "runs",
+          "arm": "{\"hash\":{\"memory_percent\":50}}",
+          "value": 13,
+          "unit": "{run}"
+        },
+        {
+          "name": "sidecars",
+          "label": "sidecars",
+          "arm": "{\"hash\":{\"memory_percent\":50}}",
+          "value": 2,
+          "unit": "{sidecar}"
+        },
+        {
+          "name": "fallbacks",
+          "label": "runs that fell back",
+          "arm": "{\"hash\":{\"memory_percent\":50}}",
+          "value": 13,
+          "unit": "{run}"
+        },
+        {
+          "name": "cost_per_gib",
+          "label": "wall seconds per GiB",
+          "arm": "{\"hash\":{\"memory_percent\":50}}",
+          "value": 29.806566523524907,
+          "low": 15.404852324180176,
+          "high": 44.20828072286964,
+          "unit": "s/GiBy"
+        },
+        {
+          "name": "runs",
+          "label": "runs",
+          "arm": "{\"sort_merge\":{\"max_join_files\":0}}",
+          "value": 13,
+          "unit": "{run}"
+        },
+        {
+          "name": "sidecars",
+          "label": "sidecars",
+          "arm": "{\"sort_merge\":{\"max_join_files\":0}}",
+          "value": 2,
+          "unit": "{sidecar}"
+        },
+        {
+          "name": "fallbacks",
+          "label": "runs that fell back",
+          "arm": "{\"sort_merge\":{\"max_join_files\":0}}",
+          "value": 0,
+          "unit": "{run}"
+        },
+        {
+          "name": "cost_per_gib",
+          "label": "wall seconds per GiB",
+          "arm": "{\"sort_merge\":{\"max_join_files\":0}}",
+          "value": 28.644938058631958,
+          "low": 24.7635316325853,
+          "high": 32.52634448467862,
+          "unit": "s/GiBy"
+        }
+      ]
+    },
+    {
+      "rule": "join_algorithm",
+      "workload": "payments",
+      "budget_ratio": "10_to_100",
+      "settings": [
+        {
+          "name": "join_algorithm",
+          "value": "{\"sort_merge\":{\"max_join_files\":0}}"
+        }
+      ],
+      "confidence": "low",
+      "reason": "{\"sort_merge\":{\"max_join_files\":0}} costs least per GiB, but its interval overlaps another arm's: keep comparing",
+      "evidence": [
+        {
+          "name": "runs",
+          "label": "runs",
+          "arm": "{\"hash\":{\"memory_percent\":50}}",
+          "value": 5,
+          "unit": "{run}"
+        },
+        {
+          "name": "sidecars",
+          "label": "sidecars",
+          "arm": "{\"hash\":{\"memory_percent\":50}}",
+          "value": 2,
+          "unit": "{sidecar}"
+        },
+        {
+          "name": "fallbacks",
+          "label": "runs that fell back",
+          "arm": "{\"hash\":{\"memory_percent\":50}}",
+          "value": 5,
+          "unit": "{run}"
+        },
+        {
+          "name": "cost_per_gib",
+          "label": "wall seconds per GiB",
+          "arm": "{\"hash\":{\"memory_percent\":50}}",
+          "value": 31.770959758389072,
+          "low": 13.751200556231257,
+          "high": 49.79071896054688,
+          "unit": "s/GiBy"
+        },
+        {
+          "name": "runs",
+          "label": "runs",
+          "arm": "{\"sort_merge\":{\"max_join_files\":0}}",
+          "value": 6,
+          "unit": "{run}"
+        },
+        {
+          "name": "sidecars",
+          "label": "sidecars",
+          "arm": "{\"sort_merge\":{\"max_join_files\":0}}",
+          "value": 2,
+          "unit": "{sidecar}"
+        },
+        {
+          "name": "fallbacks",
+          "label": "runs that fell back",
+          "arm": "{\"sort_merge\":{\"max_join_files\":0}}",
+          "value": 0,
+          "unit": "{run}"
+        },
+        {
+          "name": "cost_per_gib",
+          "label": "wall seconds per GiB",
+          "arm": "{\"sort_merge\":{\"max_join_files\":0}}",
+          "value": 29.600499115584434,
+          "low": 12.015207115727364,
+          "high": 47.1857911154415,
+          "unit": "s/GiBy"
+        }
+      ]
+    },
+    {
+      "rule": "hash_fit",
+      "workload": "payments",
+      "settings": [
+        {
+          "name": "try hash",
+          "value": "no"
+        }
+      ],
+      "confidence": "medium",
+      "reason": "hash would fit only 0% of the runs, and the rest would fall back",
+      "evidence": [
+        {
+          "name": "sort_merge_runs",
+          "label": "runs that named sort_merge",
+          "value": 19,
+          "unit": "{run}"
+        },
+        {
+          "name": "hash_runs",
+          "label": "runs that named hash already",
+          "value": 21,
+          "unit": "{run}"
+        },
+        {
+          "name": "fit_share",
+          "label": "the share whose need_bytes[\"hash\"] is within half the budget",
+          "value": 0,
+          "unit": "1"
+        },
+        {
+          "name": "ingest_sort_seconds",
+          "label": "seconds sorting blocks during ingest, which hash wouldn't spend",
+          "value": 2.2547039190000002,
+          "unit": "s"
+        },
+        {
+          "name": "ingest_sort_share",
+          "label": "their share of the ingest's compute",
+          "value": 0.039417358686934204,
+          "unit": "1"
+        },
+        {
+          "name": "larger_side_bytes_mean",
+          "label": "the larger side, which hash reads a second time, on average",
+          "value": 117987944.73684211,
+          "unit": "By"
+        }
+      ]
+    }
+  ]
+}
