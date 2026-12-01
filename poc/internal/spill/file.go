@@ -23,6 +23,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"time"
 	"unsafe"
 
 	"github.com/z5labs/humus"
@@ -123,6 +124,8 @@ type Writer struct {
 	enc    *Encoder                 // nil for a file without blocks
 	large  bool                     // the record begun last is a block of its own
 	raw    [record.Fences + 1]int64 // the bytes of records before each fence
+	io     IO                       // the file's calls, flushed to sink once it is closed
+	sink   IOSink
 }
 
 // Create creates a run file at path, creating its directory, to be
@@ -137,15 +140,8 @@ func Create(fsys humus.FS, path string, buf []byte, enc *Encoder) (*Writer, erro
 	if err := fsys.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create run file: %w", err)
 	}
-	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
-	direct := oDirect != 0
-	f, err := fsys.OpenFile(path, flags|oDirect, 0o600)
-	if direct && errors.Is(err, errInvalid) {
-		// The filesystem doesn't do direct I/O (tmpfs before Linux 6.6,
-		// some FUSE filesystems): write through the page cache.
-		direct = false
-		f, err = fsys.OpenFile(path, flags, 0o600)
-	}
+	start := time.Now()
+	f, direct, err := openDirect(fsys, path)
 	if err != nil {
 		return nil, fmt.Errorf("create run file: %w", err)
 	}
@@ -154,8 +150,33 @@ func Create(fsys humus.FS, path string, buf []byte, enc *Encoder) (*Writer, erro
 		file.Format = enc.format
 		enc.raw = enc.raw[:0]
 	}
-	return &Writer{fsys: fsys, f: f, file: file, buf: buf[:0], direct: direct, enc: enc}, nil
+	w := &Writer{fsys: fsys, f: f, file: file, buf: buf[:0], direct: direct, enc: enc}
+	w.io.fs(FSCreate, time.Since(start))
+	return w, nil
 }
+
+// openDirect creates the file at path for writing, with direct I/O unless
+// the file system refuses it, and reports whether it got it.
+func openDirect(fsys humus.FS, path string) (*os.File, bool, error) {
+	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	direct := oDirect != 0
+	f, err := fsys.OpenFile(path, flags|oDirect, 0o600)
+	if direct && errors.Is(err, errInvalid) {
+		// The filesystem doesn't do direct I/O (tmpfs before Linux 6.6,
+		// some FUSE filesystems): write through the page cache. Linux
+		// refuses the flag only once it has created the file, so the file
+		// is removed before it is created again.
+		_ = fsys.Remove(path)
+		direct = false
+		f, err = fsys.OpenFile(path, flags, 0o600)
+	}
+	return f, direct, err
+}
+
+// CountTo makes the Writer hand the counts of its calls, the file's
+// creation among them, to sink once the file is closed, by Finish or
+// Abort.
+func (w *Writer) CountTo(sink IOSink) { w.sink = sink }
 
 // Direct reports whether the file is written with direct I/O.
 func (w *Writer) Direct() bool { return w.direct }
@@ -247,6 +268,7 @@ func (w *Writer) Err() error { return w.err }
 
 func (w *Writer) flush() {
 	w.writes++
+	start := time.Now()
 	_, err := w.f.Write(w.buf)
 	if err != nil && w.direct && errors.Is(err, errInvalid) {
 		// The filesystem took the flag at open but refuses the write.
@@ -255,6 +277,8 @@ func (w *Writer) flush() {
 			_, err = w.f.Write(w.buf)
 		}
 	}
+	// A file is written front to back, so every write continues the last.
+	w.io.call(Write, len(w.buf), true, time.Since(start))
 	w.err = err
 	w.buf = w.buf[:0]
 }
@@ -282,7 +306,9 @@ func (w *Writer) Finish() (*File, error) {
 		}
 		w.flush()
 		if w.err == nil && padded {
+			start := time.Now()
 			w.err = w.f.Truncate(w.off)
+			w.io.fs(FSTruncate, time.Since(start))
 		}
 	}
 	err := w.err
@@ -290,9 +316,11 @@ func (w *Writer) Finish() (*File, error) {
 		err = cerr
 	}
 	if err != nil {
-		_ = w.fsys.Remove(w.file.Path)
+		_ = Remove(w.fsys, w.file.Path, &w.io)
+		w.io.Flush(w.sink)
 		return nil, fmt.Errorf("write run file: %w", err)
 	}
+	w.io.Flush(w.sink)
 	for ; w.next <= record.Fences; w.next++ {
 		w.file.Fences[w.next] = w.off
 		w.raw[w.next] = w.file.Raw
@@ -316,7 +344,8 @@ func (w *Writer) Finish() (*File, error) {
 // Abort closes and removes the file.
 func (w *Writer) Abort() {
 	_ = w.f.Close()
-	_ = w.fsys.Remove(w.file.Path)
+	_ = Remove(w.fsys, w.file.Path, &w.io)
+	w.io.Flush(w.sink)
 }
 
 // Copy writes the records of m to w, in order. A record whose value its
@@ -358,9 +387,11 @@ func Copy(ctx context.Context, w *Writer, m *merge.Merger) error {
 
 // Open opens a run file for a join's or a merge's preads, with the
 // kernel's readahead off: they read exactly their buffers, and take no
-// page cache to read ahead.
-func Open(fsys humus.FS, f *File) (*os.File, error) {
+// page cache to read ahead. It counts the call in c, which may be nil.
+func Open(fsys humus.FS, f *File, c *IO) (*os.File, error) {
+	start := time.Now()
 	r, err := fsys.Open(f.Path)
+	c.fs(FSOpen, time.Since(start))
 	if err != nil {
 		return nil, fmt.Errorf("open run file: %w", err)
 	}

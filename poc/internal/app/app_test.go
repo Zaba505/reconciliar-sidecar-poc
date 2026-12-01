@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"os"
+	"slices"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -98,6 +99,27 @@ func TestInit_serves_probes_and_the_API(t *testing.T) {
 			t.Error("no \"effective limits\" record was logged")
 		}
 	})
+}
+
+func TestInit_an_unusable_data_directory_stops_startup(t *testing.T) {
+	for name, dir := range map[string]string{"missing": "nope", "a file": "tls/server.pem"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newTestEnv(t)
+				_, exit := humustest.Start(t, initForTest(e.cgroup),
+					humustest.WithApp(humus.WithHost(e.host.Host()), humus.WithTelemetry(humustest.NewTelemetry().Builder())),
+					humustest.WithEnv(e.with(map[string]string{"VENN_DATA_DIR": e.host.Path(dir)})),
+				)
+				st := <-exit
+				if st.Code() != humus.ExitConfig {
+					t.Fatalf("exit %d, want %d: %v", st.Code(), humus.ExitConfig, st.Cause())
+				}
+				if got := failedNames(st.Cause()); !slices.Equal(got, []string{"VENN_DATA_DIR"}) {
+					t.Errorf("failed variables = %q, want [VENN_DATA_DIR]: %v", got, st.Cause())
+				}
+			})
+		})
+	}
 }
 
 func TestInit_a_bad_setting_exits_78(t *testing.T) {

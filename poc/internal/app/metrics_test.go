@@ -9,6 +9,7 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,6 +25,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	collmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 
@@ -63,6 +65,9 @@ var instruments = []instrument{
 	{name: "venn.errors", kind: "Counter", unit: "{error}", attrs: []string{"rpc.method", "venn.error.reason"}, optional: runAttrs},
 	{name: "venn.run.data", kind: "Histogram", unit: "By", attrs: finalAttrs},
 	{name: "venn.run.duration", kind: "Histogram", unit: "s", attrs: slices.Concat(finalAttrs, []string{"venn.phase"})},
+	{name: "venn.run.io", kind: "Histogram", unit: "By", attrs: slices.Concat(finalAttrs, []string{"disk.io.direction"})},
+	{name: "venn.run.files", kind: "Histogram", unit: "{file}", attrs: finalAttrs},
+	{name: "venn.disk.read_streams", kind: "Histogram", unit: "{stream}", attrs: slices.Concat(runAttrs, []string{"venn.phase"})},
 }
 
 // runtimeMetrics are some of the Go runtime's metrics the sidecar exports.
@@ -389,7 +394,11 @@ func (c *collector) Export(_ context.Context, req *collmetricpb.ExportMetricsSer
 	for _, rm := range req.GetResourceMetrics() {
 		c.resource = map[string]string{}
 		for _, kv := range rm.GetResource().GetAttributes() {
-			c.resource[kv.GetKey()] = kv.GetValue().GetStringValue()
+			v := kv.GetValue().GetStringValue()
+			if b, ok := kv.GetValue().GetValue().(*commonpb.AnyValue_BoolValue); ok {
+				v = strconv.FormatBool(b.BoolValue)
+			}
+			c.resource[kv.GetKey()] = v
 		}
 		for _, sm := range rm.GetScopeMetrics() {
 			for _, m := range sm.GetMetrics() {
@@ -468,9 +477,15 @@ func TestMetrics_exported_over_otlp_and_to_the_console(t *testing.T) {
 					t.Errorf("venn.run.ended = %d in the last export, want 4", col.ended)
 				}
 				if exporter == "otlp" {
-					want := map[string]string{"service.name": "venn-sidecar", "service.instance.id": "venn-0"}
+					dir := dataDirOf(t, e.env["VENN_DATA_DIR"])
+					want := map[string]string{
+						"service.name":            "venn-sidecar",
+						"service.instance.id":     "venn-0",
+						"venn.data_dir.fs_type":   dir.FSType,
+						"venn.data_dir.direct_io": strconv.FormatBool(dir.DirectIO),
+					}
 					if !maps.Equal(col.resource, want) {
-						t.Errorf("resource %v, want %v: the instance ID run reports carry", col.resource, want)
+						t.Errorf("resource %v, want %v: the instance ID run reports carry, and the data directory's file system", col.resource, want)
 					}
 				}
 				for _, in := range instruments {

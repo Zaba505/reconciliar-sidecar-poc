@@ -104,7 +104,7 @@ Each goroutine adds to plain counters at the boundaries of what it does, and the
 
 ## Disk and IO
 
-A thin layer in `internal/spill` counts and times each read and write call, and each file created, opened or removed.
+A thin layer in `internal/spill` counts and times each read and write call, and each file created, opened, removed or truncated.
 
 | Metric | Instrument | Unit | Attributes | Recorded | Informs |
 |---|---|---|---|---|---|

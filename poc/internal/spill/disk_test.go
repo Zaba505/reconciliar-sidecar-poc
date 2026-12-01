@@ -117,7 +117,7 @@ func writeAs(t testing.TB, fsys humus.FS, path string, bufSize int, format Forma
 // them.
 func readAll(t testing.TB, fsys humus.FS, f *File, lo, hi, bufSize int) [][]byte {
 	t.Helper()
-	r, err := Open(fsys, f)
+	r, err := Open(fsys, f, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +284,7 @@ func TestCursor_property_rewinds_in_files_of_blocks(t *testing.T) {
 		bufSize := drawReadBuffer(rt, format)
 		var cs [2]*Cursor
 		for i, f := range files {
-			r, err := Open(fsys, f)
+			r, err := Open(fsys, f, nil)
 			if err != nil {
 				rt.Fatal(err)
 			}
@@ -375,7 +375,7 @@ func TestCursor_property_a_corrupt_file_of_blocks_fails_without_a_panic(t *testi
 		} else {
 			end = rapid.Int64Range(0, f.Bytes-1).Draw(rt, "end")
 		}
-		r, err := Open(fsys, f)
+		r, err := Open(fsys, f, nil)
 		if err != nil {
 			rt.Fatal(err)
 		}
@@ -435,7 +435,7 @@ func TestCursor_reads_each_byte_once(t *testing.T) {
 		{Format{Codec: Zstd, Block: 32 << 10}, 128 << 10},
 	} {
 		f := writeAs(t, fsys, filepath.Join(dir, fmt.Sprintf("%v-%d-%d.run", c.format.Codec, c.format.Block, c.bufSize)), 64<<10, c.format, recs)
-		r, err := Open(fsys, f)
+		r, err := Open(fsys, f, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -514,7 +514,7 @@ func TestCursor_rewinds_past_a_large_value(t *testing.T) {
 	large := record.Append(nil, 2, record.Left, []byte("b"), bytes.Repeat([]byte("y"), 3*Align))
 	last := record.Append(nil, 3, record.Right, []byte("c"), []byte("z"))
 	f := write(t, fsys, filepath.Join(dir, "0.run"), Align, [][]byte{small, large, last})
-	r, err := Open(fsys, f)
+	r, err := Open(fsys, f, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -554,7 +554,7 @@ func TestCursor_grows_for_a_key_larger_than_its_buffer(t *testing.T) {
 	rec := record.Append(nil, record.Hash(key), record.Right, key, bytes.Repeat([]byte("v"), 3*Align))
 	f := write(t, fsys, filepath.Join(dir, "0.run"), Align, [][]byte{rec})
 	var grown int
-	r, err := Open(fsys, f)
+	r, err := Open(fsys, f, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -575,7 +575,7 @@ func TestCursor_a_truncated_file_fails(t *testing.T) {
 	fsys, dir := newHost(t)
 	rec := record.Append(nil, 5, record.Left, []byte("key"), []byte("value"))
 	f := write(t, fsys, filepath.Join(dir, "0.run"), Align, [][]byte{rec, rec})
-	r, err := Open(fsys, f)
+	r, err := Open(fsys, f, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -601,7 +601,7 @@ func TestCopy_copies_large_values_through_the_cursor(t *testing.T) {
 		defer d.Close()
 		var srcs []merge.Source
 		for i, f := range []*File{fa, fb} {
-			r, err := Open(fsys, f)
+			r, err := Open(fsys, f, nil)
 			if err != nil {
 				rt.Fatal(err)
 			}

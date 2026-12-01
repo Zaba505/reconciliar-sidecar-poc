@@ -22,6 +22,9 @@ import (
 // cgroupMemoryMax is the cgroup v2 file holding the container's memory limit.
 const cgroupMemoryMax = "/sys/fs/cgroup/memory.max"
 
+// defaultDataDir is VENN_DATA_DIR's default.
+const defaultDataDir = "/var/lib/venn"
+
 // Settings is the sidecar's configuration, read from the VENN_ variables.
 type Settings struct {
 	// GRPC is the API server's address (VENN_LISTEN) and TLS config
@@ -30,6 +33,7 @@ type Settings struct {
 
 	HealthAddr          string      // VENN_HEALTH_ADDR
 	DataDir             string      // VENN_DATA_DIR
+	DataDirInfo         spill.Dir   // VENN_DATA_DIR's file system, as its check found it
 	MemoryLimit         int64       // VENN_MEMORY_LIMIT_BYTES
 	DiskLimit           int64       // VENN_DISK_LIMIT_BYTES; 0 until Init sets the default
 	JoinParallelism     int         // VENN_JOIN_PARALLELISM
@@ -52,6 +56,12 @@ func readSettings(ctx context.Context, s *humus.Setup, cgroupFile string) (Setti
 	fsys := s.Host.FS
 
 	cgroupLimit, hasCgroupLimit := readCgroupLimit(fsys, cgroupFile)
+	var dataDir spill.Dir
+	probeDir := func(dir string) error {
+		d, err := spill.ProbeDir(fsys, dir)
+		dataDir = d
+		return err
+	}
 
 	cfg, err := config.Struct(func(r *config.Resolver) Settings {
 		return Settings{
@@ -62,7 +72,7 @@ func readSettings(ctx context.Context, s *humus.Setup, cgroupFile string) (Setti
 				}).Validate(grpcserver.CheckTLS)),
 			},
 			HealthAddr: r.Get(env("VENN_HEALTH_ADDR").Default(":8081").Validate(grpchealth.CheckAddr)),
-			DataDir:    r.Get(env("VENN_DATA_DIR").Default("/var/lib/venn").Validate(writableDir(fsys))),
+			DataDir:    r.Get(env("VENN_DATA_DIR").Default(defaultDataDir).Validate(probeDir)),
 			MemoryLimit: r.Get(bytesVar("VENN_MEMORY_LIMIT_BYTES").
 				Or(config.Func("VENN_MEMORY_LIMIT_BYTES", func(context.Context) (int64, error) {
 					if !hasCgroupLimit {
@@ -87,6 +97,7 @@ func readSettings(ctx context.Context, s *humus.Setup, cgroupFile string) (Setti
 			LogKeys:             r.Get(env("VENN_LOG_KEYS").Parse(strconv.ParseBool).Default(false)),
 		}
 	}).Read(ctx)
+	cfg.DataDirInfo = dataDir
 	if least := cfg.SpillCodec.MinLimit(); err == nil && cfg.MemoryLimit < least {
 		err = &config.Error{Name: "VENN_SPILL_CODEC", Err: fmt.Errorf("%v needs a memory limit of at least %d bytes, and VENN_MEMORY_LIMIT_BYTES is %d", cfg.SpillCodec, least, cfg.MemoryLimit)}
 	}
@@ -129,25 +140,6 @@ func keyPair(cert []byte) func(key []byte) (*tls.Config, error) {
 			return nil, err
 		}
 		return &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}, nil
-	}
-}
-
-// writableDir returns a check that dir is a directory the sidecar can
-// create files in, by creating and removing a probe file.
-func writableDir(fsys humus.FS) func(dir string) error {
-	return func(dir string) error {
-		f, err := fsys.CreateTemp(dir, ".write-probe-*")
-		if err != nil {
-			return fmt.Errorf("not writable: %w", err)
-		}
-		name := f.Name()
-		if err := f.Close(); err != nil {
-			return fmt.Errorf("not writable: %w", err)
-		}
-		if err := fsys.Remove(name); err != nil {
-			return fmt.Errorf("not writable: %w", err)
-		}
-		return nil
 	}
 }
 

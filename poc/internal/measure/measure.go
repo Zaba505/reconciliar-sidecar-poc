@@ -12,8 +12,11 @@
 // plain counters local to the stream, and adds to the run's key sample
 // (Sample) under a lock it takes once per message, or per 128 of its records
 // that pass the sample's cutoff. The join's emitter counts each Classify's
-// results in Results, plain counters per worker merged once per task. No
-// instrument is called per record or per result.
+// results in Results, plain counters per worker merged once per task. The
+// calls to the run's files are counted by package spill, in plain counters
+// per file or join task, which it hands to the run's IO sinks (IO,
+// ClassifyIO) once the file is closed or the task done. No instrument is
+// called per record, per result, or per read or write.
 package measure
 
 import (
@@ -28,6 +31,7 @@ import (
 	vennv1 "poc/gen/venn/v1"
 	"poc/internal/metrics"
 	"poc/internal/record"
+	"poc/internal/spill"
 )
 
 // SizeClasses is the number of log2 size classes a key's or a value's
@@ -108,6 +112,9 @@ type Recorder struct {
 	ingest     time.Duration
 	seal       time.Duration
 	ended      bool // the run's end was recorded
+	// What the calls to the run's files did in each phase, counted as each
+	// file is closed or each task done.
+	io [phases]spill.IO
 }
 
 // New returns the Recorder of a run with attrs, served by the sidecar
@@ -291,8 +298,8 @@ func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration, diagnos
 	report := &vennv1.SealReport{
 		Data:        data,
 		NeedBytes:   needs.Map(),
-		Ingest:      &vennv1.Usage{WallSeconds: r.ingest.Seconds()},
-		Seal:        &vennv1.Usage{WallSeconds: wall.Seconds()},
+		Ingest:      usage(r.ingest, &r.io[ingest]),
+		Seal:        usage(wall, &r.io[seal]),
 		Sidecar:     proto.CloneOf(r.sidecar),
 		Diagnostics: diagnostics,
 	}
@@ -379,13 +386,16 @@ type Classify struct {
 	Diagnostics map[string]float64
 	// Its results' totals, counted before the request's region filter.
 	Results Results
+	// What its calls to the run's files did, from its ClassifyIO; nil if
+	// it made none.
+	IO *spill.IO
 }
 
 // Classified builds the ClassifyReport of a Classify whose join ended.
 func (r *Recorder) Classified(c Classify) *vennv1.ClassifyReport {
 	return &vennv1.ClassifyReport{
 		Results:     c.Results.Proto(),
-		Usage:       &vennv1.Usage{WallSeconds: c.Wall.Seconds()},
+		Usage:       usage(c.Wall, c.IO),
 		Workers:     uint32(max(c.Workers, 0)),
 		Diagnostics: c.Diagnostics,
 	}
@@ -404,6 +414,11 @@ func (r *Recorder) ClassifyOK(ctx context.Context, c Classify) {
 	}
 	r.ended = true
 	end := metrics.RunEnd{Data: r.data, Ingest: r.ingest, Seal: r.seal, Classify: c.Wall}
+	for p := range r.io {
+		end.IO[spill.Read] += r.io[p].Bytes[spill.Read]
+		end.IO[spill.Write] += r.io[p].Bytes[spill.Write]
+		end.Files += r.io[p].FS[spill.FSCreate]
+	}
 	r.mu.Unlock()
 	final := r.final(end.Data)
 	r.inst.RecordRunEnd(ctx, final, end)

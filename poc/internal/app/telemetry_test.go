@@ -2,11 +2,13 @@ package app
 
 import (
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/z5labs/bedrock"
 	"github.com/z5labs/humus/telemetry"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
@@ -71,5 +73,41 @@ func TestInstanceID(t *testing.T) {
 	}
 	if v, ok := res.Set().Value(semconv.ServiceInstanceIDKey); !ok || v.AsString() != "venn-7d9f8-x2bqc" {
 		t.Errorf("service.instance.id = %v (%v), want HOSTNAME's", v.Emit(), ok)
+	}
+}
+
+func TestTelemetrySettings_describe_the_data_directory(t *testing.T) {
+	dir := t.TempDir()
+	want := dataDirOf(t, dir)
+	s, err := telemetrySettings(t.Context(), bedrock.NewStaticEnvironment(map[string]string{"VENN_DATA_DIR": dir}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := resource.New(t.Context(), s.ResourceOptions...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := res.Set().Value(dataDirFSTypeKey); !ok || v.AsString() != want.FSType {
+		t.Errorf("venn.data_dir.fs_type = %v (%v), want %q, the file system holding %s", v.Emit(), ok, want.FSType, dir)
+	}
+	if v, ok := res.Set().Value(dataDirDirectIOKey); !ok || v.AsBool() != want.DirectIO {
+		t.Errorf("venn.data_dir.direct_io = %v (%v), want %v", v.Emit(), ok, want.DirectIO)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Errorf("data dir holds %v after the probe (%v), want nothing", entries, err)
+	}
+
+	// A directory that can't be written leaves them out, for Init's check
+	// to fail on.
+	s, err = telemetrySettings(t.Context(), bedrock.NewStaticEnvironment(map[string]string{"VENN_DATA_DIR": filepath.Join(dir, "missing")}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = resource.New(t.Context(), s.ResourceOptions...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := res.Set().Value(dataDirFSTypeKey); ok {
+		t.Errorf("resource %v describes a data directory that doesn't exist", res.Set().Encoded(attribute.DefaultEncoder()))
 	}
 }

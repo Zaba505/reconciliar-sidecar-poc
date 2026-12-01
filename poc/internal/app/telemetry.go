@@ -13,8 +13,10 @@ import (
 
 	"github.com/z5labs/bedrock"
 	"github.com/z5labs/bedrock/config"
+	"github.com/z5labs/humus"
 	"github.com/z5labs/humus/telemetry"
 	"go.opentelemetry.io/contrib/instrumentation/runtime"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/stdout/stdoutmetric"
 	"go.opentelemetry.io/otel/log"
@@ -26,6 +28,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+
+	"poc/internal/spill"
 )
 
 // serviceName is the service.name of the sidecar's telemetry.
@@ -41,8 +45,9 @@ var logLevels = map[string]log.Severity{
 
 // Telemetry is the sidecar's telemetry.Builder. Logs go to stdout as JSON.
 // VENN_METRICS_EXPORTER sets where metrics go, and VENN_LOG_LEVEL the
-// lowest severity logged. The resource is service.name and
-// service.instance.id (instanceID).
+// lowest severity logged. The resource is service.name,
+// service.instance.id (instanceID), and the data directory's
+// venn.data_dir.fs_type and venn.data_dir.direct_io (dataDirAttributes).
 func Telemetry(ctx context.Context, p bedrock.Process, dial telemetry.Dialer) (telemetry.SDK, error) {
 	s, err := telemetrySettings(ctx, p.Environment)
 	if err != nil {
@@ -245,12 +250,40 @@ func telemetrySettings(ctx context.Context, env bedrock.Environment) (telemetry.
 	}
 	s := telemetry.DefaultSettings()
 	s.ServiceName = serviceName
+	var attrs []attribute.KeyValue
 	if id := instanceID(env); id != "" {
-		s.ResourceOptions = []resource.Option{resource.WithAttributes(semconv.ServiceInstanceID(id))}
+		attrs = append(attrs, semconv.ServiceInstanceID(id))
+	}
+	attrs = append(attrs, dataDirAttributes(env, humus.OSHost().FS)...)
+	if len(attrs) > 0 {
+		s.ResourceOptions = []resource.Option{resource.WithAttributes(attrs...)}
 	}
 	s.Metrics = v.metrics
 	s.LogLevel = v.level
 	return s, nil
+}
+
+// The resource attributes describing the data directory.
+const (
+	dataDirFSTypeKey   = attribute.Key("venn.data_dir.fs_type")
+	dataDirDirectIOKey = attribute.Key("venn.data_dir.direct_io")
+)
+
+// dataDirAttributes returns venn.data_dir.fs_type and
+// venn.data_dir.direct_io of VENN_DATA_DIR on fsys. humus builds the
+// resource before Init runs, so the directory is probed here as well as by
+// Init's check of it. If the probe fails there are none: Init's check
+// fails too, and stops startup naming VENN_DATA_DIR.
+func dataDirAttributes(env bedrock.Environment, fsys humus.FS) []attribute.KeyValue {
+	dir, err := env.Value("VENN_DATA_DIR")
+	if err != nil || dir == "" {
+		dir = defaultDataDir
+	}
+	d, err := spill.ProbeDir(fsys, dir)
+	if err != nil {
+		return nil
+	}
+	return []attribute.KeyValue{dataDirFSTypeKey.String(d.FSType), dataDirDirectIOKey.Bool(d.DirectIO)}
 }
 
 // instanceID returns the sidecar's service.instance.id, which run reports

@@ -280,6 +280,8 @@ func TestAPI_lifecycle(t *testing.T) {
 			MaxRuns:           5,
 			SpillCodec:        "s2",
 		}
+		dir := dataDirOf(t, a.env.env["VENN_DATA_DIR"])
+		sidecar.DataDirFsType, sidecar.DataDirDirectIo = dir.FSType, dir.DirectIO
 		var first *vennv1.SealRunResponse
 		for i := range 2 {
 			sealed, err := a.client.SealRun(ctx, &vennv1.SealRunRequest{RunId: id})

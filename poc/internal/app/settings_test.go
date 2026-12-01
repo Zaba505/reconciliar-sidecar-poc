@@ -88,6 +88,8 @@ func TestReadSettings_explicit_values(t *testing.T) {
 		SpillCodec:          spill.Zstd,
 		LogKeys:             true,
 	}
+	// What the data directory's check found of its file system.
+	want.DataDirInfo = dataDirOf(t, want.DataDir)
 	if cfg.GRPC.Addr != ":7443" {
 		t.Errorf("GRPC.Addr = %q, want :7443", cfg.GRPC.Addr)
 	}

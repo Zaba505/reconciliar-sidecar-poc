@@ -35,6 +35,9 @@ type MergeStats struct {
 	Merges  int   // files written
 	Bytes   int64 // in them
 	Skipped bool  // merges were left undone for want of memory
+	// Streams is the most files a merge read at once, its fan; 0 if
+	// Compact began none.
+	Streams int
 }
 
 // Compact merges the run files of buf, which is sealed and in files only,
@@ -75,7 +78,7 @@ func Compact(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buf
 				best, bestSize = i-fan+1, size
 			}
 		}
-		f, err := mergeFiles(ctx, pool, fsys, files, runs[best:best+fan], budget)
+		f, err := mergeFiles(ctx, pool, fsys, files, runs[best:best+fan], budget, opts.IO)
 		if errors.Is(err, mem.ErrExhausted) {
 			// Merging only makes the Join faster, which reads the files as
 			// they are, with smaller buffers or fewer workers.
@@ -83,8 +86,10 @@ func Compact(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buf
 			return st, nil
 		}
 		if err != nil {
+			st.Streams = max(st.Streams, fan)
 			return st, err
 		}
+		st.Streams = max(st.Streams, fan)
 		buf.Replace(best, best+fan, f)
 		files.Remove(runs[best : best+fan])
 		st.Merges++
@@ -96,8 +101,9 @@ func Compact(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buf
 func mergeBuffer(files []*spill.File) int { return max(mergeReadBuf, spill.MinBuffer(files)) }
 
 // mergeFiles writes the records of runs to one new file, with read buffers
-// that take at most budget bytes.
-func mergeFiles(ctx context.Context, pool *mem.Pool, fsys humus.FS, files Files, runs []*spill.File, budget int64) (*spill.File, error) {
+// that take at most budget bytes. Its reads and opens go to sink once its
+// files are closed.
+func mergeFiles(ctx context.Context, pool *mem.Pool, fsys humus.FS, files Files, runs []*spill.File, budget int64, sink spill.IOSink) (*spill.File, error) {
 	fan := len(runs)
 	bufSize := int(min(budget/int64(fan), maxReadBuf)) &^ (spill.Align - 1)
 	if least := max(minReadBuf, spill.MinBuffer(runs)); bufSize < least {
@@ -128,20 +134,23 @@ func mergeFiles(ctx context.Context, pool *mem.Pool, fsys humus.FS, files Files,
 		return make([]byte, n), nil
 	}
 	var opened []*os.File
+	var io spill.IO
 	dec := spill.NewDecoder(runs)
 	defer func() {
 		for _, f := range opened {
 			_ = f.Close()
 		}
 		dec.Close()
+		io.Flush(sink)
 	}()
 	for i, r := range runs {
-		f, err := spill.Open(fsys, r)
+		f, err := spill.Open(fsys, r, &io)
 		if err != nil {
 			return nil, err
 		}
 		opened = append(opened, f)
 		c := spill.NewFileCursor(f, r, uint64(i), slab[i*bufSize:(i+1)*bufSize:(i+1)*bufSize], grow, dec)
+		c.CountIn(&io)
 		if err := c.Reset(0, r.Bytes); err != nil {
 			return nil, err
 		}
