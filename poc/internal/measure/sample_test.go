@@ -21,15 +21,19 @@ type rec struct {
 }
 
 // add hands recs to s as the run manager does: only those whose hash is at
-// or below the cutoff, a batch at a time.
+// or below the cutoff, a batch at a time, telling it of a key above.
 func add(s *Sample, recs []rec) {
 	const batch = 64
 	for len(recs) > 0 {
 		n := min(batch, len(recs))
 		var pass []rec
 		for _, r := range recs[:n] {
-			if h := record.Hash(r.key); len(r.key) > 0 && h <= s.Cutoff() {
+			switch h := record.Hash(r.key); {
+			case len(r.key) == 0:
+			case h <= s.Cutoff():
 				pass = append(pass, r)
+			default:
+				s.Skipped()
 			}
 		}
 		for len(pass) > 0 {
@@ -182,6 +186,27 @@ func TestSample_estimates_within_their_stated_error(t *testing.T) {
 	}
 }
 
+// TestSample_estimates_dont_depend_on_the_order_keys_arrive_in gives the
+// same records shuffled and in the order of their hashes, in which the
+// sample's first keys are its last, so that the cutoff leaves every later
+// key out before Add: the sample, and so the estimates, are the same.
+func TestSample_estimates_dont_depend_on_the_order_keys_arrive_in(t *testing.T) {
+	recs := generate(rand.New(rand.NewPCG(5, 6)), 40_000, 0.3, 0.2, 4)
+	shuffled := &NewKeys().Sample
+	add(shuffled, recs)
+	sorted := slices.Clone(recs)
+	slices.SortStableFunc(sorted, func(a, b rec) int { return cmp.Compare(record.Hash(a.key), record.Hash(b.key)) })
+	inOrder := &NewKeys().Sample
+	add(inOrder, sorted)
+	a, b := shuffled.Shape(), inOrder.Shape()
+	if a.LeftOnly != b.LeftOnly || a.RightOnly != b.RightOnly || a.Both != b.Both || a.RecordsPerKeyMean != b.RecordsPerKeyMean {
+		t.Errorf("in hash order: %d, %d, %d keys and %v records per key; shuffled: %d, %d, %d and %v", b.LeftOnly, b.RightOnly, b.Both, b.RecordsPerKeyMean, a.LeftOnly, a.RightOnly, a.Both, a.RecordsPerKeyMean)
+	}
+	if total := b.LeftOnly + b.RightOnly + b.Both; total <= SampleKeys {
+		t.Errorf("%d distinct keys estimated from records in hash order, for 40,000", total)
+	}
+}
+
 // bottomK returns the SampleKeys keys of want of the smallest hashes, two of
 // a hash in byte order.
 func bottomK(want truth) []*sampled {
@@ -219,6 +244,13 @@ func TestSample_a_sampled_key_has_every_record_counted(t *testing.T) {
 			slices.SortStableFunc(recs, func(a, b rec) int { return strings.Compare(string(a.key), string(b.key)) })
 			return recs
 		}},
+		{"smallest hashes first", func(rng *rand.Rand) []rec {
+			// The first keys are the sample's: every later one is left out
+			// by the cutoff, and never reaches Add.
+			recs := generate(rng, 30_000, 0.3, 0.2, 5)
+			slices.SortStableFunc(recs, func(a, b rec) int { return cmp.Compare(record.Hash(a.key), record.Hash(b.key)) })
+			return recs
+		}},
 		{"largest hashes first", func(rng *rand.Rand) []rec {
 			// Every key is admitted, and then evicted by a smaller one.
 			recs := generate(rng, 30_000, 0.3, 0.2, 5)
@@ -253,7 +285,11 @@ func TestSample_a_sampled_key_has_every_record_counted(t *testing.T) {
 					// add, but summing what Add returns.
 					for _, r := range part {
 						h := record.Hash(r.key)
-						if len(r.key) == 0 || h > s.Cutoff() {
+						if len(r.key) == 0 {
+							continue
+						}
+						if h > s.Cutoff() {
+							s.Skipped()
 							continue
 						}
 						d := s.Add(r.side, 1, func(int) (uint64, []byte, int) { return h, r.key, r.value })
@@ -287,8 +323,8 @@ func TestSample_a_sampled_key_has_every_record_counted(t *testing.T) {
 			if delta != bytes || s.held != bytes {
 				t.Errorf("Add returned %d bytes of copies of keys in all, and holds %d; want the %d of the keys held", delta, s.held, bytes)
 			}
-			if dropped := len(want.keys) > SampleKeys; s.dropped != dropped {
-				t.Errorf("dropped %v with %d distinct keys", s.dropped, len(want.keys))
+			if dropped := len(want.keys) > SampleKeys; (s.dropped || s.skipped.Load()) != dropped {
+				t.Errorf("dropped %v, skipped %v, with %d distinct keys", s.dropped, s.skipped.Load(), len(want.keys))
 			}
 			if len(want.keys) <= SampleKeys {
 				shape := s.Shape()
@@ -417,6 +453,9 @@ func TestKeys_Free(t *testing.T) {
 	}
 	if d := k.Add(record.Left, 1, func(int) (uint64, []byte, int) { return 1, []byte("z"), 0 }); d != 0 {
 		t.Errorf("Add after Free returned %d", d)
+	}
+	if shape := k.Shape(); len(shape.Keys) != 0 || shape.LeftOnly+shape.RightOnly+shape.Both != 0 {
+		t.Errorf("Shape after Free: %+v, want it empty", shape)
 	}
 	if KeysBytes > 90<<10 {
 		t.Errorf("a run's key sample and hash ranges take %d bytes, want about 86 KiB", KeysBytes)

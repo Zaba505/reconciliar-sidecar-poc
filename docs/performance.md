@@ -49,7 +49,7 @@ In a real pipeline, reading the source can overlap with Ingest, and processing r
 
 ## What measuring costs
 
-Gathering the data shape at Ingest ([proposal v2](proposal/v2/metrics.md#data-shape), [open question 5](proposal/v2/open-questions.md#5-the-cost-of-measuring-at-ingest)) costs about **6 ns per record** on the smallest records of a run of many keys, and about **15 ns** where every record is of a key in the key sample, its worst case, on the smallest records, where its share is largest. Both are within the proposal's budget of 10 to 15 ns, the worst case at its top. It covers the whole data shape: each side's totals, log2 size classes of keys and values, order breaks, arrival, the key sample and the hash ranges. The POC gathers on every record.
+Gathering the data shape at Ingest ([proposal v2](proposal/v2/metrics.md#data-shape), [open question 5](proposal/v2/open-questions.md#5-the-cost-of-measuring-at-ingest)) costs about **8 ns per record** on the smallest records of a run of many keys, within the proposal's budget of 10 to 15 ns. It costs about **16 ns** where every record is of a key in the key sample, its worst case: at the top of the budget, or a little over it. Both are on the smallest records, where the share is largest. It covers the whole data shape: each side's totals, log2 size classes of keys and values, order breaks, arrival, the key sample and the hash ranges. The POC gathers on every record.
 
 What the key sample costs depends on how many records pass its cutoff. Each record costs a comparison of its hash with the cutoff, and an add to its hash range. A record that passes is added to the sample, a message's at a time under one lock, which looks its key up in a table. In a run of many keys the sample fills with its first 1,024 distinct keys, and then fewer and fewer records pass: once D distinct keys have arrived, about 1,024 in every D. In a run of fewer than 1,024 keys, every record passes.
 
@@ -57,10 +57,10 @@ What the key sample costs depends on how many records pass its cutoff. Each reco
 
 | Keys | `v1`, ns per record | `shape`, ns per record | Difference |
 |---|---|---|---|
-| 1 byte, 256 of them | 172.9 ± 3% | 188.1 ± 3% | 15.2 ns, 9% |
-| 8 bytes, all distinct | 89.56 ± 0% | 95.76 ± 0% | 6.2 ns, 7% |
+| 1 byte, 256 of them | 169.3 ± 2% | 185.6 ± 6% | 16.3 ns, 10% |
+| 8 bytes, all distinct | 88.89 ± 0% | 96.75 ± 0% | 7.9 ns, 9% |
 
-Each figure is benchstat's median and its 95% interval. The 1-byte keys' intervals are about 5 ns wide, so their difference is a rough figure; the 8-byte keys' are tight. The 1-byte keys cost more per record in both variants because a block of many records of one key takes longer to sort. Before the key sample and the hash ranges, the 1-byte keys' difference was 6 to 10 ns. The benchmark leaves out gRPC's decoding of the message, which a real Ingest also pays per record, so the share of a real Ingest is smaller. Run it with:
+Each figure is benchstat's median and its 95% interval. The 1-byte keys' `shape` interval is about ±11 ns, so their difference is a rough figure; the 8-byte keys' intervals are tight. The 1-byte keys cost more per record in both variants because a block of many records of one key takes longer to sort. Before the key sample and the hash ranges, the 1-byte keys' difference was 6 to 10 ns. The benchmark leaves out gRPC's decoding of the message, which a real Ingest also pays per record, so the share of a real Ingest is smaller. Run it with:
 
 ```sh
 cd poc && go test ./internal/run -run '^$' -bench BenchmarkIngest_smallest_records -benchtime 20000x -count 12 -cpu 1

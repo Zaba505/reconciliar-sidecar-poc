@@ -332,8 +332,8 @@ type Run struct {
 	committed  uint32
 	totals     [2]sideTotals
 	// keys is the run's key sample and hash ranges, from its first Ingest
-	// message, which reserves them under keysMu, to its Seal or its
-	// deletion, which release them.
+	// message, which reserves them under keysMu, to its Seal, its failure
+	// or its deletion, which release them.
 	keys        *measure.Keys
 	sealed      *vennv1.SealRunResponse
 	classifying bool
@@ -593,6 +593,7 @@ func (r *Run) BeginIngest() (*Ingest, error) {
 			r.mu.Lock()
 			if r.state == Open && !r.deleted {
 				r.state = Failed
+				r.freeKeys()
 			}
 			r.mu.Unlock()
 		}
@@ -620,8 +621,8 @@ func (in *Ingest) release() {
 }
 
 // Append appends one message's records to side. size is the decoded
-// message's size, at least its keys' bytes, which is reserved while its
-// records are copied. The run's first message reserves its key sample and
+// message's size, which is reserved while its records are copied: at least
+// its keys' bytes. The run's first message reserves its key sample and
 // hash ranges too. Each key is hashed once, here, and its hash handed to the
 // buffer.
 func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64) error {
@@ -649,6 +650,14 @@ func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64)
 	grow := int64(0)
 	if n := len(records); shape && n > 0 {
 		grow = max(int64(len(records[n-1].GetKey()))-int64(cap(in.last[side])), 0)
+		// The message's reservation covers the copies of keys it admits to
+		// the key sample, which it keeps: size must be at least its keys'
+		// bytes, as a decoded message's size is.
+		var keyBytes int64
+		for _, rec := range records {
+			keyBytes += int64(len(rec.GetKey()))
+		}
+		size = max(size, keyBytes)
 	}
 	if shape && keys == nil {
 		var err error
@@ -664,26 +673,34 @@ func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64)
 	}
 	// kept is what the copies of keys this message's records admitted to
 	// the sample take, less what the keys they evicted took: kept from the
-	// message's reservation, which covers them, rather than released.
+	// message's reservation, which covers them, rather than released. It
+	// is at most the message's keys' bytes, and so at most size.
 	var kept int64
-	defer func() { in.releaseMessage(size + grow - kept) }()
+	defer func() { pool.Release(size + grow - kept) }()
 	hash := r.m.hash
 	// The buffer may ask for a record more than once, in order, so the
 	// last hash is kept. Asking for record i means every record before it
 	// was accepted.
 	hashed, h := -1, uint64(0)
+	// skipped is the first record of a non-empty key above the sample's
+	// cutoff, or -1.
+	skipped := -1
 	n, err := r.buf.Append(side, len(records), func(i int) (uint64, []byte, []byte) {
 		k, v := records[i].GetKey(), records[i].GetValue()
 		if i != hashed {
 			hashed, h = i, hash(k)
 			if shape {
 				in.ranges[side][measure.HashRange(h)] += uint64(len(k) + len(v))
-				if len(k) > 0 && keys != nil && h <= keys.Cutoff() {
+				switch {
+				case len(k) == 0 || keys == nil:
+				case h <= keys.Cutoff():
 					if in.np == len(in.pending) {
 						kept += in.flush(keys, side, records)
 					}
 					in.pending[in.np] = candidate{hash: h, i: i}
 					in.np++
+				case skipped < 0:
+					skipped = i
 				}
 			}
 		}
@@ -700,6 +717,11 @@ func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64)
 			}
 		}
 		kept += in.flush(keys, side, records)
+		if skipped >= 0 && skipped < n {
+			// An accepted key the sample left out: the run has more keys
+			// than it holds.
+			keys.Skipped()
+		}
 	}
 	if n > 0 {
 		in.accepted = true
@@ -777,19 +799,6 @@ func (in *Ingest) flush(keys *measure.Keys, side record.Side, records []*vennv1.
 		rec := records[p[j].i]
 		return p[j].hash, rec.GetKey(), len(rec.GetValue())
 	})
-}
-
-// releaseMessage releases n bytes of a message's reservation: its size,
-// less what the copies of keys its records admitted to the key sample take,
-// plus what the keys they evicted took. n is negative only if the message's
-// size understated its keys, which it can't as decoded: then the rest is
-// reserved, if it fits.
-func (in *Ingest) releaseMessage(n int64) {
-	if n >= 0 {
-		in.r.m.pool.Release(n)
-		return
-	}
-	_ = in.r.m.pool.TryReserve(-n)
 }
 
 // count adds recs, records of side that were accepted, to the stream's
@@ -894,6 +903,8 @@ func (in *Ingest) Abandon() {
 	r.rec.StreamEnded()
 	if (in.accepted || in.failRun) && r.state == Open {
 		r.state = Failed
+		// A failed run is never sealed: it needs its key sample no more.
+		r.freeKeys()
 	}
 	r.mu.Unlock()
 	in.release()

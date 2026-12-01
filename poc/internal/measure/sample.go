@@ -91,10 +91,13 @@ const tableSlots = 2 * SampleKeys
 // The cutoff only falls, as keys of smaller hashes arrive, so a key that is
 // in the sample at the end had every one of its records counted: a record
 // whose hash is above the cutoff is of a key the sample can never hold
-// again. A caller compares each record's hash with Cutoff, and hands Add
-// only those at or below it.
+// again. A caller compares each record's hash with Cutoff, hands Add only
+// those at or below it, and calls Skipped for a non-empty key above it.
 type Sample struct {
 	cutoff atomic.Uint64
+	// skipped says a caller left out a key above the cutoff, which is set
+	// only once the sample is full: so the run has more keys than it.
+	skipped atomic.Bool
 
 	mu sync.Mutex
 	n  int
@@ -146,12 +149,24 @@ func (k *Keys) Free() int64 {
 	for i := range k.n {
 		k.keys[i] = sampled{}
 	}
+	k.n, k.dropped = 0, false
+	k.table = [tableSlots]uint16{}
 	return n
 }
 
 // Cutoff returns the largest hash the sample may still admit. Reading it
 // takes no lock.
 func (s *Sample) Cutoff() uint64 { return s.cutoff.Load() }
+
+// Skipped records that a caller left out a non-empty key whose hash is
+// above the cutoff. A sample whose first keys were the run's smallest
+// admits no other, and only this tells it the run had more. It takes no
+// lock, and writes only the first time.
+func (s *Sample) Skipped() {
+	if !s.skipped.Load() {
+		s.skipped.Store(true)
+	}
+}
 
 // fieldOverhead is what a value of n bytes adds to a Match beyond its bytes:
 // a one-byte tag and its length, as sort_merge measures a Match for
@@ -332,7 +347,7 @@ type KeyShape struct {
 }
 
 // Shape returns what the sample estimates. It is called once ingest is
-// over.
+// over. After Free it is empty.
 func (s *Sample) Shape() KeyShape {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -366,7 +381,7 @@ func (s *Sample) Shape() KeyShape {
 		}
 	}
 	shape.LeftOnly, shape.RightOnly, shape.Both = regions[0], regions[1], regions[2]
-	if s.dropped {
+	if s.dropped || s.skipped.Load() {
 		// The k-th smallest of D uniform hashes, as a share of the hash's
 		// range, is about k/D, so the run has about (k-1)/u distinct keys,
 		// u the largest sampled hash's share; the estimate's relative

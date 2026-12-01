@@ -1,9 +1,11 @@
 package run
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -160,6 +162,15 @@ func TestShape_matches_direct_counts(t *testing.T) {
 	}
 	if n, v := observed(t, tel, "venn.ingest.sides.overlap"); n != 1 || v != want.SidesOverlap {
 		t.Errorf("venn.ingest.sides.overlap: %d points of %v, want one of %v", n, v, want.SidesOverlap)
+	}
+	// More keys than the sample holds: the estimates, the same in both.
+	if want.KeysLeftOnly+want.KeysRightOnly+want.KeysBoth <= measure.SampleKeys {
+		t.Fatal("the test's input has too few keys for the estimates")
+	}
+	for region, keys := range map[string]uint64{"left_only": want.KeysLeftOnly, "right_only": want.KeysRightOnly, "both": want.KeysBoth} {
+		if n, v := observed(t, tel, "venn.data.keys", metrics.RegionKey.String(region)); n != 1 || v != float64(keys) {
+			t.Errorf("venn.data.keys{%s}: %d points of %v, want one of %d", region, n, v, keys)
+		}
 	}
 	msgs := append(slices.Clone(first), second...)
 	for _, side := range []record.Side{record.Left, record.Right} {
@@ -456,10 +467,31 @@ func TestShape_the_key_sample_is_reserved_with_the_first_Ingest_message(t *testi
 		t.Errorf("%d bytes in use once the run that ingested was deleted, want the %d before it did", got, before)
 	}
 
+	// A run that fails is never sealed: it releases its sample when it
+	// fails.
+	_, failed := e.create(t)
+	in, err := failed.BeginIngest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := in.Append(record.Left, records(record.Left, "a"), 100); err != nil {
+		t.Fatal(err)
+	}
+	if failed.keys == nil {
+		t.Fatal("no key sample after the run's first message")
+	}
+	in.Abandon()
+	if failed.keys != nil {
+		t.Error("the failed run still has its key sample")
+	}
+	if _, err := failed.Seal(); reason(err) != vennv1.ErrorReason_ERROR_REASON_RUN_FAILED {
+		t.Fatalf("Seal of the failed run: %v", err)
+	}
+
 	// A first message without room for the sample fails for memory, with
 	// no record accepted, and leaves the run OPEN, with no sample.
 	_, r = e.create(t)
-	in, err := r.BeginIngest()
+	in, err = r.BeginIngest()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,6 +509,35 @@ func TestShape_the_key_sample_is_reserved_with_the_first_Ingest_message(t *testi
 	}
 	if _, err := r.Seal(); err != nil {
 		t.Errorf("a message refused for the key sample's memory must leave the run OPEN: %v", err)
+	}
+}
+
+// TestShape_keys_in_hash_order_are_estimated ingests a run's keys in the
+// order of their hashes, so that the key sample's first keys are its last
+// and every later key falls above its cutoff: the run's distinct keys are
+// still estimated, and not taken to be the 1,024 the sample holds.
+func TestShape_keys_in_hash_order_are_estimated(t *testing.T) {
+	const keys = 20_000
+	var recs []oracle.Record
+	for i := range keys {
+		recs = append(recs, oracle.Record{Side: oracle.Side(i % 2), Key: fmt.Appendf(nil, "key %d", i)})
+	}
+	slices.SortFunc(recs, func(a, b oracle.Record) int { return cmp.Compare(record.Hash(a.Key), record.Hash(b.Key)) })
+	e := newEnv(t, 1<<30)
+	_, r := e.create(t)
+	// Messages of 512 records fill the sample exactly at the end of the
+	// second: no later key reaches it.
+	msgs, _ := messages(recs, 512)
+	sendStream(t, r, msgs)
+	sealed, err := r.Seal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := sealed.GetReport().GetData()
+	// Within 4 standard errors of the estimate, 1/sqrt(1,022) each.
+	total := float64(d.GetKeysLeftOnly() + d.GetKeysRightOnly() + d.GetKeysBoth())
+	if bound := 4 / math.Sqrt(measure.SampleKeys-2); math.Abs(total/keys-1) > bound {
+		t.Errorf("%v distinct keys estimated, want %d within %.1f%%", total, keys, 100*bound)
 	}
 }
 
