@@ -6,12 +6,16 @@
 //
 // A Recorder is the one the engine interface's Env will carry
 // (docs/proposal/v2/engine.md). Today the run manager (internal/run) calls
-// it: as each Ingest stream begins and ends, when the run is sealed, and as
-// each Classify ends.
+// it: as each Ingest stream begins and ends, as each Ingest message
+// arrives, when the run is sealed, and as each Classify ends. The run
+// manager gathers each stream's data shape (Side) in plain counters local to
+// the stream, so that no instrument is called per record.
 package measure
 
 import (
 	"context"
+	"math/bits"
+	"slices"
 	"sync"
 	"time"
 
@@ -22,12 +26,28 @@ import (
 	"poc/internal/record"
 )
 
-// Side is one side's totals, which the run manager counts as Ingest hands
-// it records.
+// SizeClasses is the number of log2 size classes a key's or a value's
+// size is counted in: class 0 is 0 bytes, class i holds 2^(i-1) up to
+// 2^i - 1 bytes, and the last class every size from 2^31 bytes up. A
+// message can't hold a key or a value as large as that, so no class but the
+// last is ever shared.
+const SizeClasses = 33
+
+// SizeClass returns the log2 size class of n bytes.
+func SizeClass(n int) int { return min(bits.Len(uint(n)), SizeClasses-1) }
+
+// Side is one side's data shape, which the run manager gathers as Ingest
+// hands it records: per stream, merged into the run's when the stream
+// commits.
 type Side struct {
 	Records    uint64 // every record, empty-key ones included
 	KeyBytes   uint64
 	ValueBytes uint64
+	// Records whose key sorts before the previous key on its stream and
+	// side, in unsigned byte order. The run manager counts them.
+	OrderBreaks uint64
+	// Keys and values per log2 size class (SizeClass).
+	KeySizes, ValueSizes [SizeClasses]uint64
 }
 
 // Add counts one record of key and value.
@@ -35,17 +55,24 @@ func (s *Side) Add(key, value []byte) {
 	s.Records++
 	s.KeyBytes += uint64(len(key))
 	s.ValueBytes += uint64(len(value))
+	s.KeySizes[SizeClass(len(key))]++
+	s.ValueSizes[SizeClass(len(value))]++
 }
 
-// Merge adds o's totals to s's.
-func (s *Side) Merge(o Side) {
+// Merge adds o's counts to s's.
+func (s *Side) Merge(o *Side) {
 	s.Records += o.Records
 	s.KeyBytes += o.KeyBytes
 	s.ValueBytes += o.ValueBytes
+	s.OrderBreaks += o.OrderBreaks
+	for i := range SizeClasses {
+		s.KeySizes[i] += o.KeySizes[i]
+		s.ValueSizes[i] += o.ValueSizes[i]
+	}
 }
 
 // Bytes returns the side's key and value bytes.
-func (s Side) Bytes() uint64 { return s.KeyBytes + s.ValueBytes }
+func (s *Side) Bytes() uint64 { return s.KeyBytes + s.ValueBytes }
 
 // Recorder keeps one run's measurements. It is safe for concurrent use.
 type Recorder struct {
@@ -56,10 +83,22 @@ type Recorder struct {
 	mu sync.Mutex
 	// From the first Ingest message to the end of the last stream.
 	ingestStart, ingestEnd time.Time
-	sealed                 bool
-	data                   uint64 // both sides' bytes, once sealed
-	ingest, seal           time.Duration
-	ended                  bool // the run's end was recorded
+	// events numbers the starts and ends of the run's streams, in order, and
+	// committed holds the [start, end] of each stream that committed.
+	events    uint64
+	committed [][2]uint64
+	// Arrival, in the order Arrived was called: the key and value bytes
+	// accepted so far, and per side, those accepted before its first message
+	// and by the end of its last.
+	arrived    uint64
+	started    [2]bool
+	firstAfter [2]uint64 // the bytes accepted before the side's first message
+	lastBy     [2]uint64 // the bytes accepted by the end of the side's last
+	sealed     bool
+	data       uint64 // both sides' bytes, once sealed
+	ingest     time.Duration
+	seal       time.Duration
+	ended      bool // the run's end was recorded
 }
 
 // New returns the Recorder of a run with attrs, served by the sidecar
@@ -75,34 +114,131 @@ func New(inst *metrics.Instruments, attrs metrics.Run, sidecar *vennv1.Sidecar) 
 // Attrs returns the attributes of every metric about the run.
 func (r *Recorder) Attrs() metrics.Run { return r.attrs }
 
+// Stream is an Ingest stream, as StreamBegan returned it.
+type Stream struct{ start uint64 }
+
 // StreamBegan marks an Ingest stream's first message. The first of the
-// run's begins its ingest phase.
-func (r *Recorder) StreamBegan() {
+// run's begins its ingest phase. The stream ends with StreamCommitted or
+// StreamEnded.
+func (r *Recorder) StreamBegan() Stream {
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.ingestStart.IsZero() {
 		r.ingestStart = now
 	}
+	r.events++
+	return Stream{start: r.events}
 }
 
-// StreamEnded marks the end of an Ingest stream, committed or not. The
-// last of the run's ends its ingest phase.
+// StreamEnded marks the end of an Ingest stream that didn't commit. The
+// last of the run's streams ends its ingest phase. Nothing the stream
+// gathered is recorded: a stream that fails adds nothing to the run.
 func (r *Recorder) StreamEnded() {
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.end(now)
+}
+
+// end marks a stream's end at now. r.mu must be held.
+func (r *Recorder) end(now time.Time) {
 	if now.After(r.ingestEnd) {
 		r.ingestEnd = now
 	}
+	r.events++
 }
 
-// Sealed builds the run's SealReport: sides are its totals, and wall is the
-// time the SealRun that sealed it took. It is called once, when the run is
-// sealed.
-func (r *Recorder) Sealed(sides [2]Side, wall time.Duration) *vennv1.SealReport {
+// StreamCommitted marks the end of stream, which committed: sides is the
+// data shape it gathered, which the run manager merges into the run's. It
+// records the stream's metrics: its records per size class, and each of
+// its sides' order breaks.
+func (r *Recorder) StreamCommitted(ctx context.Context, stream Stream, sides *[2]Side) {
+	now := time.Now()
+	r.mu.Lock()
+	r.end(now)
+	r.committed = append(r.committed, [2]uint64{stream.start, r.events})
+	r.mu.Unlock()
+
+	var shape [2]metrics.StreamSide
+	for s := range sides {
+		shape[s] = metrics.StreamSide{
+			Side:        record.Side(s).String(),
+			Records:     sides[s].Records,
+			OrderBreaks: sides[s].OrderBreaks,
+			KeySizes:    sides[s].KeySizes[:],
+			ValueSizes:  sides[s].ValueSizes[:],
+		}
+	}
+	r.inst.RecordStream(ctx, r.attrs, shape)
+}
+
+// Message records one Ingest message of side, of size bytes as decoded.
+func (r *Recorder) Message(ctx context.Context, side record.Side, size int64) {
+	r.inst.IngestMessage(ctx, r.attrs, side.String(), size)
+}
+
+// Arrived marks that one message's records of side were accepted, bytes
+// of keys and values. A run's calls give the order its bytes arrived in,
+// from which Sealed works out the share that arrived while both sides were
+// arriving.
+func (r *Recorder) Arrived(side record.Side, bytes uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !r.started[side] {
+		r.started[side] = true
+		r.firstAfter[side] = r.arrived
+	}
+	r.arrived += bytes
+	r.lastBy[side] = r.arrived
+}
+
+// overlap returns the share of the bytes that arrived while both sides
+// were arriving: from the first message of the side that began last to the
+// last message of the side that ended first, both included. r.mu must be
+// held.
+func (r *Recorder) overlap() float64 {
+	if !r.started[record.Left] || !r.started[record.Right] || r.arrived == 0 {
+		return 0
+	}
+	from := max(r.firstAfter[record.Left], r.firstAfter[record.Right])
+	to := min(r.lastBy[record.Left], r.lastBy[record.Right])
+	if to <= from {
+		return 0
+	}
+	return float64(to-from) / float64(r.arrived)
+}
+
+// maxConcurrent returns the most committed streams that were open at once.
+// r.mu must be held.
+func (r *Recorder) maxConcurrent() uint32 {
+	starts := make([]uint64, len(r.committed))
+	ends := make([]uint64, len(r.committed))
+	for i, c := range r.committed {
+		starts[i], ends[i] = c[0], c[1]
+	}
+	slices.Sort(starts)
+	slices.Sort(ends)
+	// Every event has a number of its own, so no start ties an end.
+	var open, most uint32
+	for i, j := 0, 0; i < len(starts); {
+		if starts[i] < ends[j] {
+			open++
+			most = max(most, open)
+			i++
+		} else {
+			open--
+			j++
+		}
+	}
+	return most
+}
+
+// Sealed builds the run's SealReport, and records the metrics of its data
+// shape: sides are its sides' shapes, and wall is the time the SealRun that
+// sealed it took. It is called once, when the run is sealed.
+func (r *Recorder) Sealed(sides [2]Side, wall time.Duration) *vennv1.SealReport {
+	r.mu.Lock()
 	// Seal waits for every open stream to end, so the last end follows
 	// the first message; the clamp keeps a negative time out of the
 	// histogram if that ever changes.
@@ -112,19 +248,68 @@ func (r *Recorder) Sealed(sides [2]Side, wall time.Duration) *vennv1.SealReport 
 	r.seal = wall
 	r.data = sides[record.Left].Bytes() + sides[record.Right].Bytes()
 	r.sealed = true
-	return &vennv1.SealReport{
-		Data: &vennv1.DataShape{
-			Left:  sideShape(sides[record.Left]),
-			Right: sideShape(sides[record.Right]),
-		},
+	data := &vennv1.DataShape{
+		Left:                 sideShape(&sides[record.Left]),
+		Right:                sideShape(&sides[record.Right]),
+		Streams:              uint32(len(r.committed)),
+		StreamsMaxConcurrent: r.maxConcurrent(),
+		SidesOverlap:         r.overlap(),
+	}
+	report := &vennv1.SealReport{
+		Data:    data,
 		Ingest:  &vennv1.Usage{WallSeconds: r.ingest.Seconds()},
 		Seal:    &vennv1.Usage{WallSeconds: wall.Seconds()},
 		Sidecar: proto.CloneOf(r.sidecar),
 	}
+	final := r.final(r.data)
+	r.mu.Unlock()
+
+	// The smaller side is the one with fewer bytes, the left on a tie.
+	smaller := record.Left
+	if sides[record.Right].Bytes() < sides[record.Left].Bytes() {
+		smaller = record.Right
+	}
+	seal := metrics.Seal{
+		Streams:       uint64(data.Streams),
+		MaxConcurrent: uint64(data.StreamsMaxConcurrent),
+		Overlap:       data.SidesOverlap,
+	}
+	for s := range sides {
+		seal.Sides[s] = metrics.SealSide{
+			Side:        record.Side(s).String(),
+			Smaller:     record.Side(s) == smaller,
+			Records:     sides[s].Records,
+			KeyBytes:    sides[s].KeyBytes,
+			ValueBytes:  sides[s].ValueBytes,
+			OrderBreaks: sides[s].OrderBreaks,
+		}
+	}
+	r.inst.RecordSeal(context.Background(), final, seal)
+	return report
 }
 
-func sideShape(s Side) *vennv1.SideShape {
-	return &vennv1.SideShape{Records: s.Records, KeyBytes: s.KeyBytes, ValueBytes: s.ValueBytes}
+func sideShape(s *Side) *vennv1.SideShape {
+	return &vennv1.SideShape{
+		Records:     s.Records,
+		KeyBytes:    s.KeyBytes,
+		ValueBytes:  s.ValueBytes,
+		OrderBreaks: s.OrderBreaks,
+		KeySizes:    classes(s.KeySizes[:]),
+		ValueSizes:  classes(s.ValueSizes[:]),
+	}
+}
+
+// classes returns counts per size class up to the last that isn't 0, or
+// nil if every one is.
+func classes(counts []uint64) []uint64 {
+	n := len(counts)
+	for n > 0 && counts[n-1] == 0 {
+		n--
+	}
+	if n == 0 {
+		return nil
+	}
+	return slices.Clone(counts[:n])
 }
 
 // Classify is what one Classify measured, by the end of its join.

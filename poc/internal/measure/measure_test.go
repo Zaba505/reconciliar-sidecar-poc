@@ -106,11 +106,28 @@ func TestSide(t *testing.T) {
 	var s measure.Side
 	s.Add([]byte("key"), []byte("value"))
 	s.Add(nil, nil)
+	s.OrderBreaks = 1
 	var o measure.Side
 	o.Add([]byte("k"), make([]byte, 10))
-	s.Merge(o)
-	if s != (measure.Side{Records: 3, KeyBytes: 4, ValueBytes: 15}) || s.Bytes() != 19 {
-		t.Errorf("Side = %+v with %d bytes, want 3 records of 4 key and 15 value bytes", s, s.Bytes())
+	o.OrderBreaks = 2
+	s.Merge(&o)
+	want := measure.Side{Records: 3, KeyBytes: 4, ValueBytes: 15, OrderBreaks: 3}
+	// Keys of 0, 1 and 3 bytes; values of 0, 5 and 10.
+	want.KeySizes[0], want.KeySizes[1], want.KeySizes[2] = 1, 1, 1
+	want.ValueSizes[0], want.ValueSizes[3], want.ValueSizes[4] = 1, 1, 1
+	if s != want || s.Bytes() != 19 {
+		t.Errorf("Side = %+v with %d bytes, want %+v", s, s.Bytes(), want)
+	}
+}
+
+func TestSizeClass(t *testing.T) {
+	for _, c := range []struct{ n, want int }{
+		{0, 0}, {1, 1}, {2, 2}, {3, 2}, {4, 3}, {7, 3}, {8, 4}, {1023, 10}, {1024, 11},
+		{1<<31 - 1, 31}, {1 << 31, 32}, {1 << 40, 32},
+	} {
+		if got := measure.SizeClass(c.n); got != c.want {
+			t.Errorf("SizeClass(%d) = %d, want %d", c.n, got, c.want)
+		}
 	}
 }
 

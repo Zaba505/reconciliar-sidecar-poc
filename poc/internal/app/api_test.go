@@ -194,6 +194,19 @@ func testRecords(n int) []oracle.Record {
 	return out
 }
 
+// grow counts a size of n bytes in classes, by log2 size class: class 0
+// is 0 bytes, and class i is 2^(i-1) up to 2^i - 1.
+func grow(classes *[]uint64, n int) {
+	c := 0
+	for ; n > 0; n >>= 1 {
+		c++
+	}
+	for len(*classes) <= c {
+		*classes = append(*classes, 0)
+	}
+	(*classes)[c]++
+}
+
 func TestAPI_lifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := startApp(t, map[string]string{
@@ -222,7 +235,7 @@ func TestAPI_lifecycle(t *testing.T) {
 
 		var want vennv1.SealRunResponse
 		want.Left, want.Right, want.CommittedIngests = &vennv1.SideTotals{}, &vennv1.SideTotals{}, 2
-		shape := &vennv1.DataShape{Left: &vennv1.SideShape{}, Right: &vennv1.SideShape{}}
+		shape := &vennv1.DataShape{Left: &vennv1.SideShape{}, Right: &vennv1.SideShape{}, Streams: 2}
 		for _, r := range records {
 			st, ss := want.Left, shape.Left
 			if r.Side == oracle.Right {
@@ -235,6 +248,25 @@ func TestAPI_lifecycle(t *testing.T) {
 			ss.Records++
 			ss.KeyBytes += uint64(len(r.Key))
 			ss.ValueBytes += uint64(len(r.Value))
+			grow(&ss.KeySizes, len(r.Key))
+			grow(&ss.ValueSizes, len(r.Value))
+		}
+		// Order breaks are counted per stream and side.
+		for _, stream := range [][]*vennv1.IngestRequest{msgs[:len(msgs)/2], msgs[len(msgs)/2:]} {
+			var last [2][]byte
+			var seen [2]bool
+			for _, m := range stream {
+				side, ss := 0, shape.Left
+				if m.GetRight() != nil {
+					side, ss = 1, shape.Right
+				}
+				for _, r := range append(m.GetLeft().GetRecords(), m.GetRight().GetRecords()...) {
+					if seen[side] && string(r.GetKey()) < string(last[side]) {
+						ss.OrderBreaks++
+					}
+					last[side], seen[side] = r.GetKey(), true
+				}
+			}
 		}
 		// The sidecar's settings: the budget is 70% of the cgroup's limit.
 		sidecar := &vennv1.Sidecar{
@@ -257,8 +289,17 @@ func TestAPI_lifecycle(t *testing.T) {
 			if !proto.Equal(totals, &want) {
 				t.Errorf("Seal %d = %v, want %v", i+1, totals, &want)
 			}
-			if !proto.Equal(report.GetData(), shape) {
-				t.Errorf("Seal %d: report's data %v, want %v", i+1, report.GetData(), shape)
+			// How the two streams interleaved is up to the scheduler.
+			data := proto.CloneOf(report.GetData())
+			if m := data.GetStreamsMaxConcurrent(); m < 1 || m > 2 {
+				t.Errorf("Seal %d: %d streams open at once, want 1 or 2", i+1, m)
+			}
+			if o := data.GetSidesOverlap(); o < 0 || o > 1 {
+				t.Errorf("Seal %d: sides_overlap %v, want a share", i+1, o)
+			}
+			data.StreamsMaxConcurrent, data.SidesOverlap = 0, 0
+			if !proto.Equal(data, shape) {
+				t.Errorf("Seal %d: report's data %v, want %v", i+1, data, shape)
 			}
 			if !proto.Equal(report.GetSidecar(), sidecar) {
 				t.Errorf("Seal %d: report's sidecar %v, want %v", i+1, report.GetSidecar(), sidecar)

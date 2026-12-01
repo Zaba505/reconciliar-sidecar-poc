@@ -31,7 +31,7 @@ type env struct {
 	m    *Manager
 }
 
-func newEnv(t *testing.T, limit int64) *env {
+func newEnv(t testing.TB, limit int64) *env {
 	t.Helper()
 	return newEnvWithDisk(t, limit, 1<<30)
 }
@@ -47,7 +47,7 @@ var testCodec = func() spill.Codec {
 	return c
 }()
 
-func newEnvWithDisk(t *testing.T, limit, diskLimit int64) *env {
+func newEnvWithDisk(t testing.TB, limit, diskLimit int64) *env {
 	t.Helper()
 	h := humustest.NewHost(t, humustest.WithFiles(map[string][]byte{"data/.keep": nil}))
 	pool := mem.NewPool(limit)

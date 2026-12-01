@@ -16,6 +16,7 @@
 package run
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/google/uuid"
 	"github.com/z5labs/humus"
@@ -95,6 +97,11 @@ type Manager struct {
 	inst *metrics.Instruments
 	// sidecar is the sidecar every run report carries. Nothing changes it.
 	sidecar *vennv1.Sidecar
+	// hash hashes a key: record.Hash, which a test may count the calls of.
+	hash func(key []byte) uint64
+	// noShape makes Ingest count only what v1 did, so that a benchmark can
+	// tell what gathering data shape costs.
+	noShape bool
 
 	// wbuf is the write buffer of every spill, and enc its encoder,
 	// reserved for the Manager's life. The pool spills one run at a time,
@@ -137,7 +144,7 @@ func NewManager(fsys humus.FS, pool *mem.Pool, disk *spill.Disk, cfg Config) (*M
 		MaxRuns:           uint32(cfg.MaxRuns),
 		SpillCodec:        format.Codec.String(),
 	}
-	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, inst: inst, sidecar: sidecar, wbuf: spill.AlignedBuffer(size),
+	m := &Manager{fsys: fsys, pool: pool, disk: disk, cfg: cfg, log: log, inst: inst, sidecar: sidecar, hash: record.Hash, wbuf: spill.AlignedBuffer(size),
 		format: format, enc: spill.NewEncoder(format), reserved: reserved, runs: map[string]*Run{}}
 	pool.SetSource(m.spillable)
 	return m, nil
@@ -282,8 +289,8 @@ const (
 	Failed
 )
 
-// sideTotals counts one side's records: all of them, their bytes, and
-// those with an empty key.
+// sideTotals is one side's data shape, and its records with an empty
+// key.
 type sideTotals struct {
 	measure.Side
 	empty uint64
@@ -524,30 +531,58 @@ func (f runFiles) Remove(files []*spill.File) {
 	}
 }
 
-// Ingest is one open ingest stream of a run.
+// Ingest is one open ingest stream of a run. It gathers the stream's data
+// shape in plain counters of its own, reserved from the pool while it is
+// open, and merges them into the run's when it commits.
 type Ingest struct {
-	r        *Run
-	totals   [2]sideTotals
-	accepted bool // a record was appended
-	failRun  bool // the disk limit was hit
-	done     bool
+	r      *Run
+	stream measure.Stream
+	totals [2]sideTotals
+	// last holds a copy of the last key of each side, to which the next
+	// message's first key is compared, while seen says there is one.
+	// lastBytes is reserved for them.
+	last      [2][]byte
+	seen      [2]bool
+	lastBytes int64
+	accepted  bool // a record was appended
+	failRun   bool // the disk limit was hit
+	done      bool // committed or abandoned
+	released  bool // the stream's reservation was released
 }
 
+// streamBytes is what an open stream reserves for its counters.
+const streamBytes = int64(unsafe.Sizeof(Ingest{}))
+
 // BeginIngest opens an ingest stream on an OPEN run. The caller must call
-// Commit or Abandon.
+// Commit or Abandon. It reserves the stream's counters from the pool, and
+// fails with the error of the reservation.
 func (r *Run) BeginIngest() (*Ingest, error) {
+	// Reserving may spill this run, which takes r.mu: never reserve while
+	// holding it.
+	if err := r.m.pool.Reserve(streamBytes); err != nil {
+		return nil, err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.stateErr(Open); err != nil {
+		r.m.pool.Release(streamBytes)
 		return nil, err
 	}
 	r.streams++
-	r.rec.StreamBegan()
-	return &Ingest{r: r}, nil
+	return &Ingest{r: r, stream: r.rec.StreamBegan()}, nil
+}
+
+// release gives back the stream's reservation, once.
+func (in *Ingest) release() {
+	if !in.released {
+		in.released = true
+		in.r.m.pool.Release(streamBytes + in.lastBytes)
+	}
 }
 
 // Append appends one message's records to side. size is the decoded
-// message's size, which is reserved while its records are copied.
+// message's size, which is reserved while its records are copied. Each key
+// is hashed once, here, and its hash handed to the buffer.
 func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64) error {
 	r := in.r
 	r.mu.Lock()
@@ -560,23 +595,48 @@ func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64)
 	if err != nil {
 		return err
 	}
+	shape := !r.m.noShape
+	if shape {
+		r.rec.Message(context.Background(), side, size)
+	}
 
+	// The copy of the message's last key, if it is larger than the copy
+	// the stream holds, is reserved with the message.
+	grow := int64(0)
+	if n := len(records); shape && n > 0 {
+		grow = max(int64(len(records[n-1].GetKey()))-int64(cap(in.last[side])), 0)
+	}
 	pool := r.m.pool
-	if err := pool.Reserve(size); err != nil {
+	if err := pool.Reserve(size + grow); err != nil {
 		in.failOnDisk(err)
 		return err
 	}
-	defer pool.Release(size)
-	n, err := r.buf.Append(side, len(records), func(i int) ([]byte, []byte) {
-		return records[i].GetKey(), records[i].GetValue()
+	defer func() { pool.Release(size + grow) }()
+	hash := r.m.hash
+	// The buffer may ask for a record more than once, in order, so the
+	// last hash is kept.
+	hashed, h := -1, uint64(0)
+	n, err := r.buf.Append(side, len(records), func(i int) (uint64, []byte, []byte) {
+		k := records[i].GetKey()
+		if i != hashed {
+			hashed, h = i, hash(k)
+		}
+		return h, k, records[i].GetValue()
 	})
-	for _, rec := range records[:n] {
-		in.totals[side].Add(rec.GetKey(), rec.GetValue())
-		if len(rec.GetKey()) == 0 {
-			in.totals[side].empty++
+	if n > 0 {
+		in.accepted = true
+		if shape {
+			r.rec.Arrived(side, in.count(side, records[:n]))
+			if n == len(records) {
+				// A failed Append ends the stream, so the last key is kept
+				// only when every record was accepted.
+				in.keepLast(side, records[n-1].GetKey(), grow)
+				grow = 0
+			}
+		} else {
+			in.countV1(side, records[:n])
 		}
 	}
-	in.accepted = in.accepted || n > 0
 	switch {
 	case errors.Is(err, buffer.ErrFreed):
 		return ErrAborted
@@ -589,6 +649,53 @@ func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64)
 	return nil
 }
 
+// count adds recs, records of side that were accepted, to the stream's
+// data shape, and returns their key and value bytes.
+func (in *Ingest) count(side record.Side, recs []*vennv1.Record) uint64 {
+	t := &in.totals[side]
+	var prev []byte
+	seen := in.seen[side]
+	if seen {
+		prev = in.last[side]
+	}
+	before := t.Bytes()
+	for _, rec := range recs {
+		k, v := rec.GetKey(), rec.GetValue()
+		t.Add(k, v)
+		if len(k) == 0 {
+			t.empty++
+		}
+		if seen && bytes.Compare(k, prev) < 0 {
+			t.OrderBreaks++
+		}
+		prev, seen = k, true
+	}
+	return t.Bytes() - before
+}
+
+// countV1 counts only what v1 did, records and empty keys, so that the
+// benchmark can tell what gathering data shape costs.
+func (in *Ingest) countV1(side record.Side, recs []*vennv1.Record) {
+	t := &in.totals[side]
+	for _, rec := range recs {
+		t.Records++
+		if len(rec.GetKey()) == 0 {
+			t.empty++
+		}
+	}
+}
+
+// keepLast copies key, the last key of side, which the next message's first
+// is compared to. grow is reserved for the copy if it must be larger.
+func (in *Ingest) keepLast(side record.Side, key []byte, grow int64) {
+	if grow > 0 {
+		in.lastBytes += grow
+		in.last[side] = make([]byte, 0, len(key))
+	}
+	in.last[side] = append(in.last[side][:0], key...)
+	in.seen[side] = true
+}
+
 // failOnDisk makes Abandon fail the run if err is the disk limit's.
 func (in *Ingest) failOnDisk(err error) {
 	if errors.Is(err, spill.ErrDiskExhausted) {
@@ -596,31 +703,37 @@ func (in *Ingest) failOnDisk(err error) {
 	}
 }
 
-// Commit adds the stream's counts to the run's totals and closes it.
+// Commit adds the stream's counts to the run's totals, records the
+// stream's metrics and closes it.
 func (in *Ingest) Commit() error {
 	r := in.r
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.deleted {
+		r.mu.Unlock()
 		return ErrAborted
 	}
 	if err := r.stateErr(Open); err != nil {
+		r.mu.Unlock()
 		return err
 	}
 	for s := range r.totals {
-		r.totals[s].Merge(in.totals[s].Side)
+		r.totals[s].Merge(&in.totals[s].Side)
 		r.totals[s].empty += in.totals[s].empty
 	}
 	r.committed++
 	r.streams--
 	in.done = true
-	r.rec.StreamEnded()
+	// Under r.mu, so that a Seal that follows counts the stream.
+	sides := [2]measure.Side{in.totals[record.Left].Side, in.totals[record.Right].Side}
+	r.rec.StreamCommitted(context.Background(), in.stream, &sides)
+	r.mu.Unlock()
+	in.release()
 	return nil
 }
 
-// Abandon closes a stream that didn't commit. If it had records accepted,
-// or hit the disk limit, the run fails (§8.3, §10). Abandon after Commit
-// does nothing.
+// Abandon closes a stream that didn't commit: what it counted is dropped.
+// If it had records accepted, or hit the disk limit, the run fails (§8.3,
+// §10). Abandon after Commit does nothing.
 func (in *Ingest) Abandon() {
 	if in.done {
 		return
@@ -628,12 +741,13 @@ func (in *Ingest) Abandon() {
 	in.done = true
 	r := in.r
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.streams--
 	r.rec.StreamEnded()
 	if (in.accepted || in.failRun) && r.state == Open {
 		r.state = Failed
 	}
+	r.mu.Unlock()
+	in.release()
 }
 
 // Seal seals an OPEN run and returns its totals and its report. Sealing a
@@ -676,8 +790,7 @@ func (r *Run) Seal() (*vennv1.SealRunResponse, error) {
 		return nil, err
 	}
 	wall := time.Since(start)
-	sides := [2]measure.Side{r.totals[record.Left].Side, r.totals[record.Right].Side}
-	report := r.rec.Sealed(sides, wall)
+	report := r.rec.Sealed([2]measure.Side{r.totals[record.Left].Side, r.totals[record.Right].Side}, wall)
 	files := r.buf.Files()
 	r.m.log.Info("run sealed",
 		"venn.run_id", r.id,

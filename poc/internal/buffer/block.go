@@ -49,14 +49,14 @@ func (b *block) ents() []entry {
 // bytes.
 func fits(n, size int) bool { return n+entrySize <= size }
 
-// append adds a record and its entry, or returns false if they don't fit.
-func (b *block) append(side record.Side, key, value []byte, ticket uint32) bool {
+// append adds a record of key, whose hash is h, and its entry, or returns
+// false if they don't fit.
+func (b *block) append(side record.Side, h uint64, key, value []byte, ticket uint32) bool {
 	n := record.Len(len(key), len(value))
 	top := len(b.buf) - b.ne*entrySize
 	if top-b.n < n+entrySize {
 		return false
 	}
-	h := record.Hash(key)
 	record.Put(b.buf[b.n:b.n+n], h, side, key, value)
 	*(*entry)(unsafe.Pointer(&b.buf[top-entrySize])) = entry{hash: h, off: uint32(b.n), ticket: ticket}
 	b.n += n
