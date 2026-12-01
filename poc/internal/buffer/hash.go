@@ -74,6 +74,38 @@ func (b *Buffer) inMemory() [2]int64 {
 	return n
 }
 
+// UnsortedSpillSize returns the memory SpillUnsorted would release now,
+// writing the side with more bytes of records in memory: that side's
+// blocks', unless a Join reads them or the buffer is freed. Of a sorted
+// buffer it is SpillSize.
+func (b *Buffer) UnsortedSpillSize() int64 {
+	b.mu.RLock()
+	if !b.unsorted {
+		b.mu.RUnlock()
+		return b.SpillSize()
+	}
+	defer b.mu.RUnlock()
+	if b.pins > 0 || b.freed {
+		return 0
+	}
+	b.lmu.Lock()
+	defer b.lmu.Unlock()
+	held := b.inMemory()
+	side := record.Left
+	if held[record.Right] > held[record.Left] {
+		side = record.Right
+	}
+	var n int64
+	for _, list := range [][]*block{b.open, b.full} {
+		for _, blk := range list {
+			if blk.ne > 0 && blk.side == side {
+				n += blk.reserved()
+			}
+		}
+	}
+	return n
+}
+
 // SpillUnsorted writes every block of one side, which pick picks from the
 // bytes of records each side holds in memory, as one new unsorted file,
 // which write writes, and gives back the blocks, keeping the file's memory

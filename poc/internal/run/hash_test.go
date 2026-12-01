@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"math"
 	"math/rand/v2"
+	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/z5labs/humus"
 	"github.com/z5labs/humus/humustest"
@@ -251,6 +253,9 @@ func TestHash_falls_back_and_joins_like_the_oracle(t *testing.T) {
 				t.Errorf("no converted runs; the test wants unsorted files written before the fallback (%d spills)", hs(r).Spills())
 			}
 			e.checkUnsortedFiles(t, r, 0)
+			if se := sealed.GetReport().GetSeal(); c.files && (se.GetRead().GetBytes() == 0 || se.GetWrite().GetBytes() == 0 || se.GetMemoryPeakBytes() == 0) {
+				t.Errorf("the seal phase's usage %v, want the conversion's reads and writes, and the run's peak", se)
+			}
 			got, err := classifyRun(r)
 			if err != nil {
 				t.Fatal(err)
@@ -377,6 +382,14 @@ func TestHash_a_run_that_fits_is_sealed_as_hash(t *testing.T) {
 // as hash all the same, and its Classify fails before sending anything with
 // the HOT_KEY sort_merge's names, with the same key, counts and sizes.
 func TestHash_probe_pass_finds_the_hot_key_sort_merge_names(t *testing.T) {
+	for _, build := range []oracle.Side{oracle.Left, oracle.Right} {
+		t.Run(fmt.Sprintf("build=%v", build), func(t *testing.T) { testHotKey(t, build) })
+	}
+}
+
+// testHotKey is TestHash_probe_pass_finds_the_hot_key_sort_merge_names,
+// with build the smaller side, the build side.
+func testHotKey(t *testing.T, build oracle.Side) {
 	e, _, _, logs := diagEnv(t, 4<<20)
 	rng := rand.New(rand.NewPCG(8, 30))
 	records := sidesOf(rng, [2]int{3000, 8000}, [2]int{0, 0}, [2]int{3000, 6000}, [2]int{40, 100})
@@ -384,6 +397,11 @@ func TestHash_probe_pass_finds_the_hot_key_sort_merge_names(t *testing.T) {
 		records = append(records, oracle.Record{Side: oracle.Left, Key: []byte(hot), Value: []byte("l")})
 		for range 4000 {
 			records = append(records, oracle.Record{Side: oracle.Right, Key: []byte(hot), Value: make([]byte, 200)})
+		}
+	}
+	if build == oracle.Right {
+		for i := range records {
+			records[i].Side = 1 - records[i].Side
 		}
 	}
 	rng.Shuffle(len(records), func(i, j int) { records[i], records[j] = records[j], records[i] })
@@ -639,4 +657,45 @@ func cv2(xs []float64) float64 {
 	n := float64(len(xs))
 	mean := sum / n
 	return (sq/n - mean*mean) / (mean * mean)
+}
+
+// TestHash_Delete_during_the_probe_pass deletes the run while its probe
+// pass reads the build side's blocks: the deletion, which frees them, waits
+// for the pass to end, and then leaves nothing reserved and nothing on
+// disk.
+func TestHash_Delete_during_the_probe_pass(t *testing.T) {
+	e := newEnv(t, 4<<20)
+	var id string
+	var r *Run
+	deleted := make(chan error, 1)
+	var once sync.Once
+	id, r = e.createHash(t, func(stage, reason string) bool {
+		if stage != hash.StageSeal || reason != hash.ReasonNoMemory {
+			return false
+		}
+		// Midway through the pass: the build side is read back, and the
+		// table is still to fill from its blocks.
+		once.Do(func() {
+			go func() { deleted <- e.m.Delete(id) }()
+			for !r.isDeleted() {
+				runtime.Gosched()
+			}
+			// Time for the deletion to free the run, if nothing held it.
+			time.Sleep(20 * time.Millisecond)
+		})
+		return false
+	})
+	msgs, _ := messages(fitting(11), 50)
+	if err := ingestStreams(r, 2, msgs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Seal(); err != nil && reason(err) != vennv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND {
+		t.Errorf("Seal of a deleted run: %v, want nil or RUN_NOT_FOUND", err)
+	}
+	if err := <-deleted; err != nil {
+		t.Fatal(err)
+	}
+	if e.inUse() != 0 || e.disk.Used() != 0 {
+		t.Errorf("after Delete: %d bytes reserved, %d on disk", e.inUse(), e.disk.Used())
+	}
 }

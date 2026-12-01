@@ -246,7 +246,7 @@ func (s *Store) SpillSize() int64 {
 	if sm := s.sm.Load(); sm != nil {
 		return sm.SpillSize()
 	}
-	return s.buf.SpillSize()
+	return s.buf.UnsortedSpillSize()
 }
 
 // Spill writes the side with more bytes in memory as a new unsorted file,
@@ -350,8 +350,12 @@ func (s *Store) spillUnsorted(by *mem.Account, pick func(held [2]int64) (record.
 // by Seal if bySeal, hands the unsorted files to a sort_merge Store over the
 // same buffer, counts the fallback through the run's recorder and tells
 // the run manager. p is what the probe pass measured, if it ran. s.smu is
-// held.
+// held. A run falls back once: if it has, fallBack returns the Store it
+// became, and does nothing else.
 func (s *Store) fallBack(bySeal bool, fb *vennv1.Fallback, compared []slog.Attr, p *probed) *sortmerge.Store {
+	if sm := s.sm.Load(); sm != nil {
+		return sm
+	}
 	files := s.buf.ToSorted(bySeal)
 	sm := sortmerge.FallenBack(s.env, s.buf)
 	sm.AddUnsorted(files...)
@@ -370,10 +374,16 @@ func (s *Store) fallBack(bySeal bool, fb *vennv1.Fallback, compared []slog.Attr,
 // as sort_merge, converting its unsorted files. If that fails, the run
 // keeps every record, and the next Seal goes on from there.
 func (s *Store) Seal(ctx context.Context) (engine.Join, error) {
-	if sm := s.sm.Load(); sm != nil {
+	// Under smu, so that a spill that read sealing as false has finished
+	// falling back, if it did, before Seal looks: from here on only Seal
+	// falls back.
+	s.smu.Lock()
+	sm := s.sm.Load()
+	s.sealing.Store(true)
+	s.smu.Unlock()
+	if sm != nil {
 		return s.sealFallenBack(ctx, sm)
 	}
-	s.sealing.Store(true)
 	spilled, err := s.buf.Seal()
 	if errors.Is(err, buffer.ErrFreed) {
 		err = engine.ErrFreed

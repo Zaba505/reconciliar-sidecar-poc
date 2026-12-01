@@ -49,7 +49,7 @@ func (p *probed) attrs(share int64) []slog.Attr {
 	return []slog.Attr{
 		slog.String("venn.hash.build_side", p.build.String()),
 		slog.Int64("venn.hash.build_bytes", p.buildBytes),
-		slog.Int64("venn.hash.build_records", p.buildRecords),
+		slog.Int64("venn.hash.build_keyed_records", p.buildRecords),
 		slog.Int64("venn.hash.build_keys", p.keys),
 		slog.Int64("venn.hash.table_bytes", p.table),
 		slog.Int64("venn.hash.held_values", p.held),
@@ -63,15 +63,20 @@ func (p *probed) attrs(share int64) []slog.Attr {
 // whatever of it spilled, and reads the larger side once, sending and
 // holding nothing, to measure what a Classify will hold, and the first hot
 // key. The run's blocks are pinned while it runs, so that the pool doesn't
-// spill them; everything else it holds, it reserves through the run's
-// account, and releases before it returns. If the pool can't give it that,
-// it fails with an error wrapping mem.ErrExhausted.
+// spill them, and its directory is held, so that the run's deletion, which
+// frees the blocks, waits for it to end, as it waits for a merge of Seal's;
+// the pool doesn't spill a pinned run, which would hold the directory too.
+// Everything else it holds, it reserves through the run's account, and
+// releases before it returns. If the pool can't give it that, it fails with
+// an error wrapping mem.ErrExhausted.
 //
 // Its reads are counted in the seal phase.
 func (s *Store) probePass(ctx context.Context, build record.Side) (*probed, error) {
 	larger := 1 - build
 	snap := s.buf.Pin()
 	defer s.buf.Unpin()
+	s.env.Dir.Hold()
+	defer s.env.Dir.Release()
 	files := s.buf.UnsortedFiles()
 	acct := s.env.Memory
 	sink := s.env.Recorder.IO(metrics.PhaseSeal)
@@ -102,8 +107,6 @@ func (s *Store) probePass(ctx context.Context, build record.Side) (*probed, erro
 	dst := make([]byte, scratch)
 
 	open := func(f *spill.Unsorted) (*spill.UnsortedReader, error) {
-		s.env.Dir.Hold()
-		defer s.env.Dir.Release()
 		return spill.OpenUnsorted(s.env.Dir.FS(), f, rbuf, d, &io)
 	}
 
