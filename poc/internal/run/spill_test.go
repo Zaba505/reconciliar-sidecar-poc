@@ -812,6 +812,26 @@ func testTinyBudgets(t *testing.T, algo string) {
 			if d := oracle.DiffOrdered(want, got); d != "" {
 				rt.Fatal(d)
 			}
+			if algo == hash.Name {
+				// Every Classify sends the same batches, however the run's
+				// blocks were spilled since Seal (guarantees.md, point 8).
+				before, err := classifyEncoded(r)
+				if err != nil {
+					rt.Fatal(err)
+				}
+				for r.SpillSize() > 0 {
+					if err := r.Spill(nil); err != nil {
+						rt.Fatal(err)
+					}
+				}
+				after, err := classifyEncoded(r)
+				if err != nil {
+					rt.Fatal(err)
+				}
+				if !slices.Equal(before, after) {
+					rt.Fatalf("%d batches of the run as sealed, %d once it was spilled, and they differ", len(before), len(after))
+				}
+			}
 		}
 		if pool.Peak() > pool.Limit() {
 			rt.Fatalf("pool peak %d above its limit", pool.Peak())
@@ -857,6 +877,22 @@ func ingestSpilling(r *Run, streams int, msgs []message, spillAt []int) error {
 		}
 	}
 	return nil
+}
+
+// classifyEncoded classifies r and returns its batches' encodings, sorted,
+// since batches of different tasks interleave, without its report.
+func classifyEncoded(r *Run) ([]string, error) {
+	var out []string
+	err := r.Classify(context.Background(), join.NewFilter(nil), func(resp *vennv1.ClassifyResponse) error {
+		if resp.GetReport() != nil {
+			return nil
+		}
+		b, err := proto.MarshalOptions{Deterministic: true}.Marshal(resp)
+		out = append(out, string(b))
+		return err
+	})
+	slices.Sort(out)
+	return out, err
 }
 
 // classifyCounting is classifyAll, counting the batches sent in sent.

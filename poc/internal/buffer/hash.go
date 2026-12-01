@@ -409,6 +409,9 @@ func (r *Records) Value(rec uint32) []byte {
 // blocks back.
 func (r *Records) ReadBack(rd *spill.UnsortedReader, f UnsortedFile) error {
 	b, file := r.b, f.File
+	if len(f.IDs) != len(file.Blocks) {
+		return fmt.Errorf("unsorted file %s holds %d blocks and names %d", file.Path, len(file.Blocks), len(f.IDs))
+	}
 	var got []*block
 	for i, fb := range file.Blocks {
 		if fb.Records == 0 {
@@ -422,9 +425,7 @@ func (r *Records) ReadBack(rd *spill.UnsortedReader, f UnsortedFile) error {
 			return err
 		}
 		blk.side = file.Side
-		if i < len(f.IDs) {
-			blk.id = f.IDs[i]
-		}
+		blk.id = f.IDs[i]
 		got = append(got, blk)
 	}
 	r.blocks = append(r.blocks, got...)
@@ -435,10 +436,14 @@ func (r *Records) ReadBack(rd *spill.UnsortedReader, f UnsortedFile) error {
 
 // Release gives back the blocks ReadBack read.
 func (r *Records) Release() {
+	read := make(map[*block]bool, len(r.read))
+	for _, blk := range r.read {
+		read[blk] = true
+	}
+	r.blocks = slices.DeleteFunc(r.blocks, func(blk *block) bool { return read[blk] })
 	for _, blk := range r.read {
 		r.b.drop(blk)
 	}
-	r.blocks = slices.DeleteFunc(r.blocks, func(blk *block) bool { return blk.buf == nil })
 	r.read = nil
 	r.number()
 }

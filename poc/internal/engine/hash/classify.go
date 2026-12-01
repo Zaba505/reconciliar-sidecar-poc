@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+	"unsafe"
 
 	vennv1 "poc/gen/venn/v1"
 	"poc/internal/engine"
@@ -109,6 +110,9 @@ func (j *hashJoin) Classify(ctx context.Context, o engine.Options, send func(*ve
 	where := map[uint64]place{}
 	var scratch int64
 	for i, f := range files {
+		if len(f.IDs) != len(f.File.Blocks) {
+			return engine.Stats{}, fmt.Errorf("hash: unsorted file %s holds %d blocks and names %d", f.File.Path, len(f.File.Blocks), len(f.IDs))
+		}
 		if f.File.Side != larger {
 			continue
 		}
@@ -180,11 +184,16 @@ func (j *hashJoin) Classify(ctx context.Context, o engine.Options, send func(*ve
 	}); err != nil {
 		return engine.Stats{}, err
 	}
-	// The most the held values' arenas and the emitters may take, so that
-	// the Classify runs short of memory, if it does, before it sends
-	// anything.
+	// The most the held values' arenas and the emitters of both phases may
+	// take, the slices of the Matches' values among them, so that the
+	// Classify runs short of memory, if it does, before it sends anything.
+	// The emit phase runs up to want workers, more than the stream phase
+	// when the larger side has fewer units; a Match holds at most one value
+	// per two bytes of maxMatch, and the Matches all values of the table.
 	arenas := t.Need(p.held, p.heldBytes, workers) - t.Size()
-	if err := c.ensure(arenas + int64(workers)*(batch+emitterBytes(batch))); err != nil {
+	emitters := int64(max(workers, min(want, record.Fences))) * (batch + emitterBytes(batch))
+	slices := min(p.buildRecords+p.held, int64(max(workers, min(want, record.Fences)))*(maxMatch/2+1)) * int64(unsafe.Sizeof([]byte(nil)))
+	if err := c.ensure(arenas + emitters + slices); err != nil {
 		return engine.Stats{}, fmt.Errorf("a hash Classify's held values and batches: %w", err)
 	}
 	for _, w := range ws {
