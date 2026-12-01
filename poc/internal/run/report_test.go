@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"math/bits"
@@ -38,6 +39,7 @@ const (
 	reportDiskLimit   = 3 << 30
 	reportParallelism = 2
 	reportMaxRuns     = 5
+	reportBatch       = 4096
 )
 
 // newReportEnv is newMetricsEnv with an instance ID, whose settings the
@@ -54,7 +56,7 @@ func newReportEnv(t *testing.T, mp metric.MeterProvider, logs *recorder) *env {
 	m, err := NewManager(h.FS(), pool, disk, Config{
 		DataDir:          h.Path("data"),
 		MaxRuns:          reportMaxRuns,
-		OutputBatchBytes: 4096,
+		OutputBatchBytes: reportBatch,
 		JoinParallelism:  reportParallelism,
 		SpillCodec:       testCodec,
 		InstanceID:       "venn-0",
@@ -233,6 +235,94 @@ func keysOf(d *vennv1.DataShape, recs []oracle.Record) {
 	}
 }
 
+// needsOf works need_bytes out directly from recs, every record of a run
+// whose data shape d keysOf counted, under workers join workers and batches
+// of batch bytes, as docs/proposal/v2/metrics.md, Estimates, states them:
+// the build side's blocks from each record's encoding and entry, its
+// distinct keys from d, the larger side's records and value bytes in keys
+// on both sides from the key sample counted directly, scaled as keysOf
+// scales its regions, and each partition's share of a side summed record by
+// record from the top bits of its hash.
+func needsOf(d *vennv1.DataShape, recs []oracle.Record, workers int, batch int64) map[string]float64 {
+	bytesOf := func(s *vennv1.SideShape) uint64 { return s.GetKeyBytes() + s.GetValueBytes() }
+	build, larger := oracle.Left, oracle.Right
+	keys := d.GetKeysBoth() + d.GetKeysLeftOnly()
+	if bytesOf(d.GetRight()) < bytesOf(d.GetLeft()) {
+		build, larger = oracle.Right, oracle.Left
+		keys = d.GetKeysBoth() + d.GetKeysRightOnly()
+	}
+	var blocks, records float64
+	for _, r := range recs {
+		if r.Side == build {
+			blocks += float64(record.Len(len(r.Key), len(r.Value)) + 16)
+			records++
+		}
+	}
+	sample, distinct := sampleOf(recs)
+	var heldRecords, heldBytes float64
+	for _, k := range sample {
+		if k.records[0] > 0 && k.records[1] > 0 {
+			heldRecords += float64(k.records[larger])
+			heldBytes += float64(k.values[larger])
+		}
+	}
+	if distinct > measure.SampleKeys {
+		u := (float64(sample[len(sample)-1].hash) + 1) / (1 << 64)
+		scale := float64(measure.SampleKeys-1) / u / float64(len(sample))
+		heldRecords *= scale
+		heldBytes *= scale
+	}
+	buildPart := blocks + 4*records + 53*float64(keys)
+	heldPart := 24*heldRecords + heldBytes
+	buffers := float64(workers) * float64(256<<10+batch)
+	data := float64(bytesOf(d.GetLeft()) + bytesOf(d.GetRight()))
+	needs := map[string]float64{
+		"sort_merge": math.Sqrt(0.3 * (1 << 20) * float64(workers) * data),
+		"hash":       buildPart + heldPart + buffers,
+	}
+	for _, p := range measure.Partitions {
+		var parts [2][]float64
+		var totals [2]float64
+		for s := range parts {
+			parts[s] = make([]float64, p)
+		}
+		for _, r := range recs {
+			n := float64(len(r.Key) + len(r.Value))
+			parts[r.Side][record.Hash(r.Key)>>(64-bits.Len(uint(p))+1)] += n
+			totals[r.Side] += n
+		}
+		var most float64
+		for i := range p {
+			var shares [2]float64
+			for s := range shares {
+				switch {
+				case totals[s] > 0:
+					shares[s] = parts[s][i] / totals[s]
+				case i == 0:
+					shares[s] = 1
+				}
+			}
+			most = max(most, buildPart*shares[build]+heldPart*shares[larger])
+		}
+		needs[fmt.Sprintf("grace_%d", p)] = most + buffers
+	}
+	return needs
+}
+
+// checkNeeds checks the report's need_bytes against needs, which needsOf
+// worked out: within a byte, since a sum's rounding depends on its order.
+func checkNeeds(t *testing.T, got map[string]uint64, needs map[string]float64) {
+	t.Helper()
+	if len(got) != len(needs) {
+		t.Errorf("need_bytes %v, want the keys of %v", got, needs)
+	}
+	for k, want := range needs {
+		if n, ok := got[k]; !ok || math.Abs(float64(n)-want) > 1 {
+			t.Errorf("need_bytes[%q] = %d, want %.1f", k, n, want)
+		}
+	}
+}
+
 // overlapOf returns the share of msgs's bytes, sent one after another, that
 // arrived while both sides were arriving: those of the messages from the
 // first of the side that began last to the last of the side that ended
@@ -368,11 +458,13 @@ func TestReport_Seal_and_Classify(t *testing.T) {
 		data := shapeOf(asRecords(left...), asRecords(right...))
 		data.StreamsMaxConcurrent = 2 // the stream abandoned isn't counted
 		data.SidesOverlap = 0         // the right side began once the left had ended
+		checkNeeds(t, sealed.GetReport().GetNeedBytes(), needsOf(data, records, reportParallelism, reportBatch))
 		want := &vennv1.SealReport{
-			Data:    data,
-			Ingest:  &vennv1.Usage{WallSeconds: 4},
-			Seal:    &vennv1.Usage{WallSeconds: 0}, // nothing to write, so no time passes
-			Sidecar: wantSidecar(),
+			Data:      data,
+			NeedBytes: sealed.GetReport().GetNeedBytes(),
+			Ingest:    &vennv1.Usage{WallSeconds: 4},
+			Seal:      &vennv1.Usage{WallSeconds: 0}, // nothing to write, so no time passes
+			Sidecar:   wantSidecar(),
 		}
 		if !proto.Equal(sealed.GetReport(), want) {
 			t.Errorf("SealReport %v, want %v", sealed.GetReport(), want)
@@ -607,6 +699,11 @@ func TestReport_Seal_of_a_run_that_spilled(t *testing.T) {
 	if n := len(records); n != int(data.Left.Records+data.Right.Records) {
 		t.Errorf("%d records generated, %d counted", n, data.Left.Records+data.Right.Records)
 	}
+	// Past the sample's 1,024 keys, estimated from it.
+	if distinct := data.KeysLeftOnly + data.KeysRightOnly + data.KeysBoth; distinct <= measure.SampleKeys {
+		t.Errorf("%d distinct keys, want more than the sample holds", distinct)
+	}
+	checkNeeds(t, report.GetNeedBytes(), needsOf(data, records, max(e.m.cfg.JoinParallelism, 1), e.m.cfg.OutputBatchBytes))
 	if s := report.GetSeal().GetWallSeconds(); s <= 0 || s > sealing.Seconds() {
 		t.Errorf("Seal's wall time %v s, want above 0 and at most the %v SealRun took", s, sealing)
 	}
@@ -618,5 +715,69 @@ func TestReport_Seal_of_a_run_that_spilled(t *testing.T) {
 	codec := spill.FormatFor(testCodec, e.pool.Limit()).Codec.String()
 	if got := report.GetSidecar(); got.GetMemoryBudgetBytes() != uint64(e.pool.Limit()) || got.GetMaxRuns() != 3 || got.GetSpillCodec() != codec {
 		t.Errorf("sidecar %v, want newEnv's settings and the %s codec", got, codec)
+	}
+}
+
+// TestReport_estimate_fit_once_per_run_at_Seal checks venn.estimate.fit: one
+// point per algorithm, and per partition count for grace, recorded at Seal
+// and not again by a repeated SealRun or by Classify, each the report's need
+// over what the algorithm gets by default: the whole budget for sort_merge,
+// half of it for hash and grace.
+func TestReport_estimate_fit_once_per_run_at_Seal(t *testing.T) {
+	tel := humustest.NewTelemetry()
+	calls := metricstest.Count(meterProvider(t, tel))
+	e := newReportEnv(t, calls, &recorder{})
+	_, r := e.create(t)
+	msgs, _ := messages(randomRecords(rand.New(rand.NewPCG(7, 8)), 3000, 2000, 100), 100)
+	if err := ingestStreams(r, 2, msgs); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := r.Seal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := calls.Of("venn.estimate.fit"); n != 5 {
+		t.Errorf("venn.estimate.fit recorded %d times at Seal, want 5", n)
+	}
+	if _, err := r.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := classifyAll(r); err != nil {
+		t.Fatal(err)
+	}
+	if n := calls.Of("venn.estimate.fit"); n != 5 {
+		t.Errorf("venn.estimate.fit recorded %d times after a second Seal and a Classify, want the 5 of the first Seal", n)
+	}
+
+	need := sealed.GetReport().GetNeedBytes()
+	final := []attribute.KeyValue{
+		metrics.AlgorithmKey.String("sort_merge"),
+		metrics.WorkloadKey.String(""),
+		metrics.FallbackKey.Bool(false),
+		metrics.RatioKey.String("under_1"),
+	}
+	want := []struct {
+		attrs []attribute.KeyValue
+		fit   float64
+	}{
+		{[]attribute.KeyValue{metrics.EstimateKey.String("sort_merge")}, float64(need["sort_merge"]) / reportBudget},
+		{[]attribute.KeyValue{metrics.EstimateKey.String("hash")}, float64(need["hash"]) / (reportBudget / 2)},
+	}
+	for _, p := range measure.Partitions {
+		want = append(want, struct {
+			attrs []attribute.KeyValue
+			fit   float64
+		}{[]attribute.KeyValue{metrics.EstimateKey.String("grace"), metrics.PartitionsKey.Int(p)}, float64(need[fmt.Sprintf("grace_%d", p)]) / (reportBudget / 2)})
+	}
+	points := histogram(t, tel, "venn.estimate.fit")
+	if len(points) != len(want) {
+		t.Errorf("venn.estimate.fit has %d points, want %d: %v", len(points), len(want), points)
+	}
+	for _, w := range want {
+		set := attribute.NewSet(append(slices.Clone(final), w.attrs...)...)
+		i := slices.IndexFunc(points, func(p metricdata.HistogramDataPoint[float64]) bool { return p.Attributes.Equals(&set) })
+		if i < 0 || points[i].Count != 1 || points[i].Sum != w.fit {
+			t.Errorf("venn.estimate.fit{%v}: want one point of %v, have %v", set.Encoded(attribute.DefaultEncoder()), w.fit, points)
+		}
 	}
 }

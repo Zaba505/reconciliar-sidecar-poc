@@ -344,6 +344,10 @@ type KeyShape struct {
 	RecordsPerKeyMax  [2]uint64
 	// Every sampled key, in no particular order.
 	Keys []SampledKey
+	// Scale is the run's keys each sampled key stands for: 1 if the sample
+	// holds every one, and otherwise the factor that scales the sample's
+	// counts to the run's estimates.
+	Scale float64
 }
 
 // Shape returns what the sample estimates. It is called once ingest is
@@ -351,7 +355,7 @@ type KeyShape struct {
 func (s *Sample) Shape() KeyShape {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	shape := KeyShape{Keys: make([]SampledKey, 0, s.n)}
+	shape := KeyShape{Keys: make([]SampledKey, 0, s.n), Scale: 1}
 	var regions [3]uint64 // left only, right only, both
 	var records [2]uint64
 	var keys [2]int
@@ -381,7 +385,7 @@ func (s *Sample) Shape() KeyShape {
 		}
 	}
 	shape.LeftOnly, shape.RightOnly, shape.Both = regions[0], regions[1], regions[2]
-	if s.dropped || s.skipped.Load() {
+	if (s.dropped || s.skipped.Load()) && s.n > 0 {
 		// The k-th smallest of D uniform hashes, as a share of the hash's
 		// range, is about k/D, so the run has about (k-1)/u distinct keys,
 		// u the largest sampled hash's share; the estimate's relative
@@ -389,6 +393,7 @@ func (s *Sample) Shape() KeyShape {
 		// has its share of the sample's keys.
 		u := (float64(s.keys[s.heap[0]].hash) + 1) / (1 << 64)
 		scale := float64(SampleKeys-1) / u / float64(s.n)
+		shape.Scale = scale
 		shape.LeftOnly = uint64(math.Round(float64(regions[0]) * scale))
 		shape.RightOnly = uint64(math.Round(float64(regions[1]) * scale))
 		shape.Both = uint64(math.Round(float64(regions[2]) * scale))

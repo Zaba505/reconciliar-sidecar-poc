@@ -68,7 +68,7 @@ func TestRecorder_budget_ratio(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r := measure.New(inst, metrics.Run{Algorithm: "sort_merge"}, &vennv1.Sidecar{MemoryBudgetBytes: budget})
+		r := measure.New(inst, metrics.Run{Algorithm: "sort_merge"}, &vennv1.Sidecar{MemoryBudgetBytes: budget}, 0)
 		// The data is both sides' keys and values.
 		var left, right measure.Side
 		left.KeyBytes, left.ValueBytes = c.data/4, c.data/4
@@ -95,7 +95,7 @@ func TestRecorder_ClassifyOK_before_Seal_records_nothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := measure.New(inst, metrics.Run{}, &vennv1.Sidecar{MemoryBudgetBytes: 1})
+	r := measure.New(inst, metrics.Run{}, &vennv1.Sidecar{MemoryBudgetBytes: 1}, 0)
 	r.ClassifyOK(t.Context(), measure.Classify{})
 	if got := ratios(t, tel); len(got) != 0 {
 		t.Errorf("venn.run.data %v for a run never sealed, want nothing", got)

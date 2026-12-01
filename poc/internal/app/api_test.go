@@ -310,6 +310,11 @@ func TestAPI_lifecycle(t *testing.T) {
 			if report.GetIngest() == nil || report.GetSeal() == nil {
 				t.Errorf("Seal %d: report's ingest %v and seal %v, want both", i+1, report.GetIngest(), report.GetSeal())
 			}
+			for _, k := range []string{"sort_merge", "hash", "grace_64", "grace_256", "grace_1024"} {
+				if report.GetNeedBytes()[k] == 0 {
+					t.Errorf("Seal %d: report's need_bytes %v, want %s", i+1, report.GetNeedBytes(), k)
+				}
+			}
 			if first == nil {
 				first = sealed
 			} else if !proto.Equal(sealed, first) {

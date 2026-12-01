@@ -81,6 +81,7 @@ type Recorder struct {
 	inst    *metrics.Instruments
 	attrs   metrics.Run
 	sidecar *vennv1.Sidecar
+	batch   int64 // the size at which a Classify sends a batch
 
 	mu sync.Mutex
 	// From the first Ingest message to the end of the last stream.
@@ -106,13 +107,14 @@ type Recorder struct {
 }
 
 // New returns the Recorder of a run with attrs, served by the sidecar
-// sidecar describes, which it must not change afterwards. Its metrics go to
-// inst; a nil inst records nothing.
-func New(inst *metrics.Instruments, attrs metrics.Run, sidecar *vennv1.Sidecar) *Recorder {
+// sidecar describes, which it must not change afterwards, and whose
+// Classify calls send batches of batch bytes. Its metrics go to inst; a nil
+// inst records nothing.
+func New(inst *metrics.Instruments, attrs metrics.Run, sidecar *vennv1.Sidecar, batch int64) *Recorder {
 	if inst == nil {
 		inst = metrics.Discard()
 	}
-	return &Recorder{inst: inst, attrs: attrs, sidecar: sidecar}
+	return &Recorder{inst: inst, attrs: attrs, sidecar: sidecar, batch: batch}
 }
 
 // Attrs returns the attributes of every metric about the run.
@@ -243,7 +245,8 @@ func (r *Recorder) maxConcurrent() uint32 {
 }
 
 // Sealed builds the run's SealReport, and records the metrics of its data
-// shape: sides are its sides' shapes, keys its key sample and hash ranges,
+// shape and of what each algorithm would need for it: sides are its sides'
+// shapes, keys its key sample and hash ranges,
 // nil if it had no Ingest message, and wall is the time the SealRun that
 // sealed it took. It is called once, when the run is sealed.
 func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration) *vennv1.SealReport {
@@ -277,20 +280,18 @@ func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration) *vennv1
 		StreamsMaxConcurrent: r.maxConcurrent(),
 		SidesOverlap:         r.overlap(),
 	}
+	needs := Estimate(&sides, &shape, &ranges, Workers{N: int(r.sidecar.GetJoinParallelism()), BatchBytes: r.batch})
 	report := &vennv1.SealReport{
-		Data:    data,
-		Ingest:  &vennv1.Usage{WallSeconds: r.ingest.Seconds()},
-		Seal:    &vennv1.Usage{WallSeconds: wall.Seconds()},
-		Sidecar: proto.CloneOf(r.sidecar),
+		Data:      data,
+		NeedBytes: needs.Map(),
+		Ingest:    &vennv1.Usage{WallSeconds: r.ingest.Seconds()},
+		Seal:      &vennv1.Usage{WallSeconds: wall.Seconds()},
+		Sidecar:   proto.CloneOf(r.sidecar),
 	}
 	final := r.final(r.data)
 	r.mu.Unlock()
 
-	// The smaller side is the one with fewer bytes, the left on a tie.
-	smaller := record.Left
-	if sides[record.Right].Bytes() < sides[record.Left].Bytes() {
-		smaller = record.Right
-	}
+	smaller := Smaller(&sides)
 	seal := metrics.Seal{
 		Streams:       uint64(data.Streams),
 		MaxConcurrent: uint64(data.StreamsMaxConcurrent),
@@ -299,6 +300,7 @@ func (r *Recorder) Sealed(sides [2]Side, keys *Keys, wall time.Duration) *vennv1
 		RightOnly:     shape.RightOnly,
 		Both:          shape.Both,
 		Sampled:       shape.Keys,
+		Fits:          needs.Fits(r.sidecar.GetMemoryBudgetBytes()),
 	}
 	for s := range sides {
 		seal.Sides[s] = metrics.SealSide{

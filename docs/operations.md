@@ -118,6 +118,21 @@ Histogram boundaries, one set per unit:
 | Counts, such as `{record}` | 1 to about 4 billion, by factors of 4 (17) |
 | `1` | 1/8 to 8, doubling (7) |
 
+### Estimates
+
+At Seal, from its data shape, every run estimates the memory each algorithm would need for it, whatever its own algorithm: so runs under `sort_merge` tell whether `hash`, or a Grace hash join, would fit a workload before either is built ([proposal v2](proposal/v2/metrics.md#estimates)). The run report carries the bytes, as `need_bytes`; the metric carries each over what its algorithm gets with its default settings.
+
+- **`sort_merge`:** the budget its join needs to run at full speed, `sqrt(0.3 MiB × workers × data)` ([v1 §8.4](PROPOSAL.md#84-join-planning)), `workers` being `VENN_JOIN_PARALLELISM` and `data` both sides' key and value bytes. Against the whole budget.
+- **`hash`:** what a `hash` Classify would hold ([The table](proposal/v2/hash.md#the-table)), the smaller side by key and value bytes, the left on a tie, being the build side: its blocks, each record's encoding and its 16-byte entry; 4 bytes per record of it; 53 bytes per distinct non-empty key of it; 24 bytes plus the value for each record of the larger side whose key is on both sides; and the workers' buffers, a 256 KiB read buffer and a batch of `VENN_OUTPUT_BATCH_BYTES` per worker. The distinct keys, and the larger side's records and bytes in keys on both sides, are estimated from the key sample, exact up to 1,024 distinct keys; the rest is exact. Against half the budget.
+- **`grace_64`, `grace_256`, `grace_1024`:** the same for the largest of that many partitions of the hash, each of the table's figures taken in the partition's share of its side's bytes, from the hash ranges, and the workers' buffers whole. Against half the budget.
+- `presorted_merge` needs no estimate: it applies when the run's `order_breaks` are 0.
+
+| Metric | Instrument | Unit | Attributes | Recorded |
+|---|---|---|---|---|
+| `venn.estimate.fit` | Histogram | `1` | Run attributes, `venn.join.fallback`, `venn.run.budget_ratio`; `venn.estimate.algorithm`: `sort_merge`, `hash`, `grace`; `venn.partitions` for `grace`: `64`, `256`, `1024` | At Seal, five per run: each need over what its algorithm gets by default. Below 1, it fits; above 8 it falls past the last boundary of `1` |
+
+**Would `hash` fit a workload?** Run it under `sort_merge`, keep each run's report, and compare each report's `need_bytes["hash"]` with the share `hash` would get: half of `sidecar.memory_budget_bytes` by default, at most 75% ([`hash`](proposal/v2/hash.md)). The share of the workload's runs whose need is within it is how often `hash` would run without falling back ([Experiments](proposal/v2/experiments.md#example-would-hash-suit-a-workload), step 1). The bytes don't depend on the budget, so other budgets and shares can be tried on the same reports: a run whose need is 300 MiB fits in half of a 1 GiB budget, 512 MiB, and not in a quarter of it. Where only the metrics are kept, the share of `venn.estimate.fit{venn.estimate.algorithm="hash"}` below 1 answers the same question for the default share and each sidecar's own budget. The `grace` needs answer it for a Grace hash join, which partitions the run and holds one partition's table at a time. With an even hash, a partition's table is about the `hash` table over the partitions; a skewed one makes the largest larger.
+
 ### The Go runtime's
 
 humus v0.16.0 doesn't start OpenTelemetry's runtime instrumentation, so the sidecar does. It exports, among others, `go.memory.used`, `go.memory.limit` (with `GOMEMLIMIT` set), `go.memory.gc.goal`, `go.memory.allocated`, `go.goroutine.count`, `go.processor.limit` and `go.schedule.duration`, the time goroutines waited for a CPU. Read the [platform's metrics](proposal/v2/metrics.md#sidecar-wide-and-what-comes-from-the-platform) beside them: the container's memory, CPU and throttling come from cAdvisor, not from the sidecar.
@@ -132,6 +147,7 @@ Each run's figures, kept together, are returned to the client and logged with th
 |---|---|---|
 | `SealReport` | `data.left`, `data.right` | Each side's `records`, `key_bytes` and `value_bytes`, empty keys included; `order_breaks`, as `venn.data.order.breaks` counts them; `key_sizes` and `value_sizes`, the keys and values per log2 size class, element i for class i as `venn.size.class` numbers them, up to the last class that isn't empty; `records_per_key_mean` and `records_per_key_max`, over the sampled keys on that side, which `venn.data.records_per_key` records with the side's 0s; and `partition_skew`, at 64, 256 and 1,024 partitions in that order, as `venn.data.partition.skew`, empty for a side with no bytes |
 | | `data.keys_left_only`, `data.keys_right_only`, `data.keys_both` | The distinct non-empty keys on the left only, the right only and both sides, as `venn.data.keys`: exact up to 1,024 distinct keys, and estimated from the key sample past that |
+| | `need_bytes` | The memory each algorithm would need for the run, in bytes, as [Estimates](#estimates) works them out: `sort_merge`, `hash`, `grace_64`, `grace_256` and `grace_1024` |
 | | `data.streams`, `data.streams_max_concurrent` | The run's committed Ingest streams, and the most of them open at once |
 | | `data.sides_overlap` | The share of bytes that arrived while both sides were arriving, as `venn.ingest.sides.overlap` |
 | | `ingest.wall_seconds` | From the first Ingest message to the end of the last stream, committed or not |
