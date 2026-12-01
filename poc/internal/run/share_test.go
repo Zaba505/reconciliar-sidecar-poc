@@ -135,8 +135,8 @@ func TestShare_spills_by_trigger(t *testing.T) {
 		_, b := e.create(t)
 		// a holds most of the pool when b begins: b's first spill is a's.
 		aRecs := ingested(t, a, 3, 2800, 1000, 200)
-		if len(a.buf.Files()) != 0 {
-			t.Fatalf("a spilled %d files on its own, want it in memory", len(a.buf.Files()))
+		if len(sm(a).Files()) != 0 {
+			t.Fatalf("a spilled %d files on its own, want it in memory", len(sm(a).Files()))
 		}
 		bRecs := ingested(t, b, 4, 20_000, 5000, 200)
 		bSeal, _ := sealAndClassify(t, b, bRecs)
@@ -178,8 +178,8 @@ func TestShare_spills_by_trigger(t *testing.T) {
 		}
 		before := spills(t, tel, metrics.TriggerOther)
 		xRecs := ingested(t, x, 12, 2200, 1000, 200)
-		if len(x.buf.Files()) != 0 {
-			t.Fatalf("x spilled %d files before y's Classify, want it in memory", len(x.buf.Files()))
+		if len(sm(x).Files()) != 0 {
+			t.Fatalf("x spilled %d files before y's Classify, want it in memory", len(sm(x).Files()))
 		}
 		got, report, err := classifyReport(t, y, nil)
 		if err != nil {
@@ -189,9 +189,9 @@ func TestShare_spills_by_trigger(t *testing.T) {
 			t.Fatal(d)
 		}
 		caused := report.GetUsage().GetSpillsCaused()
-		if caused != 1 || spills(t, tel, metrics.TriggerOther)-before != 1 || len(x.buf.Files()) != 1 {
+		if caused != 1 || spills(t, tel, metrics.TriggerOther)-before != 1 || len(sm(x).Files()) != 1 {
 			t.Errorf("y's Classify caused %d spills, the metric counts %d more of trigger other, and x has %d files; want x spilled once, by y",
-				caused, spills(t, tel, metrics.TriggerOther)-before, len(x.buf.Files()))
+				caused, spills(t, tel, metrics.TriggerOther)-before, len(sm(x).Files()))
 		}
 		xSeal, _ := sealAndClassify(t, x, xRecs)
 		if n := xSeal.GetIngest().GetSpills(); n != 1 {

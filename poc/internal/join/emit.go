@@ -345,7 +345,7 @@ func (e *emitter) emitGroup(maxMatch int64) error {
 		side, n = record.Right, e.nr
 	}
 	e.res.OneSided(side, n, e.gbytes[side])
-	if !e.hold || !e.f.oneSided(side) {
+	if !e.hold || !e.f.OneSided(side) {
 		// Held in case it was a Match, which the filter wants, and it
 		// isn't.
 		return nil

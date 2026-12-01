@@ -192,7 +192,7 @@ func TestIO_of_a_run_that_spilled_merged_and_was_classified(t *testing.T) {
 	for _, name := range fsys.removed[metrics.PhaseSeal] {
 		wants[metrics.PhaseSeal].read += fsys.size(t, name)
 	}
-	for _, f := range r.buf.Files() {
+	for _, f := range sm(r).Files() {
 		wants[metrics.PhaseClassify].read += f.Bytes
 	}
 	if len(fsys.created[metrics.PhaseIngest]) < 2 || len(fsys.removed[metrics.PhaseSeal]) == 0 || fsys.opened[metrics.PhaseClassify] == 0 {

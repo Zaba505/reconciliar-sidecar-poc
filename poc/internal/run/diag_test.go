@@ -139,8 +139,8 @@ func TestDiagnostics_of_a_run_that_spilled_and_merged(t *testing.T) {
 	for range 2 {
 		if _, report, err := classifyReport(t, r, nil); err != nil {
 			t.Fatal(err)
-		} else if report.GetDiagnostics()["sort_merge.join_files"] != float64(len(r.buf.Files())) {
-			t.Errorf("ClassifyReport's join_files %v, want the run's %d files", report.GetDiagnostics()["sort_merge.join_files"], len(r.buf.Files()))
+		} else if report.GetDiagnostics()["sort_merge.join_files"] != float64(len(sm(r).Files())) {
+			t.Errorf("ClassifyReport's join_files %v, want the run's %d files", report.GetDiagnostics()["sort_merge.join_files"], len(sm(r).Files()))
 		}
 	}
 	if n := calls.Of("venn.sort_merge.join.workers"); n != 2 {

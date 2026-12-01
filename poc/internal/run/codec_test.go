@@ -137,8 +137,8 @@ func TestCodec_metrics_of_a_run_that_spilled_merged_and_was_classified(t *testin
 		t.Run(c.codec.String(), func(t *testing.T) {
 			tel := humustest.NewTelemetry()
 			e, fsys, logs := codecEnv(t, c.codec, c.limit, tel)
-			if e.m.format.Codec != c.codec {
-				t.Fatalf("the Manager spills with %v, want %v", e.m.format.Codec, c.codec)
+			if e.m.spill.Format().Codec != c.codec {
+				t.Fatalf("the Manager spills with %v, want %v", e.m.spill.Format().Codec, c.codec)
 			}
 			_, r := e.create(t)
 			name := c.codec.String()
@@ -153,8 +153,8 @@ func TestCodec_metrics_of_a_run_that_spilled_merged_and_was_classified(t *testin
 			if err := ingestStreams(r, 2, msgs); err != nil {
 				t.Fatal(err)
 			}
-			if r.spills.Load() < 2 {
-				t.Fatalf("%d spills, want a run that spills", r.spills.Load())
+			if sm(r).Spills() < 2 {
+				t.Fatalf("%d spills, want a run that spills", sm(r).Spills())
 			}
 			if enc, dec := encode(), decode(); enc <= 0 || dec != 0 {
 				t.Errorf("after ingest: %v s encoding and %v s decoding, want encoding at the spills and no decoding", enc, dec)
@@ -182,7 +182,7 @@ func TestCodec_metrics_of_a_run_that_spilled_merged_and_was_classified(t *testin
 			// Every file the run wrote: those merged and removed, and those
 			// it still has.
 			in, out := fsys.in, fsys.out
-			for _, f := range r.buf.Files() {
+			for _, f := range sm(r).Files() {
 				data, err := os.ReadFile(f.Path)
 				if err != nil {
 					t.Fatal(err)
@@ -226,8 +226,8 @@ func TestCodec_trial_of_a_run_without_a_codec(t *testing.T) {
 			e, _, _ := codecEnv(t, spill.None, c.limit, tel)
 			limit := e.pool.Limit()
 			want := int64(buffer.BlockSize(limit)&^(spill.Align-1)) + spill.Align + spill.TrialBytes(limit)
-			if e.m.reserved != want || e.m.trial == nil || e.m.trial.Zstd() != c.zstd || e.pool.Used() != want {
-				t.Fatalf("the Manager reserved %d bytes, and the pool %d; want %d, the write buffer and a trial (zstd %v)", e.m.reserved, e.pool.Used(), want, c.zstd)
+			if e.m.spill.Reserved() != want || e.m.spill.Trial() == nil || e.m.spill.Trial().Zstd() != c.zstd || e.pool.Used() != want {
+				t.Fatalf("the Manager reserved %d bytes, and the pool %d; want %d, the write buffer and a trial (zstd %v)", e.m.spill.Reserved(), e.pool.Used(), want, c.zstd)
 			}
 
 			_, r := e.create(t)
@@ -235,7 +235,7 @@ func TestCodec_trial_of_a_run_without_a_codec(t *testing.T) {
 			if err := ingestStreams(r, 2, msgs); err != nil {
 				t.Fatal(err)
 			}
-			if r.spills.Load() == 0 {
+			if sm(r).Spills() == 0 {
 				t.Fatal("the run never spilled")
 			}
 			stage := func(s string) attribute.KeyValue { return metrics.StageKey.String(s) }
@@ -243,9 +243,9 @@ func TestCodec_trial_of_a_run_without_a_codec(t *testing.T) {
 			s2Out := sum(t, tel, "venn.codec.bytes", codecAttrs(metrics.CodecS2, true, stage(metrics.StageOut))...)
 			// The trial samples one block in 64 of what the spills wrote: a
 			// few blocks here, so only roughly a 64th of the bytes.
-			share := r.spillRaw.Load() / spill.TrialS2
+			share := sm(r).SpillRaw() / spill.TrialS2
 			if s2In < share/4 || s2In > 4*share || s2Out <= 0 || s2Out >= s2In {
-				t.Errorf("s2's trial encoded %d bytes into %d, of %d spilled: want about one block in %d, and some saved", s2In, s2Out, r.spillRaw.Load(), spill.TrialS2)
+				t.Errorf("s2's trial encoded %d bytes into %d, of %d spilled: want about one block in %d, and some saved", s2In, s2Out, sm(r).SpillRaw(), spill.TrialS2)
 			}
 			if got := floatSum(t, tel, "venn.codec.time", codecAttrs(metrics.CodecS2, true, metrics.CodecOpKey.String(metrics.CodecEncode))...); got <= 0 {
 				t.Errorf("s2's trial took %v s, want some", got)
@@ -263,7 +263,7 @@ func TestCodec_trial_of_a_run_without_a_codec(t *testing.T) {
 	// A Manager with a codec has its encoder, and no trial.
 	e, _, _ := codecEnv(t, spill.S2, 512<<10, humustest.NewTelemetry())
 	limit := e.pool.Limit()
-	if want := int64(buffer.BlockSize(limit)&^(spill.Align-1)) + spill.Align + e.m.format.EncoderBytes(); e.m.reserved != want || e.m.trial != nil {
-		t.Errorf("a Manager of s2 reserved %d bytes, with a trial %v; want %d and none", e.m.reserved, e.m.trial != nil, want)
+	if want := int64(buffer.BlockSize(limit)&^(spill.Align-1)) + spill.Align + e.m.spill.Format().EncoderBytes(); e.m.spill.Reserved() != want || e.m.spill.Trial() != nil {
+		t.Errorf("a Manager of s2 reserved %d bytes, with a trial %v; want %d and none", e.m.spill.Reserved(), e.m.spill.Trial() != nil, want)
 	}
 }

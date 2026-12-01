@@ -136,7 +136,7 @@ func TestRun_spills_past_the_budget_and_joins_like_the_oracle(t *testing.T) {
 	if err := ingestStreams(r, 3, msgs); err != nil {
 		t.Fatal(err)
 	}
-	files := runFileNames(t, r.dir)
+	files := runFileNames(t, r.dir.Path())
 	if len(files) == 0 || e.disk.Used() == 0 {
 		t.Fatalf("%d run files, %d bytes on disk; want 2 MiB of records to spill under a 256 KiB budget", len(files), e.disk.Used())
 	}
@@ -146,13 +146,13 @@ func TestRun_spills_past_the_budget_and_joins_like_the_oracle(t *testing.T) {
 	// Seal wrote the rest as one more file, and merged files until one
 	// worker reads them.
 	sealed := logs.find("run sealed")
-	if len(sealed) != 1 || sealed[0]["venn.run_files"].Int64() != int64(len(r.buf.Files())) || sealed[0]["venn.spills"].Int64() < int64(len(files)+1) {
-		t.Errorf("run sealed records %v, want one with the run's %d files, after %d spills or more", sealed, len(r.buf.Files()), len(files)+1)
+	if len(sealed) != 1 || sealed[0]["venn.run_files"].Int64() != int64(len(sm(r).Files())) || sealed[0]["venn.spills"].Int64() < int64(len(files)+1) {
+		t.Errorf("run sealed records %v, want one with the run's %d files, after %d spills or more", sealed, len(sm(r).Files()), len(files)+1)
 	}
-	if got := runFileNames(t, r.dir); len(got) != len(r.buf.Files()) {
-		t.Errorf("%d files in the run's directory, the run has %d", len(got), len(r.buf.Files()))
+	if got := runFileNames(t, r.dir.Path()); len(got) != len(sm(r).Files()) {
+		t.Errorf("%d files in the run's directory, the run has %d", len(got), len(sm(r).Files()))
 	}
-	if e.inUse() != spill.FilesMem(r.buf.Files()) {
+	if e.inUse() != spill.FilesMem(sm(r).Files()) {
 		t.Errorf("a sealed run that spilled holds %d bytes, want its files' tables only", e.inUse())
 	}
 	got, err := classifyRun(r)
@@ -177,7 +177,7 @@ func TestRun_spills_past_the_budget_and_joins_like_the_oracle(t *testing.T) {
 		t.Fatalf("%d classify finished records, want one per Classify", len(finished))
 	}
 	attrs := finished[1]
-	if attrs["venn.run_id"].String() != id || attrs["venn.join_files"].Int64() != int64(len(r.buf.Files())) || attrs["venn.join_workers"].Int64() < 1 || attrs["venn.join_tasks"].Int64() < 2 {
+	if attrs["venn.run_id"].String() != id || attrs["venn.join_files"].Int64() != int64(len(sm(r).Files())) || attrs["venn.join_workers"].Int64() < 1 || attrs["venn.join_tasks"].Int64() < 2 {
 		t.Errorf("classify finished record %v, want the run's ID, files, workers and tasks", attrs)
 	}
 	// The run's own peaks, the only run's: within the pool's and the
@@ -198,7 +198,7 @@ func TestRun_spills_past_the_budget_and_joins_like_the_oracle(t *testing.T) {
 	if err := e.m.Delete(id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(r.dir); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(r.dir.Path()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("run directory after Delete: %v", err)
 	}
 	if e.inUse() != 0 || e.disk.Used() != 0 {
@@ -223,7 +223,7 @@ func TestRun_a_run_that_never_spilled_stays_in_memory(t *testing.T) {
 	if d := oracle.Diff(oracle.Classify(records), got); d != "" {
 		t.Error(d)
 	}
-	if files := runFileNames(t, r.dir); len(files) != 0 {
+	if files := runFileNames(t, r.dir.Path()); len(files) != 0 {
 		t.Errorf("run files of a run that fits in memory: %v", files)
 	}
 }
@@ -378,7 +378,7 @@ func TestRun_DISK_EXHAUSTED_during_a_Classify_leaves_the_run_SEALED(t *testing.T
 	// An output batch that fits only once the other run is spilled, which
 	// the disk can't hold a byte of.
 	room := e.pool.Limit() - e.pool.Used() + e.pool.Idle()
-	e.m.cfg.OutputBatchBytes = room + other.buf.SpillSize()/2
+	e.m.cfg.OutputBatchBytes = room + other.SpillSize()/2
 	if _, err := classifyRun(r); !errors.Is(err, spill.ErrDiskExhausted) {
 		t.Fatalf("Classify: %v, want ErrDiskExhausted", err)
 	}
@@ -560,7 +560,7 @@ func TestRun_Delete_during_a_Classify_of_files(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Delete waits for a Classify stuck in a send")
 	}
-	if _, err := os.Stat(r.dir); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(r.dir.Path()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("run directory after Delete: %v", err)
 	}
 	close(release)
@@ -584,7 +584,7 @@ func TestRun_Seal_merges_files_a_Classify_couldnt_read_at_once(t *testing.T) {
 	if err := ingestStreams(r, 2, msgs); err != nil {
 		t.Fatal(err)
 	}
-	before := len(r.buf.Files())
+	before := len(sm(r).Files())
 	if _, err := r.Seal(); err != nil {
 		t.Fatal(err)
 	}
@@ -592,11 +592,11 @@ func TestRun_Seal_merges_files_a_Classify_couldnt_read_at_once(t *testing.T) {
 	if len(sealed) != 1 || sealed[0]["venn.merges"].Int64() == 0 || int(sealed[0]["venn.run_files"].Int64()) >= before {
 		t.Fatalf("run sealed record %v after %d spills, want merges down to fewer files", sealed, before)
 	}
-	if names := runFileNames(t, r.dir); len(names) != len(r.buf.Files()) {
-		t.Errorf("%d files in the directory, the run has %d: merged files must be removed", len(names), len(r.buf.Files()))
+	if names := runFileNames(t, r.dir.Path()); len(names) != len(sm(r).Files()) {
+		t.Errorf("%d files in the directory, the run has %d: merged files must be removed", len(names), len(sm(r).Files()))
 	}
 	var size int64
-	for _, f := range r.buf.Files() {
+	for _, f := range sm(r).Files() {
 		size += f.Bytes
 	}
 	if e.disk.Used() != size {
@@ -609,7 +609,7 @@ func TestRun_Seal_merges_files_a_Classify_couldnt_read_at_once(t *testing.T) {
 	if d := oracle.Diff(oracle.Classify(records), got); d != "" {
 		t.Error(d)
 	}
-	t.Logf("%d files merged to %d in %d merges", before, len(r.buf.Files()), sealed[0]["venn.merges"].Int64())
+	t.Logf("%d files merged to %d in %d merges", before, len(sm(r).Files()), sealed[0]["venn.merges"].Int64())
 }
 
 // TestRun_Delete_during_Seal cancels Seal's merge.
@@ -644,7 +644,7 @@ func TestRun_Delete_during_Seal(t *testing.T) {
 	if e.inUse() != 0 || e.disk.Used() != 0 {
 		t.Errorf("after Delete: %d bytes reserved, %d on disk", e.inUse(), e.disk.Used())
 	}
-	if _, err := os.Stat(r.dir); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(r.dir.Path()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("run directory after Delete: %v", err)
 	}
 }
@@ -764,8 +764,8 @@ func TestRun_property_tiny_budgets_spill_and_match_the_oracle(t *testing.T) {
 		if err := m.Delete(id); err != nil {
 			rt.Fatal(err)
 		}
-		if pool.Used()-pool.Idle() != m.reserved || disk.Used() != 0 {
-			rt.Fatalf("after Delete: %d bytes reserved, %d on disk", pool.Used()-pool.Idle()-m.reserved, disk.Used())
+		if pool.Used()-pool.Idle() != m.spill.Reserved() || disk.Used() != 0 {
+			rt.Fatalf("after Delete: %d bytes reserved, %d on disk", pool.Used()-pool.Idle()-m.spill.Reserved(), disk.Used())
 		}
 	})
 	if spilled == 0 || hot == examples || hot == 0 {

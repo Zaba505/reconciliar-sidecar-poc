@@ -144,8 +144,8 @@ func TestTime_a_phase_on_one_goroutine_adds_up(t *testing.T) {
 				t.Fatal(err)
 			}
 			seal, classify := sealAndClassify(t, r, recs)
-			if r.spills.Load() < 2 || seal.GetDiagnostics()["sort_merge.seal_merges"] < 1 {
-				t.Fatalf("%d spills and %v merges, want spills that Seal merges", r.spills.Load(), seal.GetDiagnostics()["sort_merge.seal_merges"])
+			if sm(r).Spills() < 2 || seal.GetDiagnostics()["sort_merge.seal_merges"] < 1 {
+				t.Fatalf("%d spills and %v merges, want spills that Seal merges", sm(r).Spills(), seal.GetDiagnostics()["sort_merge.seal_merges"])
 			}
 			for phase, u := range map[string]*vennv1.Usage{metrics.PhaseIngest: seal.GetIngest(), metrics.PhaseSeal: seal.GetSeal(), metrics.PhaseClassify: classify.GetUsage()} {
 				wall, sum := u.GetWallSeconds(), total(u)
@@ -200,8 +200,8 @@ func TestTime_runs_that_compete_for_the_pool(t *testing.T) {
 	_, a := e.create(t)
 	_, b := e.create(t)
 	aRecs := ingested(t, a, 3, 2800, 1000, 200)
-	if len(a.buf.Files()) != 0 {
-		t.Fatalf("a spilled %d files on its own, want it in memory", len(a.buf.Files()))
+	if len(sm(a).Files()) != 0 {
+		t.Fatalf("a spilled %d files on its own, want it in memory", len(sm(a).Files()))
 	}
 	aBefore := spent(t, tel, metrics.PhaseIngest, metrics.Compute)
 	bRecs := ingested(t, b, 4, 20_000, 5000, 200)
@@ -243,11 +243,11 @@ func TestTime_a_spill_that_waits_for_the_write_buffer(t *testing.T) {
 	e, tel, _, _ := diagEnv(t, 512<<10)
 	_, r := e.create(t)
 	recs := ingested(t, r, 7, 20_000, 5000, 200)
-	if len(r.buf.Files()) == 0 {
+	if len(sm(r).Files()) == 0 {
 		t.Fatal("the run never spilled: Seal would write nothing")
 	}
 	const held = 300 * time.Millisecond
-	e.m.wmu.Lock()
+	e.m.spill.Lock()
 	sealed := make(chan *vennv1.SealRunResponse, 1)
 	go func() {
 		resp, err := r.Seal()
@@ -257,7 +257,7 @@ func TestTime_a_spill_that_waits_for_the_write_buffer(t *testing.T) {
 		sealed <- resp
 	}()
 	time.Sleep(held)
-	e.m.wmu.Unlock()
+	e.m.spill.Unlock()
 	resp := <-sealed
 	got, report, err := classifyReport(t, r, nil)
 	if err != nil {
