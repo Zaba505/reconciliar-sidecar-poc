@@ -150,7 +150,7 @@ func mergeFiles(ctx context.Context, pool *mem.Pool, fsys humus.FS, files Files,
 		}
 		opened = append(opened, f)
 		c := spill.NewFileCursor(f, r, uint64(i), slab[i*bufSize:(i+1)*bufSize:(i+1)*bufSize], grow, dec)
-		c.CountTo(&io)
+		c.CountIn(&io)
 		if err := c.Reset(0, r.Bytes); err != nil {
 			return nil, err
 		}

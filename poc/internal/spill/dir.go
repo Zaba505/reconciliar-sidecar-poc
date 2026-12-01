@@ -3,10 +3,9 @@ package spill
 import (
 	"errors"
 	"fmt"
-	"os"
+	"math/rand/v2"
 	"path/filepath"
 	"strconv"
-	"sync/atomic"
 
 	"github.com/z5labs/humus"
 )
@@ -20,22 +19,15 @@ type Dir struct {
 	DirectIO bool
 }
 
-// probes numbers the probe files of one process.
-var probes atomic.Int64
-
 // ProbeDir checks that dir is a directory the sidecar can write run files
 // in, by creating a file in it, writing a page to it, directly if the file
 // system lets it, and removing it, and describes it. fsys holds dir, which
 // statfs reads on the real file system, as humus.FS has no Statfs.
 func ProbeDir(fsys humus.FS, dir string) (Dir, error) {
-	name := filepath.Join(dir, ".write-probe-"+strconv.Itoa(os.Getpid())+"-"+strconv.FormatInt(probes.Add(1), 10))
-	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
-	direct := oDirect != 0
-	f, err := fsys.OpenFile(name, flags|oDirect, 0o600)
-	if direct && errors.Is(err, errInvalid) {
-		direct = false
-		f, err = fsys.OpenFile(name, flags, 0o600)
-	}
+	// A random name, as os.CreateTemp's, so that a probe file a killed
+	// sidecar left behind can't fail the next one's probe.
+	name := filepath.Join(dir, ".write-probe-"+strconv.FormatUint(rand.Uint64(), 36))
+	f, direct, err := openDirect(fsys, name)
 	if err != nil {
 		return Dir{}, fmt.Errorf("not writable: %w", err)
 	}

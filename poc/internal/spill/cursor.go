@@ -90,10 +90,10 @@ func NewFileCursor(f *os.File, file *File, ord uint64, buf []byte, grow func(n i
 	return c
 }
 
-// CountTo makes the cursor count its preads in io, which its owner
-// flushes once per task. A pread is sequential if it begins where the
+// CountIn makes the cursor count its preads in io, which its owner
+// flushes once per task, unlike a Writer, which flushes its own. A pread is sequential if it begins where the
 // cursor's last one ended, or, its first, at the start of the file.
-func (c *Cursor) CountTo(io *IO) { c.io = io }
+func (c *Cursor) CountIn(io *IO) { c.io = io }
 
 // pread reads len(p) bytes of the file at off, and counts the call.
 func (c *Cursor) pread(p []byte, off int64) error {

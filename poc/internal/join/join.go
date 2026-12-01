@@ -438,7 +438,7 @@ func Run(ctx context.Context, pool *mem.Pool, fsys humus.FS, buf *buffer.Buffer,
 			for r := range files {
 				rb := slab[r*st.ReadBuffer : (r+1)*st.ReadBuffer : (r+1)*st.ReadBuffer]
 				c := spill.NewFileCursor(opened[r], files[r], uint64(r), rb, w.grow, w.dec)
-				c.CountTo(&w.io)
+				c.CountIn(&w.io)
 				w.cursors = append(w.cursors, c)
 				srcs[r] = c
 			}

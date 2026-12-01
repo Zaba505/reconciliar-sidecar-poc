@@ -3,8 +3,11 @@ package spill
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
+
+	"github.com/z5labs/humus"
 
 	"poc/internal/record"
 )
@@ -126,7 +129,7 @@ func TestCursor_counts_sequential_and_random_reads(t *testing.T) {
 		t.Errorf("file operations %v, want an open", io.FS)
 	}
 	c := NewCursor(r, 0, make([]byte, Align), nil)
-	c.CountTo(&io)
+	c.CountIn(&io)
 
 	// The first fence's records, from the start of the file.
 	off, end := f.Segment(0, 1)
@@ -148,6 +151,12 @@ func TestCursor_counts_sequential_and_random_reads(t *testing.T) {
 	if ops != uint64(c.Reads()) || seq != ops || ops < 2 || io.Bytes[Read] != uint64(c.BytesRead()) || c.BytesRead() != end {
 		t.Errorf("%d reads of %d bytes, %d sequential; want the cursor's %d of %d, all sequential, the fence's %d bytes",
 			ops, io.Bytes[Read], seq, c.Reads(), c.BytesRead(), end)
+	}
+
+	// The buffer is a page, so no read is larger: every one is in the
+	// smallest class.
+	if n := io.Ops[Read][0][Random] + io.Ops[Read][0][Sequential]; n != ops {
+		t.Errorf("%d of %d reads through a buffer of a page in class %d, want all", n, ops, 0)
 	}
 
 	// A seek to the last fence: its first read is random, the rest go on
@@ -202,5 +211,48 @@ func TestProbeDir(t *testing.T) {
 	file := filepath.Join(dir, ".keep")
 	if _, err := ProbeDir(fsys, file); err == nil {
 		t.Error("ProbeDir of a file succeeded")
+	}
+}
+
+// noDirect is a file system that refuses direct I/O as Linux does on one
+// without it: it creates the file, and only then fails with EINVAL.
+type noDirect struct{ humus.FS }
+
+func (n noDirect) OpenFile(name string, flag int, perm os.FileMode) (*os.File, error) {
+	if oDirect != 0 && flag&oDirect != 0 {
+		f, err := n.FS.OpenFile(name, flag&^oDirect, perm)
+		if err == nil {
+			_ = f.Close()
+			return nil, &os.PathError{Op: "open", Path: name, Err: errInvalid}
+		}
+		return nil, err
+	}
+	return n.FS.OpenFile(name, flag, perm)
+}
+
+func TestCreate_and_ProbeDir_without_direct_IO(t *testing.T) {
+	if oDirect == 0 {
+		t.Skip("no direct I/O on this platform")
+	}
+	fsys, dir := newHost(t)
+	nd := noDirect{fsys}
+	d, err := ProbeDir(nd, dir)
+	if err != nil || d.DirectIO {
+		t.Fatalf("ProbeDir = %+v, %v; want a directory without direct I/O", d, err)
+	}
+	f := write(t, nd, filepath.Join(dir, "0.run"), Align, [][]byte{record.Append(nil, 1, record.Left, []byte("k"), []byte("v"))})
+	if f.Records != 1 {
+		t.Errorf("wrote %d records, want 1", f.Records)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if !slices.Equal(names, []string{".keep", "0.run"}) {
+		t.Errorf("data dir holds %v, want the run file and no probe", names)
 	}
 }

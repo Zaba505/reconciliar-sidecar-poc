@@ -140,16 +140,8 @@ func Create(fsys humus.FS, path string, buf []byte, enc *Encoder) (*Writer, erro
 	if err := fsys.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create run file: %w", err)
 	}
-	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
-	direct := oDirect != 0
 	start := time.Now()
-	f, err := fsys.OpenFile(path, flags|oDirect, 0o600)
-	if direct && errors.Is(err, errInvalid) {
-		// The filesystem doesn't do direct I/O (tmpfs before Linux 6.6,
-		// some FUSE filesystems): write through the page cache.
-		direct = false
-		f, err = fsys.OpenFile(path, flags, 0o600)
-	}
+	f, direct, err := openDirect(fsys, path)
 	if err != nil {
 		return nil, fmt.Errorf("create run file: %w", err)
 	}
@@ -161,6 +153,24 @@ func Create(fsys humus.FS, path string, buf []byte, enc *Encoder) (*Writer, erro
 	w := &Writer{fsys: fsys, f: f, file: file, buf: buf[:0], direct: direct, enc: enc}
 	w.io.fs(FSCreate, time.Since(start))
 	return w, nil
+}
+
+// openDirect creates the file at path for writing, with direct I/O unless
+// the file system refuses it, and reports whether it got it.
+func openDirect(fsys humus.FS, path string) (*os.File, bool, error) {
+	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	direct := oDirect != 0
+	f, err := fsys.OpenFile(path, flags|oDirect, 0o600)
+	if direct && errors.Is(err, errInvalid) {
+		// The filesystem doesn't do direct I/O (tmpfs before Linux 6.6,
+		// some FUSE filesystems): write through the page cache. Linux
+		// refuses the flag only once it has created the file, so the file
+		// is removed before it is created again.
+		_ = fsys.Remove(path)
+		direct = false
+		f, err = fsys.OpenFile(path, flags, 0o600)
+	}
+	return f, direct, err
 }
 
 // CountTo makes the Writer hand the counts of its calls, the file's

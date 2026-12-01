@@ -143,7 +143,7 @@ func dataDirOf(t *testing.T, dir string) spill.Dir {
 		if len(fields) < 5 || sep < 0 || sep+1 >= len(fields) {
 			continue
 		}
-		mp := fields[4]
+		mp := unescapeMount(fields[4])
 		if (dir == mp || strings.HasPrefix(dir, strings.TrimSuffix(mp, "/")+"/")) && len(mp) >= len(mount) {
 			mount, fsType = mp, fields[sep+1]
 		}
@@ -155,14 +155,31 @@ func dataDirOf(t *testing.T, dir string) spill.Dir {
 		fsType = "fuse"
 	case fsType == "ext2" || fsType == "ext3":
 		fsType = "ext4" // they share a magic number
+	case fsType == "devtmpfs":
+		fsType = "tmpfs" // and so do these
 	}
-	f, err := os.OpenFile(filepath.Join(dir, ".direct-oracle"), os.O_WRONLY|os.O_CREATE|unix.O_DIRECT, 0o600)
+	if !slices.Contains(namedFSTypes, fsType) {
+		t.Skipf("%s is on %s, which spill.ProbeDir doesn't name, so there is nothing to check its name against", dir, fsType)
+	}
+	oracle := filepath.Join(dir, ".direct-oracle")
+	f, err := os.OpenFile(oracle, os.O_WRONLY|os.O_CREATE|unix.O_DIRECT, 0o600)
 	direct := err == nil
 	if direct {
 		_, werr := f.Write(spill.AlignedBuffer(spill.Align))
 		direct = werr == nil
 		_ = f.Close()
-		_ = os.Remove(f.Name())
 	}
+	// Linux creates the file before it refuses O_DIRECT.
+	_ = os.Remove(oracle)
 	return spill.Dir{FSType: fsType, DirectIO: direct}
+}
+
+// namedFSTypes are the file systems spill.ProbeDir names; it gives any
+// other's magic number.
+var namedFSTypes = []string{"nfs", "ext4", "xfs", "btrfs", "overlay", "fuse", "tmpfs", "cifs", "smb2", "ceph", "f2fs", "zfs", "squashfs", "ramfs"}
+
+// unescapeMount undoes mountinfo's octal escapes of a mount point's space,
+// tab, newline and backslash.
+func unescapeMount(s string) string {
+	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, "\\").Replace(s)
 }
