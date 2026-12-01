@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"poc/internal/spill"
@@ -55,6 +56,9 @@ func TestReadSettings_defaults(t *testing.T) {
 	if cfg.SpillCodec != spill.None {
 		t.Errorf("SpillCodec = %v, want none", cfg.SpillCodec)
 	}
+	if cfg.Workloads != nil {
+		t.Errorf("Workloads = %q, want nil: the first 8 labels", cfg.Workloads)
+	}
 }
 
 func TestReadSettings_explicit_values(t *testing.T) {
@@ -71,6 +75,7 @@ func TestReadSettings_explicit_values(t *testing.T) {
 		"VENN_MAX_MATCH_BYTES":        "5MiB",
 		"VENN_SPILL_CODEC":            "zstd",
 		"VENN_LOG_KEYS":               "true",
+		"VENN_WORKLOADS":              "payments, card_settlement",
 	})), e.cgroup)
 	if err != nil {
 		t.Fatal(err)
@@ -87,6 +92,7 @@ func TestReadSettings_explicit_values(t *testing.T) {
 		MaxMatchBytes:       5 << 20,
 		SpillCodec:          spill.Zstd,
 		LogKeys:             true,
+		Workloads:           []string{"payments", "card_settlement"},
 	}
 	// What the data directory's check found of its file system.
 	want.DataDirInfo = dataDirOf(t, want.DataDir)
@@ -148,6 +154,10 @@ func TestReadSettings_rejects_a_bad_value(t *testing.T) {
 		{"max match negative", map[string]string{"VENN_MAX_MATCH_BYTES": "-1"}, "VENN_MAX_MATCH_BYTES"},
 		{"log keys not a bool", map[string]string{"VENN_LOG_KEYS": "maybe"}, "VENN_LOG_KEYS"},
 		{"spill codec unknown", map[string]string{"VENN_SPILL_CODEC": "lz4"}, "VENN_SPILL_CODEC"},
+		{"workloads with a space", map[string]string{"VENN_WORKLOADS": "payments,card settlement"}, "VENN_WORKLOADS"},
+		{"workloads with a slash", map[string]string{"VENN_WORKLOADS": "payments/eu"}, "VENN_WORKLOADS"},
+		{"workloads too long", map[string]string{"VENN_WORKLOADS": "payments," + strings.Repeat("a", 33)}, "VENN_WORKLOADS"},
+		{"workloads with an empty label", map[string]string{"VENN_WORKLOADS": "payments,"}, "VENN_WORKLOADS"},
 		{"zstd under a small budget", map[string]string{"VENN_SPILL_CODEC": "zstd", "VENN_MEMORY_LIMIT_BYTES": "4MiB"}, "VENN_SPILL_CODEC"},
 	}
 	for _, c := range cases {

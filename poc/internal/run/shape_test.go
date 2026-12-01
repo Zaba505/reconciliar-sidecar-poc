@@ -911,7 +911,7 @@ func benchmarkIngest(b *testing.B, keySize int, noShape bool) {
 	size := int64(proto.Size(&vennv1.RecordBatch{Records: batch}))
 	e := newEnv(b, 1<<30)
 	e.m.noShape = noShape
-	id, _, err := e.m.Create(sortmerge.Defaults())
+	id, _, err := e.m.Create(sortmerge.Defaults(), "")
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -934,7 +934,7 @@ func benchmarkIngest(b *testing.B, keySize int, noShape bool) {
 			if err := e.m.Delete(id); err != nil {
 				b.Fatal(err)
 			}
-			if id, _, err = e.m.Create(sortmerge.Defaults()); err != nil {
+			if id, _, err = e.m.Create(sortmerge.Defaults(), ""); err != nil {
 				b.Fatal(err)
 			}
 			if r, err = e.m.Get(id); err != nil {

@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"poc/internal/spill"
+	"poc/internal/workload"
 )
 
 // cgroupMemoryMax is the cgroup v2 file holding the container's memory limit.
@@ -43,6 +44,7 @@ type Settings struct {
 	MaxMatchBytes       int64       // VENN_MAX_MATCH_BYTES
 	SpillCodec          spill.Codec // VENN_SPILL_CODEC
 	LogKeys             bool        // VENN_LOG_KEYS
+	Workloads           []string    // VENN_WORKLOADS; nil when unset: the first 8 distinct labels
 }
 
 // readSettings reads Settings from s's environment. Every bad value is
@@ -95,6 +97,7 @@ func readSettings(ctx context.Context, s *humus.Setup, cgroupFile string) (Setti
 			MaxMatchBytes:       r.Get(bytesVar("VENN_MAX_MATCH_BYTES").Default(3 << 20).Validate(atLeastOne)),
 			SpillCodec:          r.Get(env("VENN_SPILL_CODEC").Parse(spill.ParseCodec).Default(spill.None)),
 			LogKeys:             r.Get(env("VENN_LOG_KEYS").Parse(strconv.ParseBool).Default(false)),
+			Workloads:           r.Get(env("VENN_WORKLOADS").Parse(workload.ParseList).Default(nil)),
 		}
 	}).Read(ctx)
 	cfg.DataDirInfo = dataDir
