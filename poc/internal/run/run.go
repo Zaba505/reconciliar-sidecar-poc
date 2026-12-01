@@ -175,12 +175,15 @@ func (m *Manager) Create() (string, error) {
 	}
 	id := u.String()
 	r := &Run{
-		m:       m,
-		id:      id,
-		dir:     filepath.Join(m.cfg.DataDir, "runs", id),
-		attrs:   metrics.Run{Algorithm: algorithm},
-		buf:     buffer.New(m.pool),
-		cancels: map[int]context.CancelCauseFunc{},
+		m:     m,
+		id:    id,
+		dir:   filepath.Join(m.cfg.DataDir, "runs", id),
+		attrs: metrics.Run{Algorithm: algorithm},
+		// Until Create counts it, so that a Delete before then doesn't
+		// count an end the run never had a start for.
+		uncounted: true,
+		buf:       buffer.New(m.pool),
+		cancels:   map[int]context.CancelCauseFunc{},
 	}
 
 	m.mu.Lock()
@@ -192,11 +195,15 @@ func (m *Manager) Create() (string, error) {
 	m.mu.Unlock()
 
 	if err := m.fsys.MkdirAll(r.dir, 0o700); err != nil {
-		r.uncounted = true // never created, so it never ends
 		_ = m.Delete(id)
 		return "", fmt.Errorf("create run directory: %w", err)
 	}
-	m.inst.RunCreated(context.Background(), r.attrs)
+	r.mu.Lock()
+	if !r.deleted { // else Close deleted it already, and it is gone
+		r.uncounted = false
+		m.inst.RunCreated(context.Background(), r.attrs)
+	}
+	r.mu.Unlock()
 	return id, nil
 }
 
@@ -303,7 +310,8 @@ type Run struct {
 	sealed      *vennv1.SealRunResponse
 	classifying bool
 	// For venn.run.ended: a Classify ended OK, a Classify began, and the
-	// run was never created, so it is not counted.
+	// run is not counted in venn.run.created (yet), so its end isn't
+	// either.
 	classified, classifyBegan, uncounted bool
 }
 

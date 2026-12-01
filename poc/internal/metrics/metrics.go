@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -91,7 +92,8 @@ type Sources struct {
 // Instruments are the sidecar's synchronous instruments. Their methods are
 // safe for concurrent use.
 type Instruments struct {
-	meter metric.Meter
+	meter    metric.Meter
+	observed atomic.Bool
 
 	runCreated    metric.Int64Counter
 	runEnded      metric.Int64Counter
@@ -128,12 +130,21 @@ func Discard() *Instruments {
 }
 
 // Observe registers the observable instruments, which read src each time
-// they are exported.
+// they are exported. src's Memory, Disk and Runs must be set. Observe may
+// be called once.
 //
 // venn.memory.peak and venn.disk.peak take the peak since the last export
 // from src, so they assume one reader collects them, as the sidecar's
 // MeterProvider has.
 func (in *Instruments) Observe(src Sources) error {
+	if src.Memory == nil || src.Disk == nil || src.Runs == nil {
+		return errors.New("metrics: Observe needs a Memory, a Disk and Runs")
+	}
+	// A second callback would take the peaks first, and leave the other
+	// an empty window.
+	if !in.observed.CompareAndSwap(false, true) {
+		return errors.New("metrics: Observe was called already")
+	}
 	m := in.meter
 	var errs [7]error
 	var (

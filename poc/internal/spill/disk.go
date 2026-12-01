@@ -75,9 +75,11 @@ func raise(peak *atomic.Int64, used int64) {
 func (d *Disk) TakePeak() int64 {
 	for {
 		p := d.window.Load()
-		// A Reserve that lands after this Load raises the window again
-		// once the swap is done, or makes the swap fail and go round.
 		if d.window.CompareAndSwap(p, d.used.Load()) {
+			// A Reserve between the Load of used and the swap may have
+			// found the old window high enough to leave alone, so the new
+			// window is raised to what is reserved now.
+			raise(&d.window, d.used.Load())
 			return p
 		}
 	}

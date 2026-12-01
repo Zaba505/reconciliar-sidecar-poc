@@ -238,7 +238,28 @@ func TestDiscard_records_nothing(t *testing.T) {
 	in := metrics.Discard()
 	in.RunCreated(t.Context(), metrics.Run{})
 	in.Workers(t.Context(), 1)
-	if err := in.Observe(metrics.Sources{}); err != nil {
+	src := metrics.Sources{Memory: mem.NewPool(1), Disk: spill.NewDisk(nil, 1), Runs: func() metrics.RunCounts { return metrics.RunCounts{} }}
+	if err := in.Observe(src); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestObserve_needs_its_sources_and_is_called_once(t *testing.T) {
+	src := metrics.Sources{Memory: mem.NewPool(1), Disk: spill.NewDisk(nil, 1), Runs: func() metrics.RunCounts { return metrics.RunCounts{} }}
+	for name, missing := range map[string]metrics.Sources{
+		"no Memory": {Disk: src.Disk, Runs: src.Runs},
+		"no Disk":   {Memory: src.Memory, Runs: src.Runs},
+		"no Runs":   {Memory: src.Memory, Disk: src.Disk},
+	} {
+		if err := metrics.Discard().Observe(missing); err == nil {
+			t.Errorf("%s: Observe succeeded, want an error rather than a panic at export", name)
+		}
+	}
+	in := metrics.Discard()
+	if err := in.Observe(src); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.Observe(src); err == nil {
+		t.Error("a second Observe succeeded, want an error: two callbacks would split the peaks")
 	}
 }

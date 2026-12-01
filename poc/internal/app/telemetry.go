@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel/exporters/stdout/stdoutmetric"
 	"go.opentelemetry.io/otel/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
@@ -62,6 +63,12 @@ const (
 // builds the traces and logs, and newTelemetry the metrics, as humus
 // would, with the producer. The runtime's other metrics are instruments,
 // which Init starts.
+//
+// Like humus, it pins every choice the SDK would otherwise read from an
+// OTEL_ variable: the temporality, the histogram aggregation, which keeps
+// each histogram's explicit boundaries, and the exemplar filter. The
+// resource is service.name alone, as humus's is with no ResourceOptions,
+// which telemetrySettings sets none of.
 func newTelemetry(ctx context.Context, s telemetry.Settings, dial telemetry.Dialer, stdout io.Writer) (telemetry.SDK, error) {
 	exporter := s.Metrics
 	s.Metrics = telemetry.ExporterNone
@@ -90,16 +97,40 @@ func newTelemetry(ctx context.Context, s telemetry.Settings, dial telemetry.Dial
 			sdkmetric.WithTimeout(metricExportTimeout),
 			sdkmetric.WithProducer(runtime.NewProducer()),
 		)),
+		sdkmetric.WithExemplarFilter(exemplar.TraceBasedFilter),
 		sdkmetric.WithCardinalityLimit(metricCardinalityLimit),
 	)
 	shutdown := sdk.Shutdown
 	sdk.MeterProvider = mp
 	sdk.Shutdown = func(ctx context.Context) error {
-		mctx, cancel := context.WithTimeout(ctx, s.ShutdownTimeout)
-		defer cancel()
-		return errors.Join(mp.Shutdown(mctx), closeExp(), shutdown(ctx))
+		return shutdownAll(ctx, s.ShutdownTimeout,
+			func(ctx context.Context) error { return errors.Join(mp.Shutdown(ctx), closeExp()) },
+			shutdown)
 	}
 	return sdk, nil
+}
+
+// shutdownAll runs every shutdown at once, and returns their errors,
+// joined, once they have all returned or timeout has passed, whichever is
+// first. Like humus's own, it returns by the deadline even when one of them
+// doesn't, such as a console exporter blocked writing to stdout.
+func shutdownAll(ctx context.Context, timeout time.Duration, shutdowns ...func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	errs := make(chan error, len(shutdowns))
+	for _, f := range shutdowns {
+		go func() { errs <- f(ctx) }()
+	}
+	var all []error
+	for range shutdowns {
+		select {
+		case err := <-errs:
+			all = append(all, err)
+		case <-ctx.Done():
+			return errors.Join(append(all, ctx.Err())...)
+		}
+	}
+	return errors.Join(all...)
 }
 
 // metricExporter returns the exporter of e, and what releases its
@@ -109,7 +140,11 @@ func metricExporter(e telemetry.Exporter, s telemetry.OTLPSettings, dial telemet
 	none := func() error { return nil }
 	switch e {
 	case telemetry.ExporterConsole:
-		exp, err := stdoutmetric.New(stdoutmetric.WithWriter(stdout))
+		exp, err := stdoutmetric.New(
+			stdoutmetric.WithWriter(stdout),
+			stdoutmetric.WithTemporalitySelector(sdkmetric.DefaultTemporalitySelector),
+			stdoutmetric.WithAggregationSelector(sdkmetric.DefaultAggregationSelector),
+		)
 		return exp, none, err
 	case telemetry.ExporterOTLP:
 		if s.Protocol != telemetry.ProtocolGRPC {
@@ -135,6 +170,11 @@ func metricExporter(e telemetry.Exporter, s telemetry.OTLPSettings, dial telemet
 			otlpmetricgrpc.WithGRPCConn(conn),
 			otlpmetricgrpc.WithHeaders(s.Headers),
 			otlpmetricgrpc.WithTimeout(s.Timeout),
+			// Without these, the exporter reads the temporality and the
+			// histogram aggregation from OTEL_ variables, and an
+			// exponential aggregation would drop the boundaries.
+			otlpmetricgrpc.WithTemporalitySelector(sdkmetric.DefaultTemporalitySelector),
+			otlpmetricgrpc.WithAggregationSelector(sdkmetric.DefaultAggregationSelector),
 		)
 		if err != nil {
 			_ = conn.Close()

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"net"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -17,7 +19,9 @@ import (
 	"github.com/z5labs/humus"
 	"github.com/z5labs/humus/grpc/grpcserver/grpcservertest"
 	"github.com/z5labs/humus/humustest"
+	"github.com/z5labs/humus/telemetry"
 	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	collmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	"google.golang.org/grpc"
@@ -368,6 +372,7 @@ type collector struct {
 	collmetricpb.UnimplementedMetricsServiceServer
 	mu    sync.Mutex
 	names map[string]bool
+	ended int64 // venn.run.ended's total in the last export with it
 }
 
 func (c *collector) Export(_ context.Context, req *collmetricpb.ExportMetricsServiceRequest) (*collmetricpb.ExportMetricsServiceResponse, error) {
@@ -377,6 +382,12 @@ func (c *collector) Export(_ context.Context, req *collmetricpb.ExportMetricsSer
 		for _, sm := range rm.GetScopeMetrics() {
 			for _, m := range sm.GetMetrics() {
 				c.names[m.GetName()] = true
+				if m.GetName() == "venn.run.ended" {
+					c.ended = 0
+					for _, p := range m.GetSum().GetDataPoints() {
+						c.ended += p.GetAsInt()
+					}
+				}
 			}
 		}
 	}
@@ -439,6 +450,10 @@ func TestMetrics_exported_over_otlp_and_to_the_console(t *testing.T) {
 				names := col.names
 				if exporter == "console" {
 					names = consoleNames(t, p.Stdout())
+				} else if col.ended != 4 {
+					// The last export follows shutdown's runs.Close, which
+					// ends the run left open.
+					t.Errorf("venn.run.ended = %d in the last export, want 4", col.ended)
 				}
 				for _, in := range instruments {
 					if !names[in.name] {
@@ -452,5 +467,31 @@ func TestMetrics_exported_over_otlp_and_to_the_console(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// TestMetricExporter_ignores_the_OTEL_variables checks that the exporters
+// keep cumulative sums and explicit-bucket histograms whatever the
+// environment asks for, so that every histogram keeps its unit's
+// boundaries.
+func TestMetricExporter_ignores_the_OTEL_variables(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "delta")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION", "base2_exponential_bucket_histogram")
+	s := telemetry.DefaultSettings()
+	refuse := func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("no network") }
+	for _, e := range []telemetry.Exporter{telemetry.ExporterConsole, telemetry.ExporterOTLP} {
+		exp, closeExp, err := metricExporter(e, s.OTLP, refuse, io.Discard)
+		if err != nil {
+			t.Fatalf("%s: %v", e, err)
+		}
+		if a := exp.Aggregation(sdkmetric.InstrumentKindHistogram); !reflect.DeepEqual(a, sdkmetric.DefaultAggregationSelector(sdkmetric.InstrumentKindHistogram)) {
+			t.Errorf("%s: histograms aggregate as %#v, want explicit buckets", e, a)
+		}
+		if tp := exp.Temporality(sdkmetric.InstrumentKindCounter); tp != metricdata.CumulativeTemporality {
+			t.Errorf("%s: counters are %v, want cumulative", e, tp)
+		}
+		if err := errors.Join(exp.Shutdown(t.Context()), closeExp()); err != nil {
+			t.Errorf("%s: %v", e, err)
+		}
 	}
 }

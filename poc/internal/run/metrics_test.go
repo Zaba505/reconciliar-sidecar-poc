@@ -251,6 +251,13 @@ func TestMetrics_run_ended_after_the_Classify_a_Delete_aborts(t *testing.T) {
 	if n := sum(t, tel, "venn.run.ended"); n != 1 {
 		t.Errorf("venn.run.ended = %d, want 1", n)
 	}
+	// A Classify of the deleted run, by a caller still holding it, is
+	// refused before it begins, so it can't count the end again.
+	_, err = classifyAll(r)
+	wantReason(t, "Classify of a deleted run", err, vennv1.ErrorReason_ERROR_REASON_RUN_NOT_FOUND)
+	if n := sum(t, tel, "venn.run.ended"); n != 1 {
+		t.Errorf("venn.run.ended = %d after a Classify of the deleted run, want 1", n)
+	}
 }
 
 func TestMetrics_run_count_by_state(t *testing.T) {
