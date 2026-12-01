@@ -555,21 +555,38 @@ const streamBytes = int64(unsafe.Sizeof(Ingest{}))
 
 // BeginIngest opens an ingest stream on an OPEN run. The caller must call
 // Commit or Abandon. It reserves the stream's counters from the pool, and
-// fails with the error of the reservation.
+// fails with the error of the reservation. If making room for them hit the
+// disk limit, the run fails, as it does when an Append hits it.
 func (r *Run) BeginIngest() (*Ingest, error) {
+	r.mu.Lock()
+	err := r.stateErr(Open)
+	r.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	// Reserving may spill this run, which takes r.mu: never reserve while
 	// holding it.
 	if err := r.m.pool.Reserve(streamBytes); err != nil {
+		if errors.Is(err, spill.ErrDiskExhausted) {
+			r.mu.Lock()
+			if r.state == Open && !r.deleted {
+				r.state = Failed
+			}
+			r.mu.Unlock()
+		}
 		return nil, err
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	// The run may have changed while the counters were reserved.
 	if err := r.stateErr(Open); err != nil {
+		r.mu.Unlock()
 		r.m.pool.Release(streamBytes)
 		return nil, err
 	}
 	r.streams++
-	return &Ingest{r: r, stream: r.rec.StreamBegan()}, nil
+	in := &Ingest{r: r, stream: r.rec.StreamBegan()}
+	r.mu.Unlock()
+	return in, nil
 }
 
 // release gives back the stream's reservation, once.
@@ -596,6 +613,8 @@ func (in *Ingest) Append(side record.Side, records []*vennv1.Record, size int64)
 		return err
 	}
 	shape := !r.m.noShape
+	// Every message is recorded, accepted or not: its size is what
+	// VENN_MAX_RECV_MESSAGE_BYTES is set against.
 	if shape {
 		r.rec.Message(context.Background(), side, size)
 	}
@@ -723,10 +742,12 @@ func (in *Ingest) Commit() error {
 	r.committed++
 	r.streams--
 	in.done = true
-	// Under r.mu, so that a Seal that follows counts the stream.
-	sides := [2]measure.Side{in.totals[record.Left].Side, in.totals[record.Right].Side}
-	r.rec.StreamCommitted(context.Background(), in.stream, &sides)
+	// Under r.mu, so that a Seal that follows counts the stream; its
+	// metrics are recorded once r.mu is released.
+	r.rec.StreamCommitted(in.stream)
 	r.mu.Unlock()
+	sides := [2]measure.Side{in.totals[record.Left].Side, in.totals[record.Right].Side}
+	r.rec.RecordStream(context.Background(), &sides)
 	in.release()
 	return nil
 }

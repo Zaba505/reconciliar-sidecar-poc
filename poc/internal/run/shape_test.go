@@ -18,6 +18,7 @@ import (
 	"poc/internal/metrics/metricstest"
 	"poc/internal/oracle"
 	"poc/internal/record"
+	"poc/internal/spill"
 )
 
 // observed returns the count and the sum of the data points of the
@@ -354,14 +355,54 @@ func TestShape_a_streams_counters_are_reserved(t *testing.T) {
 		t.Errorf("%d bytes in use once both streams ended, want the blocks' %d", got, blocks)
 	}
 
-	// A pool too full for a stream's counters refuses the stream.
+	// A pool too full for a stream's counters refuses the stream, and
+	// leaves the run OPEN. A run that isn't OPEN is refused for its state
+	// first, without reserving.
 	small := newEnv(t, 64<<10)
 	_, r = small.create(t)
-	if err := small.pool.Reserve(small.pool.Limit() - small.pool.Used() - streamBytes + 1); err != nil {
+	_, sealed := small.create(t)
+	if _, err := sealed.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	filler := small.pool.Limit() - small.pool.Used() - streamBytes + 1
+	if err := small.pool.Reserve(filler); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.BeginIngest(); !errors.Is(err, mem.ErrExhausted) {
 		t.Errorf("BeginIngest with no room for its counters: %v, want ErrExhausted", err)
+	}
+	_, err = sealed.BeginIngest()
+	wantReason(t, "BeginIngest of a SEALED run with no room for its counters", err, vennv1.ErrorReason_ERROR_REASON_RUN_WRONG_STATE)
+	small.pool.Release(filler)
+	if _, err := r.Seal(); err != nil {
+		t.Errorf("a stream refused for memory must leave the run OPEN: %v", err)
+	}
+}
+
+// TestShape_DISK_EXHAUSTED_making_room_for_a_streams_counters fails the
+// run, as hitting the disk limit in an Append does.
+func TestShape_DISK_EXHAUSTED_making_room_for_a_streams_counters(t *testing.T) {
+	e := newEnvWithDisk(t, 64<<10, 1)
+	_, full := e.create(t)
+	msgs, _ := messages(randomRecords(rand.New(rand.NewPCG(4, 4)), 100, 20, 200), 10)
+	if err := ingestStreams(full, 1, msgs); err != nil {
+		t.Fatal(err)
+	}
+	_, r := e.create(t)
+	// Room for the counters means spilling the other run, which the disk
+	// can't hold.
+	filler := e.pool.Limit() - e.pool.Used() + e.pool.Idle() - streamBytes + 1
+	if err := e.pool.Reserve(filler); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.BeginIngest(); !errors.Is(err, spill.ErrDiskExhausted) {
+		t.Fatalf("BeginIngest: %v, want ErrDiskExhausted", err)
+	}
+	e.pool.Release(filler)
+	_, err := r.Seal()
+	wantReason(t, "Seal of the run whose stream hit the disk limit", err, vennv1.ErrorReason_ERROR_REASON_RUN_FAILED)
+	if _, err := full.Seal(); err != nil {
+		t.Errorf("the other run: %v", err)
 	}
 }
 
@@ -395,6 +436,11 @@ func TestShape_a_failed_stream_adds_nothing(t *testing.T) {
 	}
 	if n := sum(t, tel, "venn.data.sizes", metrics.PartKey.String("key")); n != 2 {
 		t.Errorf("venn.data.sizes counts %d keys, want the committed stream's 2", n)
+	}
+	// Every message is recorded, the rejected one too: its size is what
+	// VENN_MAX_RECV_MESSAGE_BYTES is set against.
+	if n, v := observed(t, tel, "venn.ingest.message.size"); n != 2 || v != float64(ok.size+2<<30) {
+		t.Errorf("venn.ingest.message.size: %d messages of %v bytes, want both, of %d", n, v, ok.size+2<<30)
 	}
 
 	// A run that fails: its committed stream's metrics, and none of Seal's.
@@ -548,12 +594,12 @@ func BenchmarkIngest_smallest_records(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			defer in.Abandon()
+			defer func() { in.Abandon() }()
 			sent := 0
 			b.ResetTimer()
 			for b.Loop() {
 				// A new run every 4 M records keeps the run in memory.
-				if sent == 4<<20 {
+				if sent >= 4<<20 {
 					b.StopTimer()
 					in.Abandon()
 					if err := e.m.Delete(id); err != nil {

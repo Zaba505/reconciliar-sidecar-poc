@@ -49,18 +49,17 @@ In a real pipeline, reading the source can overlap with Ingest, and processing r
 
 ## What measuring costs
 
-Gathering the data shape at Ingest ([proposal v2](proposal/v2/metrics.md#data-shape), [open question 5](proposal/v2/open-questions.md#5-the-cost-of-measuring-at-ingest)) costs about **6 ns per record** so far, on the smallest records, where its share is largest. That is about 3% of the in-process cost of ingesting them, and within the proposal's budget of 10 to 15 ns. It covers each side's totals, log2 size classes of keys and values, order breaks and arrival; the key sample and the hash ranges are still to come. The POC gathers on every record.
+Gathering the data shape at Ingest ([proposal v2](proposal/v2/metrics.md#data-shape), [open question 5](proposal/v2/open-questions.md#5-the-cost-of-measuring-at-ingest)) costs about **6 to 10 ns per record** so far, on the smallest records, where its share is largest. That is 4 to 6% of the in-process cost of ingesting them, and within the proposal's budget of 10 to 15 ns. It covers each side's totals, log2 size classes of keys and values, order breaks and arrival; the key sample and the hash ranges are still to come. The POC gathers on every record.
 
-`BenchmarkIngest_smallest_records` in `poc/internal/run` appends messages of 1,000 records of a 1-byte key and an empty value to one stream, with the data shape gathered (`shape`) and counting only what v1 counted (`v1`). Both hash every key once, which is v1's cost already. On the machine above, with `-cpu 1 -benchtime 20000x -count 12`, on 2026-12-01:
+`BenchmarkIngest_smallest_records` in `poc/internal/run` appends messages of 1,000 records of a 1-byte key and an empty value to one stream, with the data shape gathered (`shape`) and counting only what v1 counted (`v1`), starting a new run every 4 M records so that the run stays in memory. Both hash every key once, which is v1's cost already. On the machine above, with `-cpu 1 -benchtime 20000x -count 12`, on 2026-12-01, in two passes:
 
-| Variant | ns per record (benchstat median ± 95% interval) |
-|---|---|
-| `v1` | 179.5 ± 3% |
-| `shape` | 185.3 ± 4% |
+| Variant | ns per record, first pass | ns per record, second pass |
+|---|---|---|
+| `v1` | 167.8 ± 3% | 170.4 ± 0% |
+| `shape` | 177.3 ± 6% | 176.7 ± 6% |
 
-The two intervals overlap, so the 6 ns difference is a rough figure; a second run of 10 counts each gave 6.4 ns. The benchmark leaves out gRPC's decoding of the message, which a real Ingest also pays per record, so the share of a real Ingest is smaller than 3%. Run it with:
+Each figure is benchstat's median and its 95% interval. The intervals overlap, so the difference, 9.5 ns in the first pass and 6.3 ns in the second, is a rough figure. The benchmark leaves out gRPC's decoding of the message, which a real Ingest also pays per record, so the share of a real Ingest is smaller. Run it with:
 
 ```sh
 cd poc && go test ./internal/run -run '^$' -bench BenchmarkIngest_smallest_records -benchtime 20000x -count 12 -cpu 1
 ```
-

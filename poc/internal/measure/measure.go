@@ -84,7 +84,9 @@ type Recorder struct {
 	// From the first Ingest message to the end of the last stream.
 	ingestStart, ingestEnd time.Time
 	// events numbers the starts and ends of the run's streams, in order, and
-	// committed holds the [start, end] of each stream that committed.
+	// committed holds the [start, end] of each stream that committed: 16
+	// bytes a stream, which aren't reserved from the pool, since opening a
+	// stream costs far more in gRPC's buffers, which aren't either.
 	events    uint64
 	committed [][2]uint64
 	// Arrival, in the order Arrived was called: the key and value bytes
@@ -149,17 +151,21 @@ func (r *Recorder) end(now time.Time) {
 	r.events++
 }
 
-// StreamCommitted marks the end of stream, which committed: sides is the
-// data shape it gathered, which the run manager merges into the run's. It
-// records the stream's metrics: its records per size class, and each of
-// its sides' order breaks.
-func (r *Recorder) StreamCommitted(ctx context.Context, stream Stream, sides *[2]Side) {
+// StreamCommitted marks the end of stream, which committed. The run
+// manager calls it before the stream's end lets the run be sealed, and then
+// RecordStream.
+func (r *Recorder) StreamCommitted(stream Stream) {
 	now := time.Now()
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.end(now)
 	r.committed = append(r.committed, [2]uint64{stream.start, r.events})
-	r.mu.Unlock()
+}
 
+// RecordStream records the metrics of a committed stream, whose sides
+// gathered sides, which the run manager merges into the run's: its records
+// per size class, and each of its sides' order breaks.
+func (r *Recorder) RecordStream(ctx context.Context, sides *[2]Side) {
 	var shape [2]metrics.StreamSide
 	for s := range sides {
 		shape[s] = metrics.StreamSide{

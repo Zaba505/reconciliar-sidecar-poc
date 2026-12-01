@@ -89,7 +89,7 @@ A run's **end** is the end of its first Classify that ends `OK`, so that a run c
 
 ### The data shape
 
-Gathered by the run manager as Ingest hands it records, whatever the run's algorithm, in counters local to each stream: no instrument is called per record. A stream's counters, about 1 KiB, and a copy of the last key of each side are reserved from the memory pool while it is open. A stream that commits adds its counts to the run's; one that fails adds nothing, and records none of the metrics below. A run that fails before Seal records only those of its committed streams and its messages.
+Gathered by the run manager as Ingest hands it records, whatever the run's algorithm, in counters local to each stream: no instrument is called per record. A stream's counters, about 1 KiB, and a copy of the last key of each side are reserved from the memory pool while it is open. If the pool has no room for the counters, the Ingest fails with `MEMORY_EXHAUSTED` and the run stays as it was; if making room hits the disk limit, the Ingest fails with `DISK_EXHAUSTED` and the run fails, as it does when a message hits it. A stream that commits adds its counts to the run's; one that fails adds nothing, and records none of the metrics below but `venn.ingest.message.size`, which records every message, accepted or not. A run that fails before Seal records only its messages' sizes and its committed streams' metrics. The run also keeps 16 bytes per committed stream, outside the pool, to work out the most open at once.
 
 | Metric | Instrument | Unit | Attributes | Recorded |
 |---|---|---|---|---|
@@ -99,7 +99,7 @@ Gathered by the run manager as Ingest hands it records, whatever the run's algor
 | `venn.data.order.breaks` | Histogram | `{record}` | Run attributes; `venn.side`; `venn.scope`: `stream`, or `run` with `venn.join.fallback` and `venn.run.budget_ratio` | The records whose key sorted before the previous key of the same side on its stream, in unsigned byte order: at the end of each committed stream, one per side it sent (`stream`); and the run's total at Seal, one per side (`run`). A run whose total is 0 arrived sorted |
 | `venn.ingest.streams` | Histogram | `{stream}` | Run attributes, `venn.join.fallback`, `venn.run.budget_ratio`; `venn.stat`: `total`, `max_concurrent` | At Seal: the run's committed streams, and the most of them open at once |
 | `venn.ingest.sides.overlap` | Histogram | `1` | Run attributes, `venn.join.fallback`, `venn.run.budget_ratio` | At Seal: the share of the run's key and value bytes that arrived while both sides were arriving, from the first message of the side that began last to the last message of the side that ended first. 0 if the sides arrived one after the other |
-| `venn.ingest.message.size` | Histogram | `By` | Run attributes; `venn.side` | Each Ingest message: its size as decoded, against `VENN_MAX_RECV_MESSAGE_BYTES` |
+| `venn.ingest.message.size` | Histogram | `By` | Run attributes; `venn.side` | Each Ingest message, whether or not its records were accepted: its size as decoded, against `VENN_MAX_RECV_MESSAGE_BYTES` |
 
 Histogram boundaries, one set per unit:
 
