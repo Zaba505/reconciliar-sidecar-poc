@@ -153,7 +153,9 @@ func Extract(page []byte) (*Spec, error) {
 
 // Net is a variant of the net, its runs expanded from the template.
 type Net struct {
-	Places      []string
+	Places []string
+	// Views are where the page draws each place, in the order of Places.
+	Views       []View
 	Initial     Marking
 	Transitions []Arcs
 	Invariants  []Sum
@@ -169,9 +171,20 @@ type Arcs struct {
 	Op      string
 	Package string
 	Doc     string
+	Variant string
+	View    View
 	In      []Arc
 	Out     []Arc
 	Inhibit []Arc
+}
+
+// View is where the page draws a place or a transition: its run, "" for a
+// node of the net itself, its label, and its centre, mirrored for a
+// mirrored run.
+type View struct {
+	Run   string
+	Label string
+	X, Y  float64
 }
 
 // Arc is an arc to a place of a Net.
@@ -198,7 +211,7 @@ func (s *Spec) Net(variant string) (*Net, error) {
 	n := &Net{}
 	index := map[string]int{}
 	shared := map[string]bool{}
-	addPlace := func(id string, tokens int) error {
+	addPlace := func(id string, tokens int, v View) error {
 		if _, ok := index[id]; ok {
 			return fmt.Errorf("petri: place %s defined twice", id)
 		}
@@ -207,12 +220,13 @@ func (s *Spec) Net(variant string) (*Net, error) {
 		}
 		index[id] = len(n.Places)
 		n.Places = append(n.Places, id)
+		n.Views = append(n.Views, v)
 		n.Initial = append(n.Initial, uint8(tokens))
 		return nil
 	}
 	for _, p := range s.Places {
 		shared[p.ID] = true
-		if err := addPlace(p.ID, p.Tokens); err != nil {
+		if err := addPlace(p.ID, p.Tokens, View{Label: p.Label, X: p.X, Y: p.Y}); err != nil {
 			return nil, err
 		}
 	}
@@ -221,7 +235,7 @@ func (s *Spec) Net(variant string) (*Net, error) {
 			if shared[p.ID] {
 				return nil, fmt.Errorf("petri: template place %s shadows a place of the net", p.ID)
 			}
-			if err := addPlace(r.Name+"."+p.ID, p.Tokens); err != nil {
+			if err := addPlace(r.Name+"."+p.ID, p.Tokens, View{Run: r.Name, Label: p.Label, X: r.at(p.X), Y: p.Y}); err != nil {
 				return nil, err
 			}
 		}
@@ -268,7 +282,7 @@ func (s *Spec) Net(variant string) (*Net, error) {
 		return out, nil
 	}
 	ids := map[string]bool{}
-	addTransition := func(run string, t Transition) error {
+	addTransition := func(run string, t Transition, x float64) error {
 		if t.Variant != "" && !slices.ContainsFunc(s.Variants, func(v Variant) bool { return v.ID == t.Variant }) {
 			return fmt.Errorf("petri: transition %s belongs to no variant %q", t.ID, t.Variant)
 		}
@@ -283,7 +297,7 @@ func (s *Spec) Net(variant string) (*Net, error) {
 		if t.Variant != "" && t.Variant != variant {
 			return nil
 		}
-		a := Arcs{ID: id, Op: t.Op, Package: t.Package, Doc: t.Doc}
+		a := Arcs{ID: id, Op: t.Op, Package: t.Package, Doc: t.Doc, Variant: t.Variant, View: View{Run: run, Label: t.Label, X: x, Y: t.Y}}
 		var err error
 		if a.In, err = arcs(run, t.In); err != nil {
 			return fmt.Errorf("%w, in %s", err, id)
@@ -298,13 +312,13 @@ func (s *Spec) Net(variant string) (*Net, error) {
 		return nil
 	}
 	for _, t := range s.Transitions {
-		if err := addTransition("", t); err != nil {
+		if err := addTransition("", t, t.X); err != nil {
 			return nil, err
 		}
 	}
 	for _, r := range s.Runs {
 		for _, t := range s.Template.Transitions {
-			if err := addTransition(r.Name, t); err != nil {
+			if err := addTransition(r.Name, t, r.at(t.X)); err != nil {
 				return nil, err
 			}
 		}
@@ -347,6 +361,14 @@ func (s *Spec) Net(variant string) (*Net, error) {
 		}
 	}
 	return n, nil
+}
+
+// at is where the page draws x of the template in run r.
+func (r Run) at(x float64) float64 {
+	if r.Mirror {
+		return r.X - x
+	}
+	return r.X + x
 }
 
 // maxTokens is the most tokens a place may hold: a Marking holds a byte
