@@ -26,6 +26,8 @@ The e2e tests drive the image through the engine's CLI. Set `VENN_E2E_ENGINE` to
 
 The test data comes from `e2e/gen`, which marshals realistic records as protobuf, Avro or JSON. To see how large and how compressible its profiles are, or to check them against a file of your own values, run `go run ./e2e/gen/cmd/datastats` (`-h` lists the options).
 
+`internal/petri` checks the net of [the Petri net page](petri-net.html), and plays a scenario on it that the README shows as `docs/petri-net.svg`: the test fails if a step of the scenario can't fire, or if the committed SVG isn't what the generator writes. After changing the net or the scenario, run `go test ./internal/petri -update` to rewrite the SVG.
+
 `venn-advisor`'s golden tests replay Mimir's and Loki's responses recorded from the local stack, in `cmd/venn-advisor/testdata`. Its `README.md` says how each case was made, and how to record a new one: run the advisor with `-record <dir>` against the stack, and then `go test ./cmd/venn-advisor -update` to write its goldens.
 
 ## Repository layout
@@ -55,6 +57,7 @@ poc/               Go module "poc"
   internal/spill/      run file writer and cursor, compressed blocks, disk accounting, startup wipe
   internal/join/       plan, merge workers, emitter, hot keys, merge at Seal
   internal/oracle/     naive full outer join used by tests
+  internal/petri/      checks the net of docs/petri-net.html, and writes docs/petri-net.svg
   gen/venn/v1/         generated gRPC code (committed)
   e2e/                 container tests, harness and data generator; e2e/gen/cmd/drive drives the stack
   compose.yaml, stack/ the local observability stack

@@ -48,6 +48,12 @@ flowchart TB
 
 What each component does, and how a run and a Classify go, is in [the design](docs/design.md).
 
+## The sidecar as a Petri net
+
+Two runs share the memory pool, spill, seal, and run a Classify whose workers wait on one sender and the client's flow control, then are deleted. To fire the net yourself, download [docs/petri-net.html](docs/petri-net.html) and open it in a browser.
+
+![The sidecar as a Petri net: runs A and B ingest until the pool is full and A spills, both seal, A's Classify sends through one sender under the client's flow control, and both are deleted](docs/petri-net.svg)
+
 ## Quick start
 
 You need Go and Podman or Docker.
