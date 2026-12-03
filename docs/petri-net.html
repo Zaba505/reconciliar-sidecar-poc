@@ -54,6 +54,8 @@
   .count { font-size: 12px; font-weight: 600; }
   .trans rect { fill: var(--off); stroke: var(--muted); stroke-width: 1; cursor: default; }
   .trans.enabled rect { fill: var(--on-fill); stroke: var(--on); cursor: pointer; }
+  .trans:focus { outline: none; }
+  .trans:focus-visible rect { stroke: var(--hot); stroke-width: 3; }
   .trans.variant rect { stroke-dasharray: 2 2; stroke-width: 1.5; }
   .trans.blocked rect { stroke: var(--bad); stroke-width: 2; }
   .arc { stroke: var(--arc); stroke-width: 1; fill: none; opacity: .35; }
@@ -74,7 +76,7 @@
 <header>
   <h1>The sidecar as a Petri net</h1>
   <p>Two runs, <strong>A</strong> and <strong>B</strong>, built from one template, share one memory pool of four block-sized tokens. Each run goes from CreateRun to DeleteRun as in <a href="design.md#run-states">Run states</a>: it ingests two batches, spills when a reservation doesn't fit, seals, and runs Classify, whose two workers hand their batches to a single sender under the client's flow control. The <a href="design.md#lifecycle-of-a-run">sequence diagram</a> follows one run down one path; this net shows how the runs, the pool and the workers interact.</p>
-  <p>Click a green transition to fire it. Hover over any transition to see what it stands for and, if it can't fire, which place stops it. <strong>Explore</strong> visits every reachable marking, checks the invariants in each, and replays the shortest path to a stuck one, if there is one: a marking where a request is under way and nothing but DeleteRun can fire. <code>poc/internal/petri</code> runs the same search in CI.</p>
+  <p>Click a green transition to fire it, or Tab to it and press Enter. Hover over or focus any transition to see what it stands for and, if it can't fire, which place stops it. <strong>Explore</strong> visits every reachable marking, checks the invariants in each, and replays the shortest path to a stuck one, if there is one: a marking where a request is under way and nothing but DeleteRun can fire. <code>poc/internal/petri</code> runs the same search in CI.</p>
 </header>
 <div id="controls">
   <fieldset id="variants"><legend>Reservations</legend></fieldset>
@@ -318,6 +320,7 @@ function enabled(net, m, t) {
 }
 
 function fire(net, m, t) {
+  if (!enabled(net, m, t)) throw new Error(net.transitions[t].id + " can't fire");
   const next = m.slice();
   const tr = net.transitions[t];
   for (const [p, w] of tr.in) next[p] -= w;
@@ -489,7 +492,15 @@ function main() {
       el("rect", { x: -TW / 2, y: -TH / 2, width: TW, height: TH, rx: 1 }, g);
       const label = el("text", { y: -TH / 2 - 3 }, g);
       label.textContent = tr.label;
-      g.addEventListener("click", () => { if (!replaying) { stop(); act(t); } });
+      g.setAttribute("tabindex", "0");
+      g.setAttribute("role", "button");
+      g.setAttribute("aria-label", tr.id + ": " + tr.label);
+      // Only an enabled transition fires, whether clicked or keyed.
+      const press = () => { if (!replaying && enabled(net, marking(), t)) { stop(); act(t); } };
+      g.addEventListener("click", press);
+      g.addEventListener("keydown", ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); press(); } });
+      g.addEventListener("focus", () => { hovered = t; hot(t, true); const b = g.getBoundingClientRect(); showTip({ clientX: b.right, clientY: b.bottom }, transTip(t)); });
+      g.addEventListener("blur", () => { hovered = -1; hot(t, false); hideTip(); });
       g.addEventListener("mouseenter", ev => { hovered = t; hot(t, true); showTip(ev, transTip(t)); });
       g.addEventListener("mousemove", moveTip);
       g.addEventListener("mouseleave", () => { hovered = -1; hot(t, false); hideTip(); });
@@ -531,6 +542,7 @@ function main() {
     net.transitions.forEach((tr, t) => {
       const on = enabled(net, m, t);
       transEls[t].classList.toggle("enabled", on);
+      transEls[t].setAttribute("aria-disabled", on ? "false" : "true");
     });
     const list = $("invariants");
     list.textContent = "";
@@ -561,9 +573,11 @@ function main() {
     if (hovered >= 0) tip.innerHTML = transTip(hovered);
   }
 
-  // act fires t and animates its tokens along its arcs.
+  // act fires t, which must be enabled, and animates its tokens along its
+  // arcs.
   function act(t) {
     const before = marking();
+    if (!enabled(net, before, t)) return;
     const after = fire(net, before, t);
     history.length = cursor + 1;
     names.length = cursor;

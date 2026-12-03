@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"path"
@@ -141,6 +142,11 @@ func Extract(page []byte) (*Spec, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&s); err != nil {
 		return nil, fmt.Errorf("petri: the net: %w", err)
+	}
+	// The page's JSON.parse rejects anything after the object, so this
+	// must too.
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("petri: the net's <script> holds more than one JSON object")
 	}
 	return &s, nil
 }
@@ -501,7 +507,11 @@ func (s *Spec) Check(fsys fs.FS) []error {
 			errs = append(errs, fmt.Errorf("transition %s names neither a package nor a section of docs/design.md", t.ID))
 		}
 		if t.Package != "" {
-			if err := isPackage(fsys, path.Join("poc", t.Package)); err != nil {
+			// A package is named from poc/: an absolute name, or one with
+			// a ".." in it, could name a directory outside it.
+			if !fs.ValidPath(t.Package) || t.Package == "." {
+				errs = append(errs, fmt.Errorf("transition %s: package %q is not a path under poc/", t.ID, t.Package))
+			} else if err := isPackage(fsys, path.Join("poc", t.Package)); err != nil {
 				errs = append(errs, fmt.Errorf("transition %s: %w", t.ID, err))
 			}
 		}

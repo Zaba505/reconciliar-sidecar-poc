@@ -93,19 +93,21 @@ func TestCheck_reports_a_missing_package_or_section(t *testing.T) {
 		{ID: "empty", Package: "internal/empty"},
 		{ID: "fenced", Doc: "not-a-heading"},
 		{ID: "neither"},
+		{ID: "outside", Package: "../poc/internal/mem"},
+		{ID: "absolute", Package: "/poc/internal/mem"},
 	}}
 	errs := s.Check(fsys)
 	var got []string
 	for _, err := range errs {
 		got = append(got, err.Error())
 	}
-	for _, want := range []string{"transition gone: no package poc/internal/gone", "transition empty: no package poc/internal/empty", "transition fenced: docs/design.md has no section #not-a-heading", "transition neither names neither"} {
+	for _, want := range []string{"transition gone: no package poc/internal/gone", "transition empty: no package poc/internal/empty", "transition fenced: docs/design.md has no section #not-a-heading", "transition neither names neither", `transition outside: package "../poc/internal/mem" is not a path under poc/`, `transition absolute: package "/poc/internal/mem" is not a path under poc/`} {
 		if !slices.ContainsFunc(got, func(s string) bool { return strings.HasPrefix(s, want) }) {
 			t.Errorf("no error %q in %q", want, got)
 		}
 	}
-	if len(errs) != 4 {
-		t.Errorf("%d errors, want 4: %q", len(errs), got)
+	if len(errs) != 6 {
+		t.Errorf("%d errors, want 6: %q", len(errs), got)
 	}
 }
 
@@ -255,6 +257,9 @@ func TestExtract(t *testing.T) {
 	}
 	if _, err := Extract([]byte(`<script type="application/json" id="net">{"colour": "x"}</script>`)); err == nil {
 		t.Error("an unknown field: no error")
+	}
+	if _, err := Extract([]byte(`<script type="application/json" id="net">{"title": "x"} {"title": "y"}</script>`)); err == nil {
+		t.Error("trailing content after the net: no error")
 	}
 	s, err := Extract([]byte(`<p></p><script type="application/json" id="net">{"title": "x"}</script>`))
 	if err != nil || s.Title != "x" {
