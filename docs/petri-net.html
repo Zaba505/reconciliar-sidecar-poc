@@ -46,10 +46,8 @@
   #error { display: none; padding: 8px 20px; background: var(--bad); color: #fff; }
   .place circle.body { fill: var(--place); stroke: var(--fg); stroke-width: 1.5; }
   .place.request circle.body { stroke-dasharray: 3 2; }
-  .place.shared circle.body { stroke-width: 3; }
   .place text, .trans text, .note { fill: var(--fg); font-size: 9px; text-anchor: middle; pointer-events: none; }
   .note { fill: var(--muted); font-size: 12px; font-weight: 600; text-anchor: start; }
-  .note.run { font-size: 18px; fill: var(--fg); }
   .token { fill: var(--token); }
   .count { font-size: 12px; font-weight: 600; }
   .trans rect { fill: var(--off); stroke: var(--muted); stroke-width: 1; cursor: default; }
@@ -61,8 +59,6 @@
   .arc { stroke: var(--arc); stroke-width: 1; fill: none; opacity: .35; }
   .arc.inhibit { stroke-dasharray: 4 2; }
   .arc.hot { stroke: var(--hot); opacity: 1; stroke-width: 2; }
-  .far { display: none; }
-  .far.hot { display: inline; }
   .weight { fill: var(--muted); font-size: 9px; }
   .weight.hot { fill: var(--hot); font-weight: 700; }
   .mover { fill: var(--hot); }
@@ -75,7 +71,8 @@
 <div id="error" role="alert"></div>
 <header>
   <h1>The sidecar as a Petri net</h1>
-  <p>Two runs, <strong>A</strong> and <strong>B</strong>, built from one template, share one memory pool of four block-sized tokens. Each run goes from CreateRun to DeleteRun as in <a href="design.md#run-states">Run states</a>: it ingests two batches, spills when a reservation doesn't fit, seals, and runs Classify, whose two workers hand their batches to a single sender under the client's flow control. The <a href="design.md#lifecycle-of-a-run">sequence diagram</a> follows one run down one path; this net shows how the runs, the pool and the workers interact.</p>
+  <p>One run goes from CreateRun to DeleteRun as in <a href="design.md#run-states">Run states</a>, in a memory pool of three block-sized tokens. It ingests two batches, seals, and runs Classify, whose two workers hand their batches to a single sender under the client's flow control. The pool spills the run whenever it is empty and the run isn't pinned. Every token on the page belongs to this run. The <a href="design.md#lifecycle-of-a-run">sequence diagram</a> follows the run down one path; this net shows every path it can take, and how the pool, the workers and the sender interact.</p>
+  <p>The Classify reserves its arenas before it pins the run, which empties the pool. If the pool spills the run first, the Classify reads it from files and ends OK. If the Classify pins it in memory first, its loser trees don't fit: with <strong>reservations failing</strong>, as the sidecar's do, the Classify fails with MEMORY_EXHAUSTED; with <strong>reservations waiting</strong>, it waits for memory that only the run's own pinned blocks hold, and is stuck.</p>
   <p>Click a green transition to fire it, or Tab to it and press Enter. Hover over or focus any transition to see what it stands for and, if it can't fire, which place stops it. <strong>Explore</strong> visits every reachable marking, checks the invariants in each, and replays the shortest path to a stuck one, if there is one: a marking where a request is under way and nothing but DeleteRun can fire. <code>poc/internal/petri</code> runs the same search in CI.</p>
 </header>
 <div id="controls">
@@ -114,14 +111,12 @@
       <ul>
         <li><svg width="26" height="26"><circle cx="13" cy="13" r="10" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="13" cy="13" r="3" fill="currentColor"/></svg> a place, holding one token</li>
         <li><svg width="26" height="26"><circle cx="13" cy="13" r="10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 2"/></svg> a place a request under way holds</li>
-        <li><svg width="26" height="26"><circle cx="13" cy="13" r="10" fill="none" stroke="currentColor" stroke-width="3"/></svg> the pool, shared by both runs</li>
         <li><svg width="26" height="26"><rect x="9" y="2" width="8" height="22" fill="var(--on-fill)" stroke="var(--on)"/></svg> a transition that can fire; click it</li>
         <li><svg width="26" height="26"><rect x="9" y="2" width="8" height="22" fill="var(--off)" stroke="var(--muted)"/></svg> a transition that can't</li>
         <li><svg width="26" height="26"><rect x="9" y="2" width="8" height="22" fill="var(--off)" stroke="var(--muted)" stroke-dasharray="2 2" stroke-width="1.5"/></svg> a transition of this variant only</li>
         <li><svg width="44" height="14"><line x1="2" y1="7" x2="36" y2="7" stroke="currentColor"/><path d="M36,3 L42,7 L36,11 z" fill="currentColor"/></svg> an arc: firing takes a token from the place it starts at and puts one on the place it ends at. A number is its weight.</li>
         <li><svg width="44" height="14"><path d="M8,3 L2,7 L8,11 z" fill="currentColor"/><line x1="8" y1="7" x2="36" y2="7" stroke="currentColor"/><path d="M36,3 L42,7 L36,11 z" fill="currentColor"/></svg> a test arc: firing takes the tokens and puts them back, so the place must hold them</li>
         <li><svg width="44" height="14"><line x1="2" y1="7" x2="34" y2="7" stroke="currentColor" stroke-dasharray="4 2"/><circle cx="38" cy="7" r="4" fill="none" stroke="currentColor"/></svg> an inhibitor arc: the transition fires only while the place holds fewer tokens than its weight, 1 unless a number says otherwise</li>
-        <li>An arc to the other run's place shows only while you hover over its transition.</li>
       </ul>
     </section>
   </aside>
@@ -131,183 +126,143 @@
 {
   "title": "The sidecar as a Petri net",
   "variants": [
-    {"id": "fail", "label": "Reservations fail", "about": "As the sidecar's do: a reservation that doesn't fit, even after spilling, fails with MEMORY_EXHAUSTED."},
-    {"id": "wait", "label": "Reservations wait", "about": "A reservation that doesn't fit, even after spilling, waits for memory instead."}
+    {"id": "fail", "label": "Reservations fail", "about": "As the sidecar's do: a reservation that doesn't fit, even after spilling, fails with MEMORY_EXHAUSTED. If the Classify pins the run while it is still in memory, its loser trees don't fit, and it fails."},
+    {"id": "wait", "label": "Reservations wait", "about": "A reservation that doesn't fit, even after spilling, waits for memory instead. If the Classify pins the run while it is still in memory, its loser trees wait for memory that only the run's own pinned blocks hold: it is stuck."}
   ],
-  "runs": [
-    {"name": "A", "x": 0, "mirror": false},
-    {"name": "B", "x": 1560, "mirror": true}
+  "labels": [
+    {"text": "Ingest", "x": 200, "y": 20},
+    {"text": "Classify", "x": -40, "y": 370},
+    {"text": "Workers and the sender", "x": 200, "y": 800},
+    {"text": "Cancelled by DeleteRun", "x": 200, "y": 1110}
   ],
   "places": [
-    {"id": "pool", "label": "memory pool", "tokens": 4, "x": 780, "y": 460, "about": "The free part of the budget, VENN_MEMORY_LIMIT_BYTES, in block-sized tokens."}
+    {"id": "pool", "label": "memory pool", "tokens": 3, "x": 780, "y": 460, "about": "The free part of the budget, VENN_MEMORY_LIMIT_BYTES, in block-sized tokens."},
+    {"id": "new", "label": "not created", "tokens": 1, "x": 60, "y": 40, "about": "The run doesn't exist yet."},
+    {"id": "open", "label": "OPEN", "tokens": 0, "x": 60, "y": 160, "about": "The run is OPEN: it takes Ingest streams."},
+    {"id": "todo", "label": "batches to send", "tokens": 2, "x": 420, "y": 160, "about": "The batches the client has yet to send."},
+    {"id": "stream_new", "label": "stream, nothing accepted", "tokens": 0, "x": 320, "y": 110, "about": "An Ingest stream is open and no batch of it has been accepted."},
+    {"id": "stream_acc", "label": "stream, batches accepted", "tokens": 0, "x": 320, "y": 230, "about": "An Ingest stream is open and has had batches accepted."},
+    {"id": "mem", "label": "blocks in memory", "tokens": 0, "x": 600, "y": 170, "about": "The run's blocks in memory: a token is a block reserved from the pool."},
+    {"id": "files", "label": "run files", "tokens": 0, "x": 600, "y": 330, "about": "The run's files on disk. A token is a file."},
+    {"id": "sealed", "label": "SEALED", "tokens": 0, "x": 60, "y": 280, "about": "The run is SEALED: read-only, and Classify can run."},
+    {"id": "cl_arena", "label": "reserving arenas", "tokens": 0, "x": 60, "y": 400, "about": "The Classify is reserving its workers' arenas, before it pins the run."},
+    {"id": "clmem", "label": "Classify's memory", "tokens": 0, "x": 600, "y": 700, "about": "What the Classify has reserved from the pool: arenas, read buffers, loser trees."},
+    {"id": "cl_pin", "label": "pinning", "tokens": 0, "x": 60, "y": 520, "about": "The Classify pins the run, so that its blocks can't be spilled from under it."},
+    {"id": "pinned", "label": "blocks pinned", "tokens": 0, "x": 460, "y": 580, "about": "The blocks of the pinned run: still reserved, but the pool can't spill them."},
+    {"id": "cl_read", "label": "reserving read buffers", "tokens": 0, "x": 60, "y": 640, "about": "The Classify is reserving a read buffer per file per worker."},
+    {"id": "cl_merge", "label": "reserving loser trees", "tokens": 0, "x": 60, "y": 760, "about": "The Classify is reserving its workers' loser trees and cursors."},
+    {"id": "cl_run", "label": "running", "tokens": 0, "x": 60, "y": 880, "about": "The Classify's workers merge its tasks and send their batches."},
+    {"id": "cl_end", "label": "ending", "tokens": 0, "x": 60, "y": 1000, "about": "The Classify releases what it reserved and unpins the run."},
+    {"id": "tasks", "label": "tasks", "tokens": 0, "x": 200, "y": 900, "about": "The plan's tasks no worker has taken yet."},
+    {"id": "workers", "label": "worker slots", "tokens": 2, "x": 280, "y": 830, "about": "VENN_JOIN_PARALLELISM worker slots."},
+    {"id": "merging", "label": "merging", "tokens": 0, "x": 360, "y": 900, "about": "A worker merging its task with its loser tree."},
+    {"id": "handoff", "label": "waiting for its send", "tokens": 0, "x": 520, "y": 900, "about": "A worker waiting for the sender to send its batch."},
+    {"id": "sender_free", "label": "sender free", "tokens": 1, "x": 520, "y": 990, "about": "The Classify's single sender, free: gRPC allows one send at a time per stream."},
+    {"id": "window", "label": "flow-control window", "tokens": 1, "x": 680, "y": 990, "about": "The client's flow-control window: how many batches gRPC lets the sender put on the wire before the client reads."},
+    {"id": "sending", "label": "sending", "tokens": 0, "x": 600, "y": 830, "about": "The sender is sending one worker's batch."},
+    {"id": "done", "label": "tasks done", "tokens": 0, "x": 200, "y": 990, "about": "Tasks whose batch has been sent."},
+    {"id": "unread", "label": "sent, unread", "tokens": 0, "x": 680, "y": 1070, "about": "Batches the client hasn't read yet."},
+    {"id": "deleting", "label": "deleting", "tokens": 0, "x": 150, "y": 1230, "about": "DeleteRun is under way: the run's streams are cancelled, its blocks freed and its directory removed."},
+    {"id": "deleted", "label": "deleted", "tokens": 0, "x": 60, "y": 1350, "about": "The run is gone."},
+    {"id": "doomed", "label": "deleted under a Classify", "tokens": 0, "x": 260, "y": 1060, "about": "DeleteRun came during a Classify: once the Classify has ended, the run is deleted."},
+    {"id": "cl_abort", "label": "cancelled", "tokens": 0, "x": 150, "y": 1100, "about": "DeleteRun cancelled the Classify: its workers stop."}
   ],
-  "transitions": [],
-  "template": {
-    "labels": [
-      {"text": "Ingest", "x": 200, "y": 20},
-      {"text": "Classify", "x": -40, "y": 370},
-      {"text": "Workers and the sender", "x": 200, "y": 800},
-      {"text": "Cancelled by DeleteRun", "x": 200, "y": 1110}
-    ],
-    "places": [
-      {"id": "new", "label": "not created", "tokens": 1, "x": 60, "y": 40, "about": "The run doesn't exist yet."},
-      {"id": "open", "label": "OPEN", "tokens": 0, "x": 60, "y": 160, "about": "The run is OPEN: it takes Ingest streams."},
-      {"id": "failed", "label": "FAILED", "tokens": 0, "x": 320, "y": 360, "about": "The run is FAILED: a stream that had batches accepted failed. It can only be deleted."},
-      {"id": "todo", "label": "batches to send", "tokens": 2, "x": 420, "y": 160, "about": "The batches the client has yet to send."},
-      {"id": "stream_new", "label": "stream, nothing accepted", "tokens": 0, "x": 320, "y": 110, "about": "An Ingest stream is open and no batch of it has been accepted."},
-      {"id": "stream_acc", "label": "stream, batches accepted", "tokens": 0, "x": 320, "y": 230, "about": "An Ingest stream is open and has had batches accepted: if it fails now, the run fails."},
-      {"id": "mem", "label": "blocks in memory", "tokens": 0, "x": 600, "y": 170, "about": "The run's blocks in memory: a token is a block reserved from the pool."},
-      {"id": "files", "label": "run files", "tokens": 0, "x": 600, "y": 330, "about": "The run's files on disk. A token is a file."},
-      {"id": "sealed", "label": "SEALED", "tokens": 0, "x": 60, "y": 280, "about": "The run is SEALED: read-only, and Classify can run."},
-      {"id": "cl_arena", "label": "reserving arenas", "tokens": 0, "x": 60, "y": 400, "about": "The Classify is reserving its workers' arenas, before it pins the run."},
-      {"id": "clmem", "label": "Classify's memory", "tokens": 0, "x": 600, "y": 700, "about": "What the Classify has reserved from the pool: arenas, read buffers, loser trees."},
-      {"id": "cl_pin", "label": "pinning", "tokens": 0, "x": 60, "y": 520, "about": "The Classify pins the run, so that its blocks can't be spilled from under it."},
-      {"id": "pinned", "label": "blocks pinned", "tokens": 0, "x": 460, "y": 580, "about": "The blocks of a pinned run: still reserved, but the pool can't spill them."},
-      {"id": "cl_read", "label": "reserving read buffers", "tokens": 0, "x": 60, "y": 640, "about": "The Classify is reserving a read buffer per file per worker."},
-      {"id": "cl_merge", "label": "reserving loser trees", "tokens": 0, "x": 60, "y": 760, "about": "The Classify is reserving its workers' loser trees and cursors."},
-      {"id": "cl_run", "label": "running", "tokens": 0, "x": 60, "y": 880, "about": "The Classify's workers merge its tasks and send their batches."},
-      {"id": "cl_end", "label": "ending", "tokens": 0, "x": 60, "y": 1000, "about": "The Classify releases what it reserved and unpins the run."},
-      {"id": "tasks", "label": "tasks", "tokens": 0, "x": 200, "y": 900, "about": "The plan's tasks no worker has taken yet."},
-      {"id": "workers", "label": "worker slots", "tokens": 2, "x": 280, "y": 830, "about": "VENN_JOIN_PARALLELISM worker slots."},
-      {"id": "merging", "label": "merging", "tokens": 0, "x": 360, "y": 900, "about": "A worker merging its task with its loser tree."},
-      {"id": "handoff", "label": "waiting for its send", "tokens": 0, "x": 520, "y": 900, "about": "A worker waiting for the sender to send its batch."},
-      {"id": "sender_free", "label": "sender free", "tokens": 1, "x": 520, "y": 990, "about": "The Classify's single sender, free: gRPC allows one send at a time per stream."},
-      {"id": "window", "label": "flow-control window", "tokens": 1, "x": 680, "y": 990, "about": "The client's flow-control window: how many batches gRPC lets the sender put on the wire before the client reads."},
-      {"id": "sending", "label": "sending", "tokens": 0, "x": 600, "y": 830, "about": "The sender is sending one worker's batch."},
-      {"id": "done", "label": "tasks done", "tokens": 0, "x": 200, "y": 990, "about": "Tasks whose batch has been sent."},
-      {"id": "unread", "label": "sent, unread", "tokens": 0, "x": 680, "y": 1070, "about": "Batches the client hasn't read yet."},
-      {"id": "deleting", "label": "deleting", "tokens": 0, "x": 150, "y": 1230, "about": "DeleteRun is under way: the run's streams are cancelled, its blocks freed and its directory removed."},
-      {"id": "deleted", "label": "deleted", "tokens": 0, "x": 60, "y": 1350, "about": "The run is gone."},
-      {"id": "doomed", "label": "deleted under a Classify", "tokens": 0, "x": 260, "y": 1060, "about": "DeleteRun came during a Classify: once the Classify has ended, the run is deleted."},
-      {"id": "cl_abort", "label": "cancelled", "tokens": 0, "x": 150, "y": 1100, "about": "DeleteRun cancelled the Classify: its workers stop."}
-    ],
-    "transitions": [
-      {"id": "create", "label": "CreateRun", "x": 60, "y": 100, "op": "CreateRun", "in": {"new": 1}, "out": {"open": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "CreateRun: the run manager creates the run, OPEN."},
-      {"id": "open_stream", "label": "open a stream", "x": 220, "y": 110, "op": "Ingest", "in": {"open": 1, "todo": 1}, "out": {"open": 1, "todo": 1, "stream_new": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1}, "package": "internal/run", "doc": "lifecycle-of-a-run", "about": "The client opens an Ingest stream. One at a time per run, here."},
-      {"id": "batch_first", "label": "first batch", "x": 500, "y": 110, "op": "Ingest", "in": {"open": 1, "stream_new": 1, "todo": 1, "pool": 1}, "out": {"open": 1, "stream_acc": 1, "mem": 1}, "inhibit": {}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "The stream's first batch reserves a block from the pool and is copied into it."},
-      {"id": "batch", "label": "next batch", "x": 500, "y": 230, "op": "Ingest", "in": {"open": 1, "stream_acc": 1, "todo": 1, "pool": 1}, "out": {"open": 1, "stream_acc": 1, "mem": 1}, "inhibit": {}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "A later batch of the stream reserves a block from the pool and is copied into it."},
-      {"id": "commit", "label": "close stream", "x": 220, "y": 230, "op": "Ingest", "in": {"open": 1, "stream_acc": 1}, "out": {"open": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The client closes the stream, which commits its batches. The run stays OPEN."},
-      {"id": "exhaust_first", "label": "MEMORY_EXHAUSTED", "x": 420, "y": 50, "op": "Ingest", "in": {"open": 1, "stream_new": 1, "todo": 1}, "out": {"open": 1, "todo": 1}, "inhibit": {"pool": 1, "*.mem": 1}, "package": "internal/mem", "doc": "memory-and-spilling", "about": "The first batch's block doesn't fit, even after spilling: the stream fails with MEMORY_EXHAUSTED. Nothing was accepted, so the run stays OPEN.", "variant": "fail"},
-      {"id": "exhaust_batch", "label": "MEMORY_EXHAUSTED", "x": 320, "y": 300, "op": "Ingest", "in": {"stream_acc": 1, "open": 1, "todo": 1}, "out": {"failed": 1, "todo": 1}, "inhibit": {"pool": 1, "*.mem": 1}, "package": "internal/run", "doc": "run-states", "about": "A later batch's block doesn't fit, even after spilling: the stream fails with MEMORY_EXHAUSTED after batches were accepted, so the run is FAILED.", "variant": "fail"},
-      {"id": "spill_1", "label": "spill", "x": 680, "y": 220, "op": "pool", "in": {"mem": 1}, "out": {"files": 1, "pool": 1}, "inhibit": {"pool": 1, "mem": 2}, "package": "internal/mem", "doc": "memory-and-spilling", "about": "A reservation didn't fit, so the goroutine asking spills this run: its one block is written to a file and its token goes back to the pool. Which run spills is a free choice here."},
-      {"id": "spill_2", "label": "spill", "x": 680, "y": 290, "op": "pool", "in": {"mem": 2}, "out": {"files": 1, "pool": 2}, "inhibit": {"pool": 1, "mem": 3}, "package": "internal/mem", "doc": "memory-and-spilling", "about": "A reservation didn't fit, so the goroutine asking spills this run: its two blocks are written to one file and their tokens go back to the pool. Which run spills is a free choice here."},
-      {"id": "seal_mem", "label": "SealRun", "x": 0, "y": 220, "op": "SealRun", "in": {"open": 1}, "out": {"sealed": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1, "todo": 1, "files": 1}, "package": "internal/run", "doc": "run-states", "about": "SealRun of a run that never spilled: its blocks stay in memory. Only while no stream is open."},
-      {"id": "seal_files", "label": "SealRun", "x": 60, "y": 220, "op": "SealRun", "in": {"open": 1, "files": 1}, "out": {"sealed": 1, "files": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1, "todo": 1, "mem": 1}, "package": "internal/run", "doc": "run-states", "about": "SealRun of a run that spilled and holds nothing in memory. Only while no stream is open."},
-      {"id": "seal_write", "label": "SealRun", "x": 120, "y": 220, "op": "SealRun", "in": {"open": 1, "files": 1, "mem": 1}, "out": {"sealed": 1, "files": 2, "pool": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1, "todo": 1, "mem": 2}, "package": "internal/run", "doc": "how-the-join-works", "about": "SealRun of a run that spilled: it writes what it still holds as its last file, and its block goes back to the pool. Only while no stream is open."},
-      {"id": "classify", "label": "Classify", "x": 60, "y": 340, "op": "Classify", "in": {"sealed": 1}, "out": {"cl_arena": 1}, "inhibit": {}, "package": "internal/run", "doc": "lifecycle-of-a-run", "about": "The client calls Classify. One at a time per run."},
-      {"id": "reserve_arena", "label": "reserve arenas", "x": 60, "y": 460, "op": "Classify", "in": {"cl_arena": 1, "pool": 1}, "out": {"cl_pin": 1, "clmem": 1}, "inhibit": {}, "package": "internal/join", "doc": "memory-and-spilling", "about": "The workers' arenas are reserved before the run is pinned, so if they don't fit next to the run's blocks, the reservation can spill the run itself."},
-      {"id": "exhaust_arena", "label": "MEMORY_EXHAUSTED", "x": 260, "y": 420, "op": "Classify", "in": {"cl_arena": 1}, "out": {"cl_end": 1}, "inhibit": {"pool": 1, "*.mem": 1}, "package": "internal/mem", "doc": "run-states", "about": "The arenas don't fit, even after spilling: the Classify fails with MEMORY_EXHAUSTED, releases what it held, and the run stays SEALED.", "variant": "fail"},
-      {"id": "pin_mem", "label": "pin", "x": 150, "y": 580, "op": "Classify", "in": {"cl_pin": 1, "mem": 2}, "out": {"cl_merge": 1, "pinned": 2}, "inhibit": {}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "The run is still in memory: pinning it keeps its blocks there. It has no files, so no read buffers."},
-      {"id": "pin_files", "label": "pin", "x": 60, "y": 580, "op": "Classify", "in": {"cl_pin": 1}, "out": {"cl_read": 1}, "inhibit": {"mem": 1}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "The run is in files: pinning it holds nothing in memory, and its workers need read buffers."},
-      {"id": "reserve_read", "label": "reserve read buffers", "x": 60, "y": 700, "op": "Classify", "in": {"cl_read": 1, "pool": 1}, "out": {"cl_merge": 1, "clmem": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-join-works", "about": "The workers' read buffers, one per file each."},
-      {"id": "exhaust_read", "label": "MEMORY_EXHAUSTED", "x": 260, "y": 640, "op": "Classify", "in": {"cl_read": 1}, "out": {"cl_end": 1}, "inhibit": {"pool": 1, "*.mem": 1}, "package": "internal/mem", "doc": "run-states", "about": "The read buffers don't fit, even after spilling: the Classify fails with MEMORY_EXHAUSTED, releases what it held, and the run stays SEALED.", "variant": "fail"},
-      {"id": "reserve_merge", "label": "reserve loser trees", "x": 60, "y": 820, "op": "Classify", "in": {"cl_merge": 1, "pool": 1}, "out": {"cl_run": 1, "clmem": 1, "tasks": 2}, "inhibit": {}, "package": "internal/join", "doc": "how-a-classify-runs-step-by-step", "about": "The loser trees and cursors, the last reservation. Then the plan's tasks are handed out."},
-      {"id": "exhaust_merge", "label": "MEMORY_EXHAUSTED", "x": 260, "y": 760, "op": "Classify", "in": {"cl_merge": 1}, "out": {"cl_end": 1}, "inhibit": {"pool": 1, "*.mem": 1}, "package": "internal/mem", "doc": "run-states", "about": "The loser trees don't fit, even after spilling: the Classify fails with MEMORY_EXHAUSTED, releases what it held, and the run stays SEALED.", "variant": "fail"},
-      {"id": "finish", "label": "stream ends OK", "x": 60, "y": 940, "op": "Classify", "in": {"cl_run": 1, "done": 2}, "out": {"cl_end": 1}, "inhibit": {"unread": 1}, "package": "internal/join", "doc": "lifecycle-of-a-run", "about": "Every task is done and the client has read every batch: the stream ends OK."},
-      {"id": "release", "label": "release", "x": 500, "y": 640, "op": "Classify", "in": {"cl_end": 1, "clmem": 1}, "out": {"cl_end": 1, "pool": 1}, "inhibit": {}, "package": "internal/join", "doc": "memory-and-spilling", "about": "The Classify gives a reservation back to the pool."},
-      {"id": "unpin", "label": "unpin", "x": 380, "y": 520, "op": "Classify", "in": {"cl_end": 1, "pinned": 2}, "out": {"cl_end": 1, "mem": 2}, "inhibit": {}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "The run is unpinned: its blocks can be spilled again."},
-      {"id": "ended", "label": "Classify ended", "x": -30, "y": 640, "op": "Classify", "in": {"cl_end": 1}, "out": {"sealed": 1}, "inhibit": {"clmem": 1, "pinned": 1, "doomed": 1}, "package": "internal/run", "doc": "run-states", "about": "The Classify has ended, OK or not, and the run is SEALED: Classify can run again."},
-      {"id": "take", "label": "take a task", "x": 280, "y": 900, "op": "Classify", "in": {"cl_run": 1, "tasks": 1, "workers": 1}, "out": {"cl_run": 1, "merging": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "A free worker takes the next task in plan order."},
-      {"id": "merged", "label": "batch full", "x": 440, "y": 900, "op": "Classify", "in": {"merging": 1}, "out": {"handoff": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The worker's batch is ready: it hands it to the sender, and waits for its send before reusing its memory."},
-      {"id": "send", "label": "send", "x": 600, "y": 900, "op": "Classify", "in": {"handoff": 1, "sender_free": 1, "window": 1}, "out": {"sending": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The single sender takes a worker's batch. It needs the client's flow-control window to be open."},
-      {"id": "sent", "label": "sent", "x": 440, "y": 830, "op": "Classify", "in": {"sending": 1}, "out": {"sender_free": 1, "workers": 1, "done": 1, "unread": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The send returns: the worker reuses its batch's memory and is free for the next task."},
-      {"id": "read", "label": "client reads", "x": 600, "y": 1070, "op": "client", "in": {"unread": 1}, "out": {"window": 1}, "inhibit": {}, "doc": "how-the-join-works", "about": "The client reads a batch, which opens its flow-control window again."},
-      {"id": "delete_open", "label": "DeleteRun", "x": 150, "y": 160, "op": "DeleteRun", "in": {"open": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun: it cancels the run's streams, frees its blocks and removes its directory."},
-      {"id": "delete_sealed", "label": "DeleteRun", "x": 150, "y": 280, "op": "DeleteRun", "in": {"sealed": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun: it cancels the run's streams, frees its blocks and removes its directory."},
-      {"id": "delete_failed", "label": "DeleteRun", "x": 420, "y": 360, "op": "DeleteRun", "in": {"failed": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun: it cancels the run's streams, frees its blocks and removes its directory."},
-      {"id": "delete_cl_arena", "label": "DeleteRun", "x": 150, "y": 400, "op": "DeleteRun", "in": {"cl_arena": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a Classify that hasn't started its workers: the Classify is cancelled, and ends, releasing what it reserved. Then the run is deleted."},
-      {"id": "delete_cl_pin", "label": "DeleteRun", "x": 150, "y": 500, "op": "DeleteRun", "in": {"cl_pin": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a Classify that hasn't started its workers: the Classify is cancelled, and ends, releasing what it reserved. Then the run is deleted."},
-      {"id": "delete_cl_read", "label": "DeleteRun", "x": 150, "y": 650, "op": "DeleteRun", "in": {"cl_read": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a Classify that hasn't started its workers: the Classify is cancelled, and ends, releasing what it reserved. Then the run is deleted."},
-      {"id": "delete_cl_merge", "label": "DeleteRun", "x": 150, "y": 760, "op": "DeleteRun", "in": {"cl_merge": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a Classify that hasn't started its workers: the Classify is cancelled, and ends, releasing what it reserved. Then the run is deleted."},
-      {"id": "delete_cl_run", "label": "DeleteRun", "x": 150, "y": 880, "op": "DeleteRun", "in": {"cl_run": 1}, "out": {"cl_abort": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a running Classify: the Classify is cancelled, its workers stop, and it ends, releasing what it reserved. Then the run is deleted."},
-      {"id": "delete_cl_end", "label": "DeleteRun", "x": 150, "y": 1010, "op": "DeleteRun", "in": {"cl_end": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {"doomed": 1}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun while the Classify is ending: once it has ended, the run is deleted."},
-      {"id": "stop_tasks", "label": "stop", "x": 240, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "tasks": 1}, "out": {"cl_abort": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "No further task starts."},
-      {"id": "stop_merging", "label": "stop", "x": 300, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "merging": 1}, "out": {"cl_abort": 1, "workers": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "A worker merging sees the cancellation and stops."},
-      {"id": "stop_handoff", "label": "stop", "x": 360, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "handoff": 1}, "out": {"cl_abort": 1, "workers": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "A worker waiting for its send stops."},
-      {"id": "stop_sending", "label": "stop", "x": 420, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "sending": 1}, "out": {"cl_abort": 1, "workers": 1, "sender_free": 1, "window": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The send in flight fails, and never reaches the client."},
-      {"id": "stop_done", "label": "stop", "x": 480, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "done": 1}, "out": {"cl_abort": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The finished tasks are dropped."},
-      {"id": "aborted", "label": "Classify cancelled", "x": 60, "y": 1100, "op": "DeleteRun", "in": {"cl_abort": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {"tasks": 1, "merging": 1, "handoff": 1, "sending": 1, "done": 1}, "package": "internal/run", "doc": "run-states", "about": "Every worker has stopped: the Classify ends, releasing what it reserved."},
-      {"id": "ended_deleted", "label": "Classify ended", "x": 60, "y": 1170, "op": "DeleteRun", "in": {"cl_end": 1, "doomed": 1}, "out": {"deleting": 1}, "inhibit": {"clmem": 1, "pinned": 1}, "package": "internal/run", "doc": "run-states", "about": "The cancelled Classify has ended and released its memory: the run is deleted."},
-      {"id": "drop_stream_new", "label": "cancel", "x": 240, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1, "stream_new": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The stream is cancelled."},
-      {"id": "drop_stream_acc", "label": "cancel", "x": 300, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1, "stream_acc": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The stream is cancelled."},
-      {"id": "drop_mem", "label": "free", "x": 360, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1, "mem": 1}, "out": {"deleting": 1, "pool": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The run's blocks are freed."},
-      {"id": "drop_files", "label": "free", "x": 420, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1, "files": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The run's files are removed with its directory."},
-      {"id": "gone", "label": "run gone", "x": 60, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1}, "out": {"deleted": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1, "mem": 1, "files": 1, "unread": 1}, "package": "internal/run", "doc": "run-states", "about": "Once its blocks are freed and its directory removed, the run is gone. The client reads what it was sent first."}
-    ]
-  },
+  "transitions": [
+    {"id": "create", "label": "CreateRun", "x": 60, "y": 100, "op": "CreateRun", "in": {"new": 1}, "out": {"open": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "CreateRun: the run manager creates the run, OPEN."},
+    {"id": "open_stream", "label": "open a stream", "x": 220, "y": 110, "op": "Ingest", "in": {"open": 1, "todo": 1}, "out": {"open": 1, "todo": 1, "stream_new": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1}, "package": "internal/run", "doc": "lifecycle-of-a-run", "about": "The client opens an Ingest stream. One at a time, here."},
+    {"id": "batch_first", "label": "first batch", "x": 500, "y": 110, "op": "Ingest", "in": {"open": 1, "stream_new": 1, "todo": 1, "pool": 1}, "out": {"open": 1, "stream_acc": 1, "mem": 1}, "inhibit": {}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "The stream's first batch reserves a block from the pool and is copied into it."},
+    {"id": "batch", "label": "next batch", "x": 500, "y": 230, "op": "Ingest", "in": {"open": 1, "stream_acc": 1, "todo": 1, "pool": 1}, "out": {"open": 1, "stream_acc": 1, "mem": 1}, "inhibit": {}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "A later batch of the stream reserves a block from the pool and is copied into it."},
+    {"id": "commit", "label": "close stream", "x": 220, "y": 230, "op": "Ingest", "in": {"open": 1, "stream_acc": 1}, "out": {"open": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The client closes the stream, which commits its batches. The run stays OPEN."},
+    {"id": "spill", "label": "spill", "x": 680, "y": 250, "op": "pool", "in": {"mem": 2}, "out": {"files": 1, "pool": 2}, "inhibit": {"pool": 1}, "package": "internal/mem", "doc": "memory-and-spilling", "about": "The pool is empty and the run isn't pinned, so the pool spills it: its two blocks are written to one file, and their tokens go back to the pool."},
+    {"id": "seal", "label": "SealRun", "x": 60, "y": 220, "op": "SealRun", "in": {"open": 1}, "out": {"sealed": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1, "todo": 1}, "package": "internal/run", "doc": "run-states", "about": "SealRun: the run is read-only, and its blocks stay in memory until the pool spills them. Only once every batch is sent and no stream is open."},
+    {"id": "classify", "label": "Classify", "x": 60, "y": 340, "op": "Classify", "in": {"sealed": 1}, "out": {"cl_arena": 1}, "inhibit": {}, "package": "internal/run", "doc": "lifecycle-of-a-run", "about": "The client calls Classify. One at a time per run."},
+    {"id": "reserve_arena", "label": "reserve arenas", "x": 60, "y": 460, "op": "Classify", "in": {"cl_arena": 1, "pool": 1}, "out": {"cl_pin": 1, "clmem": 1}, "inhibit": {}, "package": "internal/join", "doc": "memory-and-spilling", "about": "The workers' arenas are reserved before the run is pinned, so if they don't fit next to the run's blocks, the pool can spill the run."},
+    {"id": "pin_mem", "label": "pin", "x": 150, "y": 580, "op": "Classify", "in": {"cl_pin": 1, "mem": 2}, "out": {"cl_merge": 1, "pinned": 2}, "inhibit": {}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "The run is still in memory: pinning it keeps its blocks there, where the pool can't spill them. It has no files, so no read buffers."},
+    {"id": "pin_files", "label": "pin", "x": 60, "y": 580, "op": "Classify", "in": {"cl_pin": 1}, "out": {"cl_read": 1}, "inhibit": {"mem": 1}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "The run is in files: pinning it holds nothing in memory, and its workers need read buffers."},
+    {"id": "reserve_read", "label": "reserve read buffers", "x": 60, "y": 700, "op": "Classify", "in": {"cl_read": 1, "pool": 1}, "out": {"cl_merge": 1, "clmem": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-join-works", "about": "The workers' read buffers, one per file each."},
+    {"id": "reserve_merge", "label": "reserve loser trees", "x": 60, "y": 820, "op": "Classify", "in": {"cl_merge": 1, "pool": 1}, "out": {"cl_run": 1, "clmem": 1, "tasks": 2}, "inhibit": {}, "package": "internal/join", "doc": "how-a-classify-runs-step-by-step", "about": "The loser trees and cursors, the last reservation. Then the plan's tasks are handed out."},
+    {"id": "exhaust_merge", "label": "MEMORY_EXHAUSTED", "x": 260, "y": 760, "op": "Classify", "in": {"cl_merge": 1}, "out": {"cl_end": 1}, "inhibit": {"pool": 1, "mem": 1}, "package": "internal/mem", "doc": "run-states", "about": "The loser trees don't fit, even after spilling: the Classify fails with MEMORY_EXHAUSTED, releases what it held, and the run stays SEALED. With the run pinned, nothing can spill: the memory the loser trees need is held by the run's own blocks.", "variant": "fail"},
+    {"id": "finish", "label": "stream ends OK", "x": 60, "y": 940, "op": "Classify", "in": {"cl_run": 1, "done": 2}, "out": {"cl_end": 1}, "inhibit": {"unread": 1}, "package": "internal/join", "doc": "lifecycle-of-a-run", "about": "Every task is done and the client has read every batch: the stream ends OK."},
+    {"id": "release", "label": "release", "x": 500, "y": 640, "op": "Classify", "in": {"cl_end": 1, "clmem": 1}, "out": {"cl_end": 1, "pool": 1}, "inhibit": {}, "package": "internal/join", "doc": "memory-and-spilling", "about": "The Classify gives a reservation back to the pool."},
+    {"id": "unpin", "label": "unpin", "x": 380, "y": 520, "op": "Classify", "in": {"cl_end": 1, "pinned": 2}, "out": {"cl_end": 1, "mem": 2}, "inhibit": {}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "The run is unpinned: its blocks can be spilled again."},
+    {"id": "ended", "label": "Classify ended", "x": -30, "y": 640, "op": "Classify", "in": {"cl_end": 1}, "out": {"sealed": 1}, "inhibit": {"clmem": 1, "pinned": 1, "doomed": 1}, "package": "internal/run", "doc": "run-states", "about": "The Classify has ended, OK or not, and the run is SEALED: Classify can run again."},
+    {"id": "take", "label": "take a task", "x": 280, "y": 900, "op": "Classify", "in": {"cl_run": 1, "tasks": 1, "workers": 1}, "out": {"cl_run": 1, "merging": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "A free worker takes the next task in plan order."},
+    {"id": "merged", "label": "batch full", "x": 440, "y": 900, "op": "Classify", "in": {"merging": 1}, "out": {"handoff": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The worker's batch is ready: it hands it to the sender, and waits for its send before reusing its memory."},
+    {"id": "send", "label": "send", "x": 600, "y": 900, "op": "Classify", "in": {"handoff": 1, "sender_free": 1, "window": 1}, "out": {"sending": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The single sender takes a worker's batch. It needs the client's flow-control window to be open."},
+    {"id": "sent", "label": "sent", "x": 440, "y": 830, "op": "Classify", "in": {"sending": 1}, "out": {"sender_free": 1, "workers": 1, "done": 1, "unread": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The send returns: the worker reuses its batch's memory and is free for the next task."},
+    {"id": "read", "label": "client reads", "x": 600, "y": 1070, "op": "client", "in": {"unread": 1}, "out": {"window": 1}, "inhibit": {}, "doc": "how-the-join-works", "about": "The client reads a batch, which opens its flow-control window again."},
+    {"id": "delete_open", "label": "DeleteRun", "x": 150, "y": 160, "op": "DeleteRun", "in": {"open": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun: it cancels the run's streams, frees its blocks and removes its directory."},
+    {"id": "delete_sealed", "label": "DeleteRun", "x": 150, "y": 280, "op": "DeleteRun", "in": {"sealed": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun: it cancels the run's streams, frees its blocks and removes its directory."},
+    {"id": "delete_cl_arena", "label": "DeleteRun", "x": 150, "y": 400, "op": "DeleteRun", "in": {"cl_arena": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a Classify that hasn't started its workers: the Classify is cancelled, and ends, releasing what it reserved. Then the run is deleted."},
+    {"id": "delete_cl_pin", "label": "DeleteRun", "x": 150, "y": 500, "op": "DeleteRun", "in": {"cl_pin": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a Classify that hasn't started its workers: the Classify is cancelled, and ends, releasing what it reserved. Then the run is deleted."},
+    {"id": "delete_cl_read", "label": "DeleteRun", "x": 150, "y": 650, "op": "DeleteRun", "in": {"cl_read": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a Classify that hasn't started its workers: the Classify is cancelled, and ends, releasing what it reserved. Then the run is deleted."},
+    {"id": "delete_cl_merge", "label": "DeleteRun", "x": 150, "y": 760, "op": "DeleteRun", "in": {"cl_merge": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a Classify that hasn't started its workers: the Classify is cancelled, and ends, releasing what it reserved. Then the run is deleted."},
+    {"id": "delete_cl_run", "label": "DeleteRun", "x": 150, "y": 880, "op": "DeleteRun", "in": {"cl_run": 1}, "out": {"cl_abort": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a running Classify: the Classify is cancelled, its workers stop, and it ends, releasing what it reserved. Then the run is deleted."},
+    {"id": "delete_cl_end", "label": "DeleteRun", "x": 150, "y": 1010, "op": "DeleteRun", "in": {"cl_end": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {"doomed": 1}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun while the Classify is ending: once it has ended, the run is deleted."},
+    {"id": "stop_tasks", "label": "stop", "x": 240, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "tasks": 1}, "out": {"cl_abort": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "No further task starts."},
+    {"id": "stop_merging", "label": "stop", "x": 300, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "merging": 1}, "out": {"cl_abort": 1, "workers": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "A worker merging sees the cancellation and stops."},
+    {"id": "stop_handoff", "label": "stop", "x": 360, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "handoff": 1}, "out": {"cl_abort": 1, "workers": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "A worker waiting for its send stops."},
+    {"id": "stop_sending", "label": "stop", "x": 420, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "sending": 1}, "out": {"cl_abort": 1, "workers": 1, "sender_free": 1, "window": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The send in flight fails, and never reaches the client."},
+    {"id": "stop_done", "label": "stop", "x": 480, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "done": 1}, "out": {"cl_abort": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The finished tasks are dropped."},
+    {"id": "aborted", "label": "Classify cancelled", "x": 60, "y": 1100, "op": "DeleteRun", "in": {"cl_abort": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {"tasks": 1, "merging": 1, "handoff": 1, "sending": 1, "done": 1}, "package": "internal/run", "doc": "run-states", "about": "Every worker has stopped: the Classify ends, releasing what it reserved."},
+    {"id": "ended_deleted", "label": "Classify ended", "x": 60, "y": 1170, "op": "DeleteRun", "in": {"cl_end": 1, "doomed": 1}, "out": {"deleting": 1}, "inhibit": {"clmem": 1, "pinned": 1}, "package": "internal/run", "doc": "run-states", "about": "The cancelled Classify has ended and released its memory: the run is deleted."},
+    {"id": "drop_stream_new", "label": "cancel", "x": 240, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1, "stream_new": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The stream is cancelled."},
+    {"id": "drop_stream_acc", "label": "cancel", "x": 300, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1, "stream_acc": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The stream is cancelled."},
+    {"id": "drop_mem", "label": "free", "x": 360, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1, "mem": 1}, "out": {"deleting": 1, "pool": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The run's blocks are freed."},
+    {"id": "drop_files", "label": "free", "x": 420, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1, "files": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The run's files are removed with its directory."},
+    {"id": "gone", "label": "run gone", "x": 60, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1}, "out": {"deleted": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1, "mem": 1, "files": 1, "unread": 1}, "package": "internal/run", "doc": "run-states", "about": "Once its blocks are freed and its directory removed, the run is gone. The client reads what it was sent first."}
+  ],
   "invariants": [
-    {"name": "budget", "about": "pool + every place holding memory = the budget", "sum": {"pool": 1, "*.mem": 1, "*.pinned": 1, "*.clmem": 1}, "equals": 4},
-    {"name": "one send at a time", "each": true, "about": "sender_free + sending = 1", "sum": {"sender_free": 1, "sending": 1}, "equals": 1},
-    {"name": "one state", "each": true, "about": "the run is in exactly one state", "sum": {"new": 1, "open": 1, "sealed": 1, "failed": 1, "cl_arena": 1, "cl_pin": 1, "cl_read": 1, "cl_merge": 1, "cl_run": 1, "cl_abort": 1, "cl_end": 1, "deleting": 1, "deleted": 1}, "equals": 1},
-    {"name": "worker slots", "each": true, "about": "every worker is free, merging, waiting or sending", "sum": {"workers": 1, "merging": 1, "handoff": 1, "sending": 1}, "equals": 2},
-    {"name": "flow control", "each": true, "about": "window + sending + unread = the window's size", "sum": {"window": 1, "sending": 1, "unread": 1}, "equals": 1}
+    {"name": "budget", "about": "pool + every place holding memory = the budget", "sum": {"pool": 1, "mem": 1, "pinned": 1, "clmem": 1}, "equals": 3},
+    {"name": "one send at a time", "about": "sender_free + sending = 1", "sum": {"sender_free": 1, "sending": 1}, "equals": 1},
+    {"name": "one state", "about": "the run is in exactly one state", "sum": {"new": 1, "open": 1, "sealed": 1, "cl_arena": 1, "cl_pin": 1, "cl_read": 1, "cl_merge": 1, "cl_run": 1, "cl_abort": 1, "cl_end": 1, "deleting": 1, "deleted": 1}, "equals": 1},
+    {"name": "worker slots", "about": "every worker is free, merging, waiting or sending", "sum": {"workers": 1, "merging": 1, "handoff": 1, "sending": 1}, "equals": 2},
+    {"name": "flow control", "about": "window + sending + unread = the window's size", "sum": {"window": 1, "sending": 1, "unread": 1}, "equals": 1}
   ],
   "stuck": {
     "about": "A request is under way and nothing but DeleteRun can fire.",
     "requests": ["stream_new", "stream_acc", "cl_arena", "cl_pin", "cl_read", "cl_merge", "cl_run", "cl_abort", "cl_end"],
-    "except": ["delete_open", "delete_sealed", "delete_failed", "delete_cl_arena", "delete_cl_pin", "delete_cl_read", "delete_cl_merge", "delete_cl_run", "delete_cl_end"]
+    "except": ["delete_open", "delete_sealed", "delete_cl_arena", "delete_cl_pin", "delete_cl_read", "delete_cl_merge", "delete_cl_run", "delete_cl_end"]
   },
-  "expect": {"fail": {"markings": 17830, "stuck": 0, "shortest": 0}, "wait": {"markings": 17301, "stuck": 7, "shortest": 19}}
+  "expect": {"fail": {"markings": 104, "stuck": 0, "shortest": 0}, "wait": {"markings": 100, "stuck": 1, "shortest": 9}}
 }
 </script>
 <script>
 "use strict";
 
-// ---- The net: expanded from the spec exactly as poc/internal/petri does.
+// ---- The net: read from the spec exactly as poc/internal/petri reads it.
 
 function expand(spec, variant) {
-  const places = [], index = new Map(), shared = new Set();
-  const add = (p, id, run, x, y) => {
-    if (index.has(id)) throw new Error("place " + id + " defined twice");
-    index.set(id, places.length);
-    places.push({ id, run, label: p.label, about: p.about, tokens: p.tokens, x, y });
+  const places = [], index = new Map();
+  for (const p of spec.places) {
+    if (index.has(p.id)) throw new Error("place " + p.id + " defined twice");
+    index.set(p.id, places.length);
+    places.push({ id: p.id, label: p.label, about: p.about, tokens: p.tokens, x: p.x, y: p.y });
+  }
+  const place = id => {
+    if (!index.has(id)) throw new Error("no place " + id);
+    return index.get(id);
   };
-  const at = (run, x) => run.mirror ? run.x - x : run.x + x;
-  for (const p of spec.places) { shared.add(p.id); add(p, p.id, null, p.x, p.y); }
-  for (const r of spec.runs) for (const p of spec.template.places) add(p, r.name + "." + p.id, r.name, at(r, p.x), p.y);
-  const resolve = (run, ref) => {
-    let ids;
-    if (ref.startsWith("*.")) ids = spec.runs.map(r => r.name + "." + ref.slice(2));
-    else if (shared.has(ref) || !run) ids = [ref];
-    else ids = [run + "." + ref];
-    return ids.map(id => {
-      if (!index.has(id)) throw new Error("no place " + id);
-      return index.get(id);
-    });
-  };
-  const arcs = (run, m) => {
-    const out = [];
-    for (const ref of Object.keys(m || {}).sort()) for (const p of resolve(run, ref)) out.push([p, m[ref]]);
-    return out;
-  };
-  const transitions = [];
-  const addT = (t, run, x, y) => {
-    if (t.variant && t.variant !== variant) return;
+  const arcs = m => Object.keys(m || {}).sort().map(id => [place(id), m[id]]);
+  const transitions = [], ids = new Set();
+  for (const t of spec.transitions) {
+    if (ids.has(t.id)) throw new Error("transition " + t.id + " defined twice");
+    ids.add(t.id);
+    if (t.variant && t.variant !== variant) continue;
     transitions.push({
-      id: run ? run + "." + t.id : t.id, run, label: t.label, about: t.about, op: t.op,
-      package: t.package, doc: t.doc, variant: t.variant, x, y,
-      in: arcs(run, t.in), out: arcs(run, t.out), inhibit: arcs(run, t.inhibit),
+      id: t.id, label: t.label, about: t.about, op: t.op,
+      package: t.package, doc: t.doc, variant: t.variant, x: t.x, y: t.y,
+      in: arcs(t.in), out: arcs(t.out), inhibit: arcs(t.inhibit),
     });
-  };
-  for (const t of spec.transitions) addT(t, null, t.x, t.y);
-  for (const r of spec.runs) for (const t of spec.template.transitions) addT(t, r.name, at(r, t.x), t.y);
-  const invariants = [];
-  for (const inv of spec.invariants) {
-    for (const r of inv.each ? spec.runs.map(r => r.name) : [null]) {
-      invariants.push({ name: r ? r + ": " + inv.name : inv.name, about: inv.about, terms: arcs(r, inv.sum), equals: inv.equals });
-    }
   }
-  const requests = [], except = new Set();
-  for (const r of spec.runs) {
-    for (const p of spec.stuck.requests) requests.push(...resolve(r.name, p));
-    for (const id of spec.stuck.except) {
-      const i = transitions.findIndex(t => t.id === r.name + "." + id);
-      if (i < 0) throw new Error("stuck names no transition " + r.name + "." + id);
-      except.add(i);
-    }
+  const invariants = spec.invariants.map(inv => ({ name: inv.name, about: inv.about, terms: arcs(inv.sum), equals: inv.equals }));
+  const requests = spec.stuck.requests.map(place), except = new Set();
+  for (const id of spec.stuck.except) {
+    if (!ids.has(id)) throw new Error("stuck names no transition " + id);
+    const i = transitions.findIndex(t => t.id === id);
+    if (i >= 0) except.add(i);
   }
-  const labels = [];
-  for (const r of spec.runs) for (const l of spec.template.labels || []) labels.push({ text: l.text, x: at(r, l.x), y: l.y, mirror: r.mirror });
+  const labels = spec.labels || [];
   const initial = Uint8Array.from(places, p => p.tokens);
   return { places, transitions, invariants, requests, except, initial, labels, requestSet: new Set(requests) };
 }
@@ -422,15 +377,9 @@ function main() {
     const ys = net.places.map(p => p.y).concat(net.transitions.map(t => t.y));
     const minX = Math.min(...xs) - 60, maxX = Math.max(...xs) + 60, minY = Math.min(...ys) - 60, maxY = Math.max(...ys) + 50;
     svg.setAttribute("viewBox", [minX, minY, maxX - minX, maxY - minY].join(" "));
-    for (const r of SPEC.runs) {
-      const n = el("text", { x: r.mirror ? r.x - 20 : r.x + 20, y: minY + 30, class: "note run" }, svg);
-      n.textContent = "Run " + r.name;
-      if (r.mirror) n.style.textAnchor = "end";
-    }
     for (const l of net.labels) {
       const n = el("text", { x: l.x, y: l.y, class: "note" }, svg);
       n.textContent = l.text;
-      if (l.mirror) n.style.textAnchor = "end";
     }
     const arcLayer = el("g", {}, svg), moverLayer = el("g", {}, svg), nodeLayer = el("g", {}, svg);
     arcEls = net.transitions.map(() => []);
@@ -447,15 +396,12 @@ function main() {
         const pl = net.places[p];
         const toTrans = kind !== "out";
         const g = edge(toTrans ? pl : tr, toTrans ? tr : pl, toTrans);
-        // An arc to the other run's place is drawn only while its
-        // transition is hovered: it would cross the whole net.
-        const far = tr.run && pl.run && tr.run !== pl.run ? " far" : "";
-        const attrs = { x1: g.x1, y1: g.y1, x2: g.x2, y2: g.y2, class: "arc" + (kind === "inhibit" ? " inhibit" : "") + far };
+        const attrs = { x1: g.x1, y1: g.y1, x2: g.x2, y2: g.y2, class: "arc" + (kind === "inhibit" ? " inhibit" : "") };
         const ln = el("line", attrs, arcLayer);
         const parts = [ln];
         if (kind === "inhibit") {
           const len = Math.hypot(g.x2 - g.x1, g.y2 - g.y1) || 1;
-          const c = el("circle", { cx: g.x2 - (g.x2 - g.x1) / len * 4, cy: g.y2 - (g.y2 - g.y1) / len * 4, r: 4, class: "arc inhibit" + far }, arcLayer);
+          const c = el("circle", { cx: g.x2 - (g.x2 - g.x1) / len * 4, cy: g.y2 - (g.y2 - g.y1) / len * 4, r: 4, class: "arc inhibit" }, arcLayer);
           ln.setAttribute("x2", g.x2 - (g.x2 - g.x1) / len * 8); ln.setAttribute("y2", g.y2 - (g.y2 - g.y1) / len * 8);
           parts.push(c);
         } else {
@@ -463,7 +409,7 @@ function main() {
           if (kind === "test") ln.setAttribute("marker-start", "url(#head)");
         }
         if (w > 1) {
-          const tx = el("text", { x: (g.x1 + g.x2) / 2 + 4, y: (g.y1 + g.y2) / 2 - 3, class: "weight" + far }, arcLayer);
+          const tx = el("text", { x: (g.x1 + g.x2) / 2 + 4, y: (g.y1 + g.y2) / 2 - 3, class: "weight" }, arcLayer);
           tx.textContent = w;
           parts.push(tx);
         }
@@ -477,7 +423,7 @@ function main() {
       for (const [p, w] of tr.inhibit) line(p, "inhibit", w);
     });
     placeEls = net.places.map((p, i) => {
-      const g = el("g", { class: "place" + (net.requestSet.has(i) ? " request" : "") + (p.run ? "" : " shared"), transform: `translate(${p.x},${p.y})` }, nodeLayer);
+      const g = el("g", { class: "place" + (net.requestSet.has(i) ? " request" : ""), transform: `translate(${p.x},${p.y})` }, nodeLayer);
       el("circle", { r: PR, class: "body" }, g);
       const tokens = el("g", {}, g);
       const label = el("text", { y: PR + 11 }, g);
