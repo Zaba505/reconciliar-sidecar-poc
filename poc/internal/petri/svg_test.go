@@ -7,6 +7,7 @@ import (
 	"flag"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -39,21 +40,21 @@ func TestPlay_fails_at_a_step_that_cant_fire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := n.Play([]Step{{ID: "A.take"}, {ID: "A.give"}, {ID: "B.take"}}); err != nil {
+	if _, _, err := n.Play([]Step{{ID: "take"}, {ID: "give"}, {ID: "take"}}); err != nil {
 		t.Errorf("a story that can fire: %v", err)
 	}
-	_, _, err = n.Play([]Step{{ID: "A.take"}, {ID: "B.take"}})
-	if err == nil || !strings.Contains(err.Error(), "step 2: B.take can't fire") {
-		t.Errorf("B.take while A holds the pool: got %v", err)
+	_, _, err = n.Play([]Step{{ID: "take"}, {ID: "take"}})
+	if err == nil || !strings.Contains(err.Error(), "step 2: take can't fire") {
+		t.Errorf("take while a request holds the pool: got %v", err)
 	}
-	_, _, err = n.Play([]Step{{ID: "A.nothing"}})
-	if err == nil || !strings.Contains(err.Error(), "step 1: no transition A.nothing") {
+	_, _, err = n.Play([]Step{{ID: "nothing"}})
+	if err == nil || !strings.Contains(err.Error(), "step 1: no transition nothing") {
 		t.Errorf("an unknown transition: got %v", err)
 	}
 	// The generator plays the story too, so it can't draw one that the
 	// net can't fire.
 	s := tiny()
-	if _, err := s.SVG(Scenario{Variant: "wait", Steps: []Step{{ID: "A.give"}}}); err == nil {
+	if _, err := s.SVG(Scenario{Variant: "wait", Steps: []Step{{ID: "give"}}}); err == nil {
 		t.Error("SVG of a story that can't fire: no error")
 	}
 }
@@ -147,6 +148,24 @@ func TestSVG_names_each_step(t *testing.T) {
 	for i, st := range Story.Steps {
 		if !bytes.Contains(b, []byte(" "+st.ID+": ")) {
 			t.Errorf("step %d: no caption names %s", i+1, st.ID)
+		}
+	}
+}
+
+func TestWrap(t *testing.T) {
+	for _, c := range []struct {
+		s    string
+		n    int
+		want []string
+	}{
+		{"", 10, []string{""}},
+		{"one two three", 20, []string{"one two three"}},
+		{"one two three", 7, []string{"one two", "three"}},
+		{"one  two\tthree", 3, []string{"one", "two", "three"}},
+		{"a longword b", 4, []string{"a", "longword", "b"}},
+	} {
+		if got := wrap(c.s, c.n); !slices.Equal(got, c.want) {
+			t.Errorf("wrap(%q, %d) = %q, want %q", c.s, c.n, got, c.want)
 		}
 	}
 }

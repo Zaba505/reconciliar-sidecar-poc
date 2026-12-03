@@ -24,11 +24,15 @@ const (
 )
 
 // The page's sizes: a place's radius, and a transition's width and height.
+// Then the caption's: the height above its note, a line of the note, and
+// the width a character of it takes, wide enough for any.
 const (
 	placeR   = 15.0
 	transW   = 8.0
 	transH   = 26.0
 	captionH = 130.0
+	noteLine = 32.0
+	noteChar = 13.0
 )
 
 // SVG draws the net of sc's variant as docs/petri-net.html draws it, and
@@ -84,44 +88,50 @@ func (s *Spec) SVG(sc Scenario) ([]byte, error) {
 		bound(a.View)
 	}
 	minX, maxX, minY, maxY = minX-60, maxX+60, minY-60, maxY+50
-	top := minY - captionH
+
+	// The caption: what the net is, then a line per step, its note
+	// wrapped to the net's width.
+	intro := fmt.Sprintf("%d steps: one run, from CreateRun to DeleteRun.", steps)
+	if p := slices.Index(n.Places, "pool"); p >= 0 {
+		intro = fmt.Sprintf("%d steps: one run, from CreateRun to DeleteRun, in a pool of %d blocks of memory.", steps, n.Initial[p])
+	}
+	perLine := int((maxX - minX - 60) / noteChar)
+	notes := [][]string{wrap(intro, perLine)}
+	for _, st := range sc.Steps {
+		notes = append(notes, wrap(st.Note, perLine))
+	}
+	lines := 1
+	for _, l := range notes {
+		lines = max(lines, len(l))
+	}
+	capH := captionH + noteLine*float64(lines-1)
+	top := minY - capH
 	width, height := maxX-minX, maxY-top
 
 	fmt.Fprintf(b, `<rect class="bg" x="%s" y="%s" width="%s" height="%s" rx="12"/>`+"\n", num(minX), num(top), num(width), num(height))
 
-	// The caption: what the net is, then a line per step.
 	captionY := top + 50
-	caption := func(iv [][2]float64, head, note string) {
-		fmt.Fprintf(b, `<g class="a" %s><text class="cap" x="%s" y="%s">%s</text><text class="note2" x="%s" y="%s">%s</text></g>`+"\n",
-			d.show(iv), num(minX+30), num(captionY), esc(head), num(minX+30), num(captionY+40), esc(note))
+	caption := func(iv [][2]float64, head string, note []string) {
+		fmt.Fprintf(b, `<g class="a" %s><text class="cap" x="%s" y="%s">%s</text>`, d.show(iv), num(minX+30), num(captionY), esc(head))
+		for k, line := range note {
+			fmt.Fprintf(b, `<text class="note2" x="%s" y="%s">%s</text>`, num(minX+30), num(captionY+40+noteLine*float64(k)), esc(line))
+		}
+		b.WriteString("</g>\n")
 	}
-	caption([][2]float64{{0, holdSec}}, s.Title, fmt.Sprintf("%d steps: runs A and B share a pool of %d blocks of memory.", steps, n.Initial[0]))
-	for i, st := range sc.Steps {
+	caption([][2]float64{{0, holdSec}}, s.Title, notes[0])
+	for i := range sc.Steps {
 		end := start(i + 1)
 		if i == steps-1 {
 			end = total
 		}
 		a := n.Transitions[fired[i]]
-		caption([][2]float64{{start(i), end}}, fmt.Sprintf("%d/%d  %s: %s", i+1, steps, a.ID, a.View.Label), st.Note)
+		caption([][2]float64{{start(i), end}}, fmt.Sprintf("%d/%d  %s: %s", i+1, steps, a.ID, a.View.Label), notes[i+1])
 	}
 	// A bar under the caption, filling as the animation goes.
-	fmt.Fprintf(b, `<rect class="bar" x="%s" y="%s" width="%s" height="4" style="animation-name:bar"/>`+"\n", num(minX+30), num(top+captionH-14), num(width-60))
+	fmt.Fprintf(b, `<rect class="bar" x="%s" y="%s" width="%s" height="4" style="animation-name:bar"/>`+"\n", num(minX+30), num(top+capH-14), num(width-60))
 
-	for _, r := range s.Runs {
-		x, anchor := r.X+20, ""
-		if r.Mirror {
-			x, anchor = r.X-20, ` text-anchor="end"`
-		}
-		fmt.Fprintf(b, `<text class="note run" x="%s" y="%s"%s>Run %s</text>`+"\n", num(x), num(minY+30), anchor, esc(r.Name))
-	}
-	for _, r := range s.Runs {
-		for _, l := range s.Template.Labels {
-			anchor := ""
-			if r.Mirror {
-				anchor = ` text-anchor="end"`
-			}
-			fmt.Fprintf(b, `<text class="note" x="%s" y="%s"%s>%s</text>`+"\n", num(r.at(l.X)), num(l.Y), anchor, esc(l.Text))
-		}
+	for _, l := range s.Labels {
+		fmt.Fprintf(b, `<text class="note" x="%s" y="%s">%s</text>`+"\n", num(l.X), num(l.Y), esc(l.Text))
 	}
 
 	// When each transition fires, and when it is enabled.
@@ -134,8 +144,7 @@ func (s *Spec) SVG(sc Scenario) ([]byte, error) {
 		hot[t] = merge(append(hot[t], [2]float64{start(i), end}))
 	}
 
-	// The arcs, as the page draws them, but for those to the other run's
-	// places, which it draws only while their transition is hovered.
+	// The arcs, as the page draws them.
 	b.WriteString("<g>\n")
 	for t := range n.Transitions {
 		arcs(b, n, t, false)
@@ -177,9 +186,6 @@ func (s *Spec) SVG(sc Scenario) ([]byte, error) {
 		class := "pl"
 		if requests[p] {
 			class += " rq"
-		}
-		if v.Run == "" {
-			class += " sh"
 		}
 		fmt.Fprintf(b, `<g class="%s" transform="translate(%s,%s)"><circle class="b" r="%s"/>`, class, num(v.X), num(v.Y), num(placeR))
 		counts := map[uint8][][2]float64{}
@@ -256,10 +262,8 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 .note2{font-size:26px;fill:var(--muted)}
 .bar{fill:var(--hot)}
 .note{fill:var(--muted);font-size:12px;font-weight:600}
-.note.run{font-size:18px;fill:var(--fg)}
 .pl .b{fill:var(--place);stroke:var(--fg);stroke-width:1.5}
 .pl.rq .b{stroke-dasharray:3 2}
-.pl.sh .b{stroke-width:3}
 .lb{font-size:9px;text-anchor:middle}
 .tk{fill:var(--token)}
 .cnt{font-size:12px;font-weight:600;text-anchor:middle}
@@ -296,6 +300,28 @@ func taken(n *Net, m Marking, t int) Marking {
 		}
 	}
 	return mid
+}
+
+// wrap breaks s into lines of at most n characters, at spaces. A word
+// longer than n has a line of its own.
+func wrap(s string, n int) []string {
+	var lines []string
+	line := ""
+	for _, w := range strings.Fields(s) {
+		switch {
+		case line == "":
+			line = w
+		case len(line)+1+len(w) <= n:
+			line += " " + w
+		default:
+			lines = append(lines, line)
+			line = w
+		}
+	}
+	if line != "" || lines == nil {
+		lines = append(lines, line)
+	}
+	return lines
 }
 
 // weight is the weight of the arc to place p, 0 if there is none.
@@ -376,16 +402,11 @@ func (d *drawing) pct(t float64) string {
 
 // arcs writes transition t's arcs as the page draws them: an arc that takes
 // tokens and puts as many back is a test arc, with a head at each end. hot
-// draws them highlighted, and with the arcs to the other run's places,
-// which the page shows only while t is hovered.
+// draws them highlighted.
 func arcs(b *bytes.Buffer, n *Net, t int, hot bool) {
 	a := &n.Transitions[t]
 	line := func(p int, kind string, w int) {
 		pl := n.Views[p]
-		far := a.View.Run != "" && pl.Run != "" && a.View.Run != pl.Run
-		if far && !hot {
-			return
-		}
 		toTrans := kind != "out"
 		from, to := a.View, pl
 		if toTrans {

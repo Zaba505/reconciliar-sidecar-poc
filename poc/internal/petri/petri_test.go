@@ -73,6 +73,43 @@ func TestPage_explores_every_reachable_marking(t *testing.T) {
 	}
 }
 
+// Every transition of the page can fire in a reachable marking of a
+// variant it belongs to: one that can't is a dead transition, which the
+// page would draw with nothing it could ever show.
+func TestPage_has_no_dead_transitions(t *testing.T) {
+	dead, err := page(t).Dead(1 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dead) > 0 {
+		t.Errorf("these transitions can't fire in any variant they belong to: %s", strings.Join(dead, ", "))
+	}
+}
+
+func TestDead_finds_a_transition_that_cant_fire(t *testing.T) {
+	s := tiny()
+	// stuck needs two tokens on busy, which never holds more than one.
+	s.Transitions = append(s.Transitions, Transition{ID: "stuck", In: map[string]int{"busy": 2}, Out: map[string]int{"busy": 2}})
+	// fail fires only in the fail variant, which is the only one it
+	// belongs to, so it isn't dead.
+	dead, err := s.Dead(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(dead, []string{"stuck"}) {
+		t.Errorf("dead %q, want [stuck]", dead)
+	}
+	// A transition that needs the pool's token and a request at once, of
+	// a variant or not, is dead: a request holds the pool's token.
+	s = tiny()
+	s.Transitions[2].Variant = "wait"
+	s.Transitions[2].In = map[string]int{"busy": 1, "pool": 1}
+	s.Transitions[2].Inhibit = nil
+	if dead, err := s.Dead(100); err != nil || !slices.Equal(dead, []string{"fail"}) {
+		t.Errorf("dead %q, %v; want [fail]", dead, err)
+	}
+}
+
 // Every transition of the page names a package that exists under poc/, or
 // a section of docs/design.md that does.
 func TestPage_names_what_exists(t *testing.T) {
@@ -116,11 +153,11 @@ func TestCheck_reports_a_missing_package_or_section(t *testing.T) {
 // the pool.
 func TestExplore_finds_a_broken_invariant(t *testing.T) {
 	s := page(t)
-	i := slices.IndexFunc(s.Template.Transitions, func(t Transition) bool { return t.ID == "release" })
+	i := slices.IndexFunc(s.Transitions, func(t Transition) bool { return t.ID == "release" })
 	if i < 0 {
 		t.Fatal("the page has no release transition")
 	}
-	s.Template.Transitions[i].Out = map[string]int{"cl_end": 1}
+	s.Transitions[i].Out = map[string]int{"cl_end": 1}
 	n, err := s.Net("fail")
 	if err != nil {
 		t.Fatal(err)
@@ -132,44 +169,41 @@ func TestExplore_finds_a_broken_invariant(t *testing.T) {
 	if res.Broken == nil || !slices.ContainsFunc(res.Invariants, func(s string) bool { return strings.HasPrefix(s, "budget:") }) {
 		t.Fatalf("explored %d markings and found no broken budget: %q", res.Markings, res.Invariants)
 	}
-	if last := res.BrokenPath[len(res.BrokenPath)-1]; !strings.HasSuffix(last, ".release") {
+	if last := res.BrokenPath[len(res.BrokenPath)-1]; last != "release" {
 		t.Errorf("the path to the broken marking ends with %s, want a release", last)
 	}
 }
 
-// tiny is a net of one shared place and a one-place template, for the
+// tiny is a net of a pool and a request that holds its one token, for the
 // rules of firing.
 func tiny() *Spec {
-	s := &Spec{
+	return &Spec{
 		Variants: []Variant{{ID: "fail"}, {ID: "wait"}},
-		Runs:     []Run{{Name: "A"}, {Name: "B"}},
-		Places:   []Place{{ID: "pool", Tokens: 1}},
+		Places:   []Place{{ID: "pool", Tokens: 1}, {ID: "idle", Tokens: 1}, {ID: "busy"}, {ID: "held"}},
+		Transitions: []Transition{
+			{ID: "take", In: map[string]int{"idle": 1, "pool": 1}, Out: map[string]int{"busy": 1, "held": 1}},
+			{ID: "give", In: map[string]int{"busy": 1, "held": 1}, Out: map[string]int{"idle": 1, "pool": 1}},
+			// Fail a request while the pool is empty.
+			{ID: "fail", Variant: "fail", In: map[string]int{"busy": 1}, Out: map[string]int{"busy": 1}, Inhibit: map[string]int{"pool": 1}},
+		},
+		Invariants: []Invariant{{Name: "pool", Sum: map[string]int{"pool": 1, "held": 1}, Equals: 1}},
+		Stuck:      StuckSpec{Requests: []string{"busy"}},
 	}
-	s.Template.Places = []Place{{ID: "idle", Tokens: 1}, {ID: "busy"}, {ID: "held"}}
-	s.Template.Transitions = []Transition{
-		// Take the pool's token while the other run holds nothing.
-		{ID: "take", In: map[string]int{"idle": 1, "pool": 1}, Out: map[string]int{"busy": 1, "held": 1}},
-		{ID: "give", In: map[string]int{"busy": 1, "held": 1}, Out: map[string]int{"idle": 1, "pool": 1}},
-		{ID: "fail", Variant: "fail", In: map[string]int{"idle": 1}, Out: map[string]int{"idle": 1}, Inhibit: map[string]int{"pool": 1, "*.held": 1}},
-	}
-	s.Invariants = []Invariant{{Name: "pool", Sum: map[string]int{"pool": 1, "*.held": 1}, Equals: 1}}
-	s.Stuck = StuckSpec{Requests: []string{"busy"}}
-	return s
 }
 
-func TestNet_expands_the_template_per_run(t *testing.T) {
+func TestNet_reads_the_variant(t *testing.T) {
 	n, err := tiny().Net("wait")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"pool", "A.idle", "A.busy", "A.held", "B.idle", "B.busy", "B.held"}; !slices.Equal(n.Places, want) {
+	if want := []string{"pool", "idle", "busy", "held"}; !slices.Equal(n.Places, want) {
 		t.Errorf("places %q, want %q", n.Places, want)
 	}
 	var ids []string
 	for _, a := range n.Transitions {
 		ids = append(ids, a.ID)
 	}
-	if want := []string{"A.take", "A.give", "B.take", "B.give"}; !slices.Equal(ids, want) {
+	if want := []string{"take", "give"}; !slices.Equal(ids, want) {
 		t.Errorf("transitions of wait %q, want %q: fail belongs to the other variant", ids, want)
 	}
 	f, err := tiny().Net("fail")
@@ -177,8 +211,8 @@ func TestNet_expands_the_template_per_run(t *testing.T) {
 		t.Fatal(err)
 	}
 	last := f.Transitions[len(f.Transitions)-1]
-	if last.ID != "B.fail" || len(last.Inhibit) != 3 {
-		t.Errorf("B.fail inhibited by %v, want pool, A.held and B.held", last.Inhibit)
+	if last.ID != "fail" || !slices.Equal(last.Inhibit, []Arc{{Place: 0, Weight: 1}}) {
+		t.Errorf("%s inhibited by %v, want the pool", last.ID, last.Inhibit)
 	}
 }
 
@@ -188,23 +222,27 @@ func TestNet_fires_by_its_arcs(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := n.Initial
-	take := slices.IndexFunc(n.Transitions, func(a Arcs) bool { return a.ID == "A.take" })
-	fail := slices.IndexFunc(n.Transitions, func(a Arcs) bool { return a.ID == "B.fail" })
+	take := slices.IndexFunc(n.Transitions, func(a Arcs) bool { return a.ID == "take" })
+	fail := slices.IndexFunc(n.Transitions, func(a Arcs) bool { return a.ID == "fail" })
 	if n.Enabled(m, fail) {
-		t.Error("B.fail enabled while the pool holds a token")
+		t.Error("fail enabled with busy empty")
 	}
 	m, err = n.Fire(m, take)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Marking{0, 0, 1, 1, 1, 0, 0}); !slices.Equal(m, want) {
-		t.Errorf("after A.take: %v, want %v", m, want)
+	if want := (Marking{0, 0, 1, 1}); !slices.Equal(m, want) {
+		t.Errorf("after take: %v, want %v", m, want)
 	}
 	if n.Enabled(m, take) {
-		t.Error("A.take enabled with A.idle empty")
+		t.Error("take enabled with idle empty")
 	}
+	if !n.Enabled(m, fail) {
+		t.Error("fail not enabled with busy holding a token and the pool empty")
+	}
+	m[0] = 1
 	if n.Enabled(m, fail) {
-		t.Error("B.fail enabled while A holds the pool's token: the inhibitor to *.held should stop it")
+		t.Error("fail enabled while the pool holds a token: its inhibitor should stop it")
 	}
 }
 
@@ -212,7 +250,7 @@ func TestExplore_finds_the_shortest_path_to_a_stuck_marking(t *testing.T) {
 	s := tiny()
 	// give needs a second token on held, which nothing provides: whoever
 	// takes the pool's token is stuck.
-	s.Template.Transitions[1].In = map[string]int{"busy": 1, "held": 2}
+	s.Transitions[1].In = map[string]int{"busy": 1, "held": 2}
 	n, err := s.Net("wait")
 	if err != nil {
 		t.Fatal(err)
@@ -221,21 +259,27 @@ func TestExplore_finds_the_shortest_path_to_a_stuck_marking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Markings != 3 || res.Stuck != 2 || !slices.Equal(res.Path, []string{"A.take"}) {
-		t.Errorf("got %d markings, %d stuck, path %q; want 3, 2 and [A.take]", res.Markings, res.Stuck, res.Path)
+	if res.Markings != 2 || res.Stuck != 1 || !slices.Equal(res.Path, []string{"take"}) {
+		t.Errorf("got %d markings, %d stuck, path %q; want 2, 1 and [take]", res.Markings, res.Stuck, res.Path)
 	}
-	if _, err := n.Explore(2); err == nil {
+	if !slices.Equal(res.Fired, []bool{true, false}) {
+		t.Errorf("fired %v, want take only", res.Fired)
+	}
+	if _, err := n.Explore(1); err == nil {
 		t.Error("Explore past its limit didn't fail")
 	}
 }
 
 func TestSpec_rejects_what_it_cant_expand(t *testing.T) {
 	for name, edit := range map[string]func(*Spec){
-		"unknown place":   func(s *Spec) { s.Template.Transitions[0].In = map[string]int{"nowhere": 1} },
-		"unknown variant": func(s *Spec) { s.Template.Transitions[2].Variant = "maybe" },
-		"zero weight":     func(s *Spec) { s.Template.Transitions[0].Out = map[string]int{"busy": 0} },
-		"shadowing":       func(s *Spec) { s.Template.Places[0].ID = "pool" },
-		"unknown except":  func(s *Spec) { s.Stuck.Except = []string{"nothing"} },
+		"unknown place":     func(s *Spec) { s.Transitions[0].In = map[string]int{"nowhere": 1} },
+		"unknown variant":   func(s *Spec) { s.Transitions[2].Variant = "maybe" },
+		"zero weight":       func(s *Spec) { s.Transitions[0].Out = map[string]int{"busy": 0} },
+		"place twice":       func(s *Spec) { s.Places[1].ID = "pool" },
+		"transition twice":  func(s *Spec) { s.Transitions[1].ID = "take" },
+		"unknown except":    func(s *Spec) { s.Stuck.Except = []string{"nothing"} },
+		"unknown request":   func(s *Spec) { s.Stuck.Requests = []string{"nowhere"} },
+		"unknown invariant": func(s *Spec) { s.Invariants[0].Sum = map[string]int{"nowhere": 1} },
 	} {
 		s := tiny()
 		edit(s)

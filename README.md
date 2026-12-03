@@ -50,9 +50,9 @@ What each component does, and how a run and a Classify go, is in [the design](do
 
 ## The sidecar as a Petri net
 
-Two runs share the memory pool, spill, seal, and run a Classify whose workers wait on one sender and the client's flow control, then are deleted. To fire the net yourself, download [docs/petri-net.html](docs/petri-net.html) and open it in a browser.
+One run goes from CreateRun to DeleteRun: it ingests two batches and seals, its Classify's arenas empty the memory pool so the pool spills the run, and the Classify's workers wait on one sender and the client's flow control before the run is deleted. To fire the net yourself, download [docs/petri-net.html](docs/petri-net.html) and open it in a browser. There you can also find why a reservation that doesn't fit fails instead of waiting: a Classify that waits for memory its own pinned run holds is stuck.
 
-![The sidecar as a Petri net: runs A and B ingest until the pool is full and A spills, both seal, A's Classify sends through one sender under the client's flow control, and both are deleted](docs/petri-net.svg)
+![The sidecar as a Petri net: one run ingests two batches and seals, its Classify's arenas empty the pool, which spills the run, the Classify sends through one sender under the client's flow control, and the run is deleted](docs/petri-net.svg)
 
 ## Quick start
 

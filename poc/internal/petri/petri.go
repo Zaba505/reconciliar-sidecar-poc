@@ -1,15 +1,12 @@
-// Package petri checks the Petri net of docs/petri-net.html: the sidecar's
-// runs, its memory pool and a Classify's workers, as places and
-// transitions. The page draws the net and lets you fire it; this package
-// reads the same net from the page, explores every marking it can reach,
-// and checks that the invariants the design rests on hold in each.
+// Package petri checks the Petri net of docs/petri-net.html: one run of
+// the sidecar, from CreateRun to DeleteRun, its memory pool and a
+// Classify's workers, as places and transitions. The page draws the net and
+// lets you fire it; this package reads the same net from the page, explores
+// every marking it can reach, and checks that the invariants the design
+// rests on hold in each, and that every transition can fire.
 //
 // The net is one JSON block in the page, <script type="application/json"
-// id="net">. Its runs are built from one template: a run's places and
-// transitions are named by their template id, prefixed with the run's
-// name, A.open say. In the template, an arc to a place of the net itself,
-// the pool, names it as it is, and an arc to "*.mem" goes to the mem place
-// of every run.
+// id="net">, listing its places and transitions by id.
 //
 // An inhibitor arc of weight w lets its transition fire only while its
 // place holds fewer than w tokens. A transition with a variant belongs to
@@ -33,19 +30,14 @@ import (
 
 // Spec is the net as the page holds it.
 type Spec struct {
-	Title       string       `json:"title"`
-	Variants    []Variant    `json:"variants"`
-	Runs        []Run        `json:"runs"`
-	Places      []Place      `json:"places"`
-	Transitions []Transition `json:"transitions"`
-	Template    struct {
-		Labels      []Label      `json:"labels"`
-		Places      []Place      `json:"places"`
-		Transitions []Transition `json:"transitions"`
-	} `json:"template"`
-	Invariants []Invariant        `json:"invariants"`
-	Stuck      StuckSpec          `json:"stuck"`
-	Expect     map[string]Explore `json:"expect"`
+	Title       string             `json:"title"`
+	Variants    []Variant          `json:"variants"`
+	Labels      []Label            `json:"labels"`
+	Places      []Place            `json:"places"`
+	Transitions []Transition       `json:"transitions"`
+	Invariants  []Invariant        `json:"invariants"`
+	Stuck       StuckSpec          `json:"stuck"`
+	Expect      map[string]Explore `json:"expect"`
 }
 
 // Variant is one variant of the net.
@@ -55,14 +47,7 @@ type Variant struct {
 	About string `json:"about"`
 }
 
-// Run is one run built from the template, drawn at X, mirrored if Mirror.
-type Run struct {
-	Name   string  `json:"name"`
-	X      float64 `json:"x"`
-	Mirror bool    `json:"mirror"`
-}
-
-// Label is a heading the page draws on each run.
+// Label is a heading the page draws on the net.
 type Label struct {
 	Text string  `json:"text"`
 	X    float64 `json:"x"`
@@ -98,19 +83,17 @@ type Transition struct {
 }
 
 // Invariant is a weighted sum of places that every reachable marking must
-// keep equal to Equals. With Each, it is a template invariant that holds
-// for each run.
+// keep equal to Equals.
 type Invariant struct {
 	Name   string         `json:"name"`
 	About  string         `json:"about"`
-	Each   bool           `json:"each"`
 	Sum    map[string]int `json:"sum"`
 	Equals int            `json:"equals"`
 }
 
 // StuckSpec says what a stuck marking is: one where a request is under
 // way, a token on one of Requests, and no transition can fire but those
-// of Except. Both name template ids.
+// of Except.
 type StuckSpec struct {
 	About    string   `json:"about"`
 	Requests []string `json:"requests"`
@@ -151,7 +134,7 @@ func Extract(page []byte) (*Spec, error) {
 	return &s, nil
 }
 
-// Net is a variant of the net, its runs expanded from the template.
+// Net is a variant of the net, its arcs resolved to place indexes.
 type Net struct {
 	Places []string
 	// Views are where the page draws each place, in the order of Places.
@@ -178,11 +161,9 @@ type Arcs struct {
 	Inhibit []Arc
 }
 
-// View is where the page draws a place or a transition: its run, "" for a
-// node of the net itself, its label, and its centre, mirrored for a
-// mirrored run.
+// View is where the page draws a place or a transition: its label, and its
+// centre.
 type View struct {
-	Run   string
 	Label string
 	X, Y  float64
 }
@@ -203,172 +184,98 @@ type Sum struct {
 // Marking is the tokens on each place of a Net.
 type Marking []uint8
 
-// Net expands the variant of the spec.
+// Net reads the variant of the spec: its places, the transitions that
+// belong to it, and its invariants.
 func (s *Spec) Net(variant string) (*Net, error) {
 	if !slices.ContainsFunc(s.Variants, func(v Variant) bool { return v.ID == variant }) {
 		return nil, fmt.Errorf("petri: no variant %q", variant)
 	}
 	n := &Net{}
 	index := map[string]int{}
-	shared := map[string]bool{}
-	addPlace := func(id string, tokens int, v View) error {
-		if _, ok := index[id]; ok {
-			return fmt.Errorf("petri: place %s defined twice", id)
-		}
-		if tokens < 0 || tokens > maxTokens {
-			return fmt.Errorf("petri: place %s starts with %d tokens", id, tokens)
-		}
-		index[id] = len(n.Places)
-		n.Places = append(n.Places, id)
-		n.Views = append(n.Views, v)
-		n.Initial = append(n.Initial, uint8(tokens))
-		return nil
-	}
 	for _, p := range s.Places {
-		shared[p.ID] = true
-		if err := addPlace(p.ID, p.Tokens, View{Label: p.Label, X: p.X, Y: p.Y}); err != nil {
-			return nil, err
+		if _, ok := index[p.ID]; ok {
+			return nil, fmt.Errorf("petri: place %s defined twice", p.ID)
 		}
+		if p.Tokens < 0 || p.Tokens > maxTokens {
+			return nil, fmt.Errorf("petri: place %s starts with %d tokens", p.ID, p.Tokens)
+		}
+		index[p.ID] = len(n.Places)
+		n.Places = append(n.Places, p.ID)
+		n.Views = append(n.Views, View{Label: p.Label, X: p.X, Y: p.Y})
+		n.Initial = append(n.Initial, uint8(p.Tokens))
 	}
-	for _, r := range s.Runs {
-		for _, p := range s.Template.Places {
-			if shared[p.ID] {
-				return nil, fmt.Errorf("petri: template place %s shadows a place of the net", p.ID)
-			}
-			if err := addPlace(r.Name+"."+p.ID, p.Tokens, View{Run: r.Name, Label: p.Label, X: r.at(p.X), Y: p.Y}); err != nil {
-				return nil, err
-			}
+	place := func(id string) (int, error) {
+		i, ok := index[id]
+		if !ok {
+			return 0, fmt.Errorf("petri: no place %s", id)
 		}
+		return i, nil
 	}
-	// resolve names the places a reference in run's template stands for;
-	// run is "" outside the template.
-	resolve := func(run, ref string) ([]int, error) {
-		var ids []string
-		switch {
-		case strings.HasPrefix(ref, "*."):
-			for _, r := range s.Runs {
-				ids = append(ids, r.Name+"."+ref[2:])
-			}
-		case shared[ref] || run == "":
-			ids = []string{ref}
-		default:
-			ids = []string{run + "." + ref}
-		}
-		var out []int
-		for _, id := range ids {
-			i, ok := index[id]
-			if !ok {
-				return nil, fmt.Errorf("petri: no place %s", id)
-			}
-			out = append(out, i)
-		}
-		return out, nil
-	}
-	arcs := func(run string, m map[string]int) ([]Arc, error) {
+	arcs := func(m map[string]int) ([]Arc, error) {
 		var out []Arc
-		for _, ref := range slices.Sorted(maps.Keys(m)) {
-			w := m[ref]
+		for _, id := range slices.Sorted(maps.Keys(m)) {
+			w := m[id]
 			if w < 1 || w > maxTokens {
-				return nil, fmt.Errorf("petri: arc to %s has weight %d", ref, w)
+				return nil, fmt.Errorf("petri: arc to %s has weight %d", id, w)
 			}
-			ps, err := resolve(run, ref)
+			p, err := place(id)
 			if err != nil {
 				return nil, err
 			}
-			for _, p := range ps {
-				out = append(out, Arc{Place: p, Weight: w})
-			}
+			out = append(out, Arc{Place: p, Weight: w})
 		}
 		return out, nil
 	}
 	ids := map[string]bool{}
-	addTransition := func(run string, t Transition, x float64) error {
+	for _, t := range s.Transitions {
 		if t.Variant != "" && !slices.ContainsFunc(s.Variants, func(v Variant) bool { return v.ID == t.Variant }) {
-			return fmt.Errorf("petri: transition %s belongs to no variant %q", t.ID, t.Variant)
+			return nil, fmt.Errorf("petri: transition %s belongs to no variant %q", t.ID, t.Variant)
 		}
-		id := t.ID
-		if run != "" {
-			id = run + "." + t.ID
+		if ids[t.ID] {
+			return nil, fmt.Errorf("petri: transition %s defined twice", t.ID)
 		}
-		if ids[id] {
-			return fmt.Errorf("petri: transition %s defined twice", id)
-		}
-		ids[id] = true
+		ids[t.ID] = true
 		if t.Variant != "" && t.Variant != variant {
-			return nil
+			continue
 		}
-		a := Arcs{ID: id, Op: t.Op, Package: t.Package, Doc: t.Doc, Variant: t.Variant, View: View{Run: run, Label: t.Label, X: x, Y: t.Y}}
+		a := Arcs{ID: t.ID, Op: t.Op, Package: t.Package, Doc: t.Doc, Variant: t.Variant, View: View{Label: t.Label, X: t.X, Y: t.Y}}
 		var err error
-		if a.In, err = arcs(run, t.In); err != nil {
-			return fmt.Errorf("%w, in %s", err, id)
+		if a.In, err = arcs(t.In); err != nil {
+			return nil, fmt.Errorf("%w, in %s", err, t.ID)
 		}
-		if a.Out, err = arcs(run, t.Out); err != nil {
-			return fmt.Errorf("%w, in %s", err, id)
+		if a.Out, err = arcs(t.Out); err != nil {
+			return nil, fmt.Errorf("%w, in %s", err, t.ID)
 		}
-		if a.Inhibit, err = arcs(run, t.Inhibit); err != nil {
-			return fmt.Errorf("%w, in %s", err, id)
+		if a.Inhibit, err = arcs(t.Inhibit); err != nil {
+			return nil, fmt.Errorf("%w, in %s", err, t.ID)
 		}
 		n.Transitions = append(n.Transitions, a)
-		return nil
-	}
-	for _, t := range s.Transitions {
-		if err := addTransition("", t, t.X); err != nil {
-			return nil, err
-		}
-	}
-	for _, r := range s.Runs {
-		for _, t := range s.Template.Transitions {
-			if err := addTransition(r.Name, t, r.at(t.X)); err != nil {
-				return nil, err
-			}
-		}
 	}
 	for _, inv := range s.Invariants {
-		runs := []string{""}
-		if inv.Each {
-			runs = runs[:0]
-			for _, r := range s.Runs {
-				runs = append(runs, r.Name)
-			}
+		terms, err := arcs(inv.Sum)
+		if err != nil {
+			return nil, fmt.Errorf("%w, in invariant %s", err, inv.Name)
 		}
-		for _, r := range runs {
-			terms, err := arcs(r, inv.Sum)
-			if err != nil {
-				return nil, fmt.Errorf("%w, in invariant %s", err, inv.Name)
-			}
-			name := inv.Name
-			if r != "" {
-				name = r + ": " + name
-			}
-			n.Invariants = append(n.Invariants, Sum{Name: name, Terms: terms, Equals: inv.Equals})
+		n.Invariants = append(n.Invariants, Sum{Name: inv.Name, Terms: terms, Equals: inv.Equals})
+	}
+	for _, id := range s.Stuck.Requests {
+		p, err := place(id)
+		if err != nil {
+			return nil, fmt.Errorf("%w, in stuck", err)
 		}
+		n.requests = append(n.requests, p)
 	}
 	n.except = make([]bool, len(n.Transitions))
-	for _, r := range s.Runs {
-		for _, p := range s.Stuck.Requests {
-			ps, err := resolve(r.Name, p)
-			if err != nil {
-				return nil, fmt.Errorf("%w, in stuck", err)
-			}
-			n.requests = append(n.requests, ps...)
+	for _, id := range s.Stuck.Except {
+		if !ids[id] {
+			return nil, fmt.Errorf("petri: stuck names no transition %s", id)
 		}
-		for _, id := range s.Stuck.Except {
-			i := slices.IndexFunc(n.Transitions, func(a Arcs) bool { return a.ID == r.Name+"."+id })
-			if i < 0 {
-				return nil, fmt.Errorf("petri: stuck names no transition %s.%s", r.Name, id)
-			}
+		// A transition of the other variant isn't in this net.
+		if i := slices.IndexFunc(n.Transitions, func(a Arcs) bool { return a.ID == id }); i >= 0 {
 			n.except[i] = true
 		}
 	}
 	return n, nil
-}
-
-// at is where the page draws x of the template in run r.
-func (r Run) at(x float64) float64 {
-	if r.Mirror {
-		return r.X - x
-	}
-	return r.X + x
 }
 
 // maxTokens is the most tokens a place may hold: a Marking holds a byte
@@ -454,6 +361,10 @@ type Result struct {
 	Broken     Marking
 	BrokenPath []string
 	Invariants []string
+	// Fired says, of each transition of the net, whether it can fire in
+	// a reachable marking: whether it is enabled in one the search
+	// visited.
+	Fired []bool
 }
 
 // Explore visits every marking reachable from the initial one, breadth
@@ -475,7 +386,7 @@ func (n *Net) Explore(limit int) (Result, error) {
 		slices.Reverse(p)
 		return p
 	}
-	var res Result
+	res := Result{Fired: make([]bool, len(n.Transitions))}
 	for i := 0; i < len(queue); i++ {
 		m := queue[i]
 		if broken := n.Broken(m); len(broken) > 0 {
@@ -493,6 +404,7 @@ func (n *Net) Explore(limit int) (Result, error) {
 			if !n.Enabled(m, t) {
 				continue
 			}
+			res.Fired[t] = true
 			next, err := n.Fire(m, t)
 			if err != nil {
 				return res, err
@@ -513,6 +425,38 @@ func (n *Net) Explore(limit int) (Result, error) {
 	return res, nil
 }
 
+// Dead returns the transitions of the spec that can't fire in any
+// reachable marking of a variant they belong to: one with no variant
+// belongs to every one. It explores each variant with Explore's limit.
+func (s *Spec) Dead(limit int) ([]string, error) {
+	fired := map[string]bool{}
+	for _, v := range s.Variants {
+		n, err := s.Net(v.ID)
+		if err != nil {
+			return nil, err
+		}
+		res, err := n.Explore(limit)
+		if err != nil {
+			return nil, err
+		}
+		if res.Broken != nil {
+			return nil, fmt.Errorf("petri: variant %s breaks %s", v.ID, strings.Join(res.Invariants, "; "))
+		}
+		for t, ok := range res.Fired {
+			if ok {
+				fired[n.Transitions[t].ID] = true
+			}
+		}
+	}
+	var dead []string
+	for _, t := range s.Transitions {
+		if !fired[t.ID] {
+			dead = append(dead, t.ID)
+		}
+	}
+	return dead, nil
+}
+
 // Check returns what the spec names that the repository doesn't have.
 // fsys is the repository's root: a transition's Package must be a
 // directory of Go files under poc/, and its Doc a section of
@@ -523,8 +467,7 @@ func (s *Spec) Check(fsys fs.FS) []error {
 		return []error{err}
 	}
 	var errs []error
-	ts := slices.Concat(s.Transitions, s.Template.Transitions)
-	for _, t := range ts {
+	for _, t := range s.Transitions {
 		if t.Package == "" && t.Doc == "" {
 			errs = append(errs, fmt.Errorf("transition %s names neither a package nor a section of docs/design.md", t.ID))
 		}
