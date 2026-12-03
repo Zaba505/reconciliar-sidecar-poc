@@ -164,7 +164,7 @@ A Classify that fails, for example with `HOT_KEY` or a cancelled client, leaves 
 
 - **Ingest.** A record is hashed and copied once into a block of the run. Nothing is partitioned. Each Append section takes an ingest ticket, so a stream's records keep their order.
 - **Spill.** When a reservation doesn't fit, the pool spills the largest run: every one of its blocks is merged by its sorted entries into one new file, `runs/<id>/<seq>.run`, in sequential writes of the 1 MiB write buffer. Ingest streams of that run wait while it is written. A run is a few large sorted files, about one per budget of data, whatever its keys.
-- **Seal.** A run that spilled writes what it still holds as its last file, so a sealed run holds only its files' fence tables (about 2 KiB each) in memory. If a Classify couldn't read all the files with one worker and read buffers of 16 KiB, Seal merges neighbouring files first, unless the pool has no memory for the merge, in which case the Classify reads more files. A run that never spilled stays in memory, sorted, and is joined from there.
+- **Seal.** A run that spilled writes what it still holds as its last file, so a sealed run holds only its files' fence tables (about 2 KiB each) in memory. If a Classify couldn't read all the files with one worker and read buffers of 16 KiB, Seal merges neighbouring files first, unless the pool has no memory for the merge, in which case the Classify reads more files ([Compacting run files at Seal](#compacting-run-files-at-seal)). A run that never spilled stays in memory, sorted, and is joined from there.
 - **Planning.** The hash's top byte is its fence: 256 equal ranges, which every file records the offsets of. A Classify cuts the fences into tasks of about equal bytes, eight per worker, and gives each worker one read buffer per file, as large as the budget allows. It runs fewer workers rather than shrink buffers below 32 KiB, or let their largest Matches take more than three quarters of the budget. The plan depends only on the data, so the batches do too.
 - **Merging.** A worker merges its task's segment of every file and block with a loser tree, in (hash, key, side, ingest) order, so each key's left records come before its right ones, each side in ingest order. It holds a key's left records until its first right record, or the next key, shows whether they are a `Match` or `left_only` results. A right record with no left ones before it is `right_only` at once. Nothing is loaded: each byte of a file is read once, sequentially.
 - **Hot keys.** A `Match` is held in its worker's arena, a list of chunks that never move, so it needs its size once. A `Match` larger than `VENN_MAX_MATCH_BYTES` fails the Classify with `HOT_KEY`, naming the key and its per-side counts. A key on one side only needs no `Match`: once its held records reach the limit, the worker scans the rest of the key without keeping it, finds no right record, emits what it held, goes back, and streams the rest as one-sided results, however many.
@@ -441,12 +441,153 @@ The join's read memory is files × workers × read buffer, and the number of fil
 budget ≥ sqrt(0.3 MiB × workers × data)
 ```
 
-That is about 110 MiB for 10 GiB with 4 workers. Below it, read buffers shrink first, then the join gives up workers, then Seal merges files. It slows down instead of failing. Measured here, 10 GiB at 128 MiB joined 92 files with 4 workers and read buffers of 176 KiB, at full speed. Measured on the evaluation's prototype, which this code follows: 10 GiB at 32 MiB (403 files, one worker, 67.5 s join) and 4 GiB at 16 MiB (326 files, one worker, 53.4 s join).
+That is about 110 MiB for 10 GiB with 4 workers. Below it, read buffers shrink first, then the join gives up workers, then Seal merges files ([Compacting run files at Seal](#compacting-run-files-at-seal)). It slows down instead of failing. Measured here, 10 GiB at 128 MiB joined 92 files with 4 workers and read buffers of 176 KiB, at full speed. Measured on the evaluation's prototype, which this code follows: 10 GiB at 32 MiB (403 files, one worker, 67.5 s join) and 4 GiB at 16 MiB (326 files, one worker, 53.4 s join).
 
 - **Raise three things together:** the container's memory limit, the budget (by default 70% of that limit) and `GOMEMLIMIT` (about 90% of it). Raising the budget without `GOMEMLIMIT` gets the container OOM-killed. Raising the container limit alone does nothing unless the budget follows it, which it does by default.
 - **Several runs share the pool.** Eight runs in a 128 MiB pool leave each about 16 MiB, which is the regime where the join slows.
 - **Files are few and large,** so network volumes see sequential writes of the 1 MiB buffer and one file per spill, about 92 for 10 GiB at a 128 MiB budget. See [SPILL_STORAGE_RESEARCH.md](SPILL_STORAGE_RESEARCH.md) for the storage classes they suit.
 - **Below about 128 KiB** the fence tables of many small spills, and the read buffers of a Classify, leave too little of the budget, and runs fail with `MEMORY_EXHAUSTED`.
+
+## Compacting run files at Seal
+
+A Classify of a `sort_merge` run that spilled reads every one of its files at once. When there are too many for that, SealRun first merges neighbouring files into larger ones, so that there are fewer: the intermediate pass of an external sort ([v1 §8.3](PROPOSAL.md#83-run-files)). The code is `join.Compact`, in `internal/join/compact.go`.
+
+It runs only in `sort_merge`, only at SealRun, and only for a run that spilled (`sortmerge.Store.seal`): after the last spill, before any Classify. A run that never spilled has no files, and a Classify never compacts. A `hash` run that falls back, at a spill during Ingest or at Seal, becomes a `sort_merge` run, and is compacted like any other, with `sort_merge`'s default settings. Only a run sealed as `hash` keeps its files as they are.
+
+```mermaid
+flowchart LR
+  Ingest["Ingest<br/>each spill writes<br/>one sorted file"] --> Spilled
+  subgraph SealRun["SealRun"]
+    direction TB
+    Spilled{"Did the run<br/>spill?"} -- yes --> Last["The last spill:<br/>what the run still holds"]
+    Last --> Algo{"A sort_merge run,<br/>named or fallen back to?"}
+    Algo -- yes --> Compact["Compact:<br/>merge neighbouring files<br/>until few enough are left"]
+  end
+  Spilled -- "no: it stays in memory,<br/>with no files to merge" --> Classify
+  Algo -- "no: a run sealed as hash<br/>keeps its files" --> Classify
+  Compact --> Classify["Classify, as often as you like:<br/>reads every file at once,<br/>and merges nothing"]
+```
+
+### Why the number of files matters
+
+A Classify reads every file at once, through one read buffer per file per worker ([Planning the tasks](#planning-the-tasks)). Its read memory is:
+
+```
+files × workers × read buffer  ≤  the read budget
+
+the read budget: what the pool has free, less an allowance per worker and an eighth of the budget,
+                 but never less than a quarter of the budget, or more than half
+```
+
+The number of files grows with how far the data outgrows the budget, about one file per budget of data: about 90 files at 80 times the budget ([Memory and spilling](#memory-and-spilling)). As files pile up, a Classify gives up speed in a fixed order, and Compact is the step that keeps it from reaching the last one:
+
+```mermaid
+flowchart TB
+  A["Few files:<br/>every worker wanted,<br/>read buffers of up to 256 KiB"] -- "more files" --> B["Read buffers shrink,<br/>down to 32 KiB"]
+  B -- "more files" --> C["Workers are given up,<br/>down to one"]
+  C -- "more files than one worker<br/>can read with 16 KiB buffers" --> D["Seal merges files: Compact,<br/>until one worker can"]
+  D -- "the pool has no memory<br/>for a merge: it is skipped" --> E["The one worker's buffers<br/>shrink below 16 KiB,<br/>down to 4 KiB, or a block"]
+  E -- "not even that" --> F(["MEMORY_EXHAUSTED"])
+```
+
+The first three steps are the Classify's own, planned each time it runs. Compact is the only one done once, at Seal, and paid for in IO: it reads and writes again every byte it merges.
+
+Most runs never get that far. Under a budget of 128 MiB at the default settings, with nothing else in the pool, one worker reads 4096 files with 16 KiB buffers, so Compact merges nothing below that many.
+
+### How far it merges
+
+Each pass of the loop works out how many files one worker could read at once, `most`, from the read budget of one worker, as a Classify would, with read buffers of 16 KiB, or of a block if that is larger (`mergeReadBuf`, `mergeBuffer`). A block is that of a [compressed spill](SPILL_COMPRESSION.md): it can't be read in less. `most` is at least 2.
+
+- **By default** Compact stops once at most `most` files are left: a Classify could then read them all with one worker and buffers of 16 KiB, or a block.
+- **With [`max_join_files`](operations.md#sort_merges-max_join_files) set,** it stops at that many files, if that is fewer. The Classify then gets more workers, or larger buffers. A setting above `most` changes nothing: Compact always merges at least as far as the default.
+
+### Which files it merges
+
+Each pass merges one window of *adjacent* files, the window whose files hold the fewest bytes, the first of them on a tie. The window, `fan` files, is only as wide as it needs to be to bring the count to the target, `files − target + 1`, and no wider than one merge can read at once, `most`. A merge reads each file of its window through a buffer of up to the read budget over `fan`.
+
+The files must be adjacent because a run's files are in ingest order, and the join relies on it: a file's ord is its place in the run, and it breaks the tie between records of the same key and side ([The merge, by example](#the-merge-by-example)). The merged file takes the place of the files it holds, so the files stay in ingest order. The loop then starts again with the new list of files, and the read budget as it is then.
+
+### One pass of the loop
+
+Each pass works everything out again from the files and the pool as they are, so a pass needs nothing from the one before it:
+
+```mermaid
+flowchart TB
+  Start(["The run's files, in ingest order"]) --> Most["read budget: one worker's, from what the pool has free now<br/>most = read budget ÷ max(16 KiB, a block), at least 2"]
+  Most --> Target["target = most,<br/>or max_join_files if it is set and lower"]
+  Target --> Done{"files ≤ target?"}
+  Done -- yes --> End(["SealRun goes on:<br/>a Classify reads these files"])
+  Done -- no --> Fan["fan = min(files − target + 1, most)"]
+  Fan --> Win["The window: the fan adjacent files<br/>with the fewest bytes, the first on a tie"]
+  Win --> Mem{"Can the pool give the merge<br/>a read buffer per file<br/>and its write buffer?"}
+  Mem -- "no: ErrExhausted" --> Skip(["The merge is skipped. SealRun succeeds,<br/>and a Classify reads more files"])
+  Mem -- yes --> Merge["Merge the window into one new file"]
+  Merge --> Written{"Written?"}
+  Written -- "no: out of disk, say" --> Fail(["SealRun fails. The merges<br/>made so far stay"])
+  Written -- yes --> Replace["The new file takes the window's place,<br/>then the window's files are removed"]
+  Replace --> Most
+```
+
+### When memory or disk runs short
+
+- **A merge the pool can't reserve memory for is skipped,** and so are any after it. Seal still succeeds, the "run sealed" record says `venn.merges_skipped`, and the Classify reads more files than it would have, with smaller buffers or fewer workers. Compacting only makes the join faster, so it never fails Seal for want of memory.
+- **A Seal that fails partway,** out of disk say, leaves the files merged as far as it got. Each merge replaces its files only once the merged file is written, so every file is either the old one or a whole merged one. The run stays `OPEN` with every record, and a SealRun retried once there is room goes on from there. A merge needs disk for the merged file beside the files it replaces, so `max_join_files` of 1 needs room for a second copy of the run ([`max_join_files`](operations.md#sort_merges-max_join_files)).
+
+### A worked example
+
+Here is a run of ten files, under a budget of 256 KiB, with `VENN_OUTPUT_BATCH_BYTES` of 16 KiB and `VENN_MAX_MATCH_BYTES` of 64 KiB, which a budget that small needs. The default batch of 1 MiB wouldn't fit it. It shared the pool with other runs, so its spills vary in size, and the last, small, file is the one Seal wrote. The files are uncompressed, the default.
+
+The read budget of one worker is 64 KiB, its floor of a quarter of the budget. A worker's allowance is 168 KiB at these settings: twice 64 KiB for its largest `Match`, and 40 KiB for its batch, twice 16 KiB and an 8 KiB arena chunk. With that and an eighth of the budget, 32 KiB, taken, at most 56 KiB of the 256 KiB is left, less than the floor. So `most` is 64 KiB ÷ 16 KiB = 4. Sizes are in KiB, and the line under a row is the window merged into the file below it.
+
+**`max_join_files` of 0, the default:** the target is `most`, 4.
+
+```
+          0     1     2     3     4     5     6     7     8     9
+Seal    [ 60] [ 58] [ 12] [  9] [ 14] [ 11] [ 55] [ 61] [ 20] [  6]
+                    └────── 46 KiB ───────┘
+pass 1  [ 60] [ 58] [ 46] [ 55] [ 61] [ 20] [  6]
+                          └────── 142 KiB ──────┘
+pass 2  [ 60] [ 58] [ 46] [142]
+```
+
+| Pass | Files | `fan` | Each window's KiB, from file 0 | Merged |
+|---|---|---|---|---|
+| 1 | 10 | min(10 − 4 + 1, 4) = 4 | 139, 93, **46**, 89, 141, 147, 142 | files 2 to 5, into 46 KiB |
+| 2 | 7 | min(7 − 4 + 1, 4) = 4 | 219, 220, 182, **142** | files 3 to 6, into 142 KiB |
+| | 4 | | 4 ≤ 4: done | |
+
+Pass 2 merges two of the run's largest files, 55 and 61 KiB, because the window must be adjacent: the small files left, 20 and 6 KiB, sit beside them at the end. Two merges wrote 188 KiB. A Classify reads the 4 files with one worker and 16 KiB buffers, where the 10 files would have had 4 KiB ones.
+
+**`max_join_files` of 2:** the target is min(4, 2) = 2. The first two passes are the same, since `most` caps their `fan` at 4, and a third merges three of the four files left.
+
+```
+          0     1     2     3     4     5     6     7     8     9
+Seal    [ 60] [ 58] [ 12] [  9] [ 14] [ 11] [ 55] [ 61] [ 20] [  6]
+                    └────── 46 KiB ───────┘
+pass 1  [ 60] [ 58] [ 46] [ 55] [ 61] [ 20] [  6]
+                          └────── 142 KiB ──────┘
+pass 2  [ 60] [ 58] [ 46] [142]
+        └─── 164 KiB ───┘
+pass 3  [164] [142]
+```
+
+| Pass | Files | `fan` | Each window's KiB, from file 0 | Merged |
+|---|---|---|---|---|
+| 1 | 10 | min(10 − 2 + 1, 4) = 4 | 139, 93, **46**, 89, 141, 147, 142 | files 2 to 5, into 46 KiB |
+| 2 | 7 | min(7 − 2 + 1, 4) = 4 | 219, 220, 182, **142** | files 3 to 6, into 142 KiB |
+| 3 | 4 | min(4 − 2 + 1, 4) = 3 | **164**, 246 | files 0 to 2, into 164 KiB |
+| | 2 | | 2 ≤ 2: done | |
+
+Three merges wrote 352 KiB, and a Classify reads the 2 files with one worker and 32 KiB buffers. It still runs one worker: under this budget a worker's largest `Match` leaves room for no more.
+
+`TestCompact_the_worked_example_in_design_md`, in `internal/join`, runs this example and fails if `Compact` would choose differently: every number above is checked there.
+
+### How to see it
+
+- **The "run sealed" log record:** `venn.merges`, the files the merges wrote; `venn.merge_bytes`, their bytes; and `venn.merges_skipped`, true when a merge was left undone for want of memory.
+- **`venn.sort_merge.seal.merges`,** a counter of each merge Seal considers, by `venn.outcome`: `merged` or `skipped` ([Metrics](operations.md#metrics)).
+- **The SealReport's diagnostics:** `sort_merge.seal_merges` and `sort_merge.seal_merges_skipped` ([`sort_merge`'s diagnostics](operations.md#sort_merges-diagnostics)).
+- **`venn.disk.io` with `venn.phase` of `seal`:** compaction reads and writes again every byte it merges, so a Seal that compacted shows the merged bytes read and written once more ([Disk and IO](operations.md#disk-and-io)).
 
 ## Sorted runs and the conditions for adoption
 
