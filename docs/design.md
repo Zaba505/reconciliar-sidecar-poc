@@ -92,6 +92,8 @@ An algorithm must:
 
 ## Lifecycle of a run
 
+This diagram follows one run down one path. To see what it can't show, such as two runs sharing the pool, the workers and the single sender under backpressure, DeleteRun cancelling a Classify, and why a reservation that doesn't fit fails instead of waiting, open [the sidecar as a Petri net](petri-net.html) in a browser and step through it. `poc/internal/petri` checks the same net's invariants over every marking it can reach, in CI.
+
 ```mermaid
 sequenceDiagram
   autonumber

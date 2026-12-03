@@ -1,0 +1,779 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The sidecar as a Petri net</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1f2328; --muted: #656d76; --line: #d0d7de; --panel: #f6f8fa;
+    --arc: #8c959f; --place: #ffffff; --token: #1f2328;
+    --on: #1a7f37; --on-fill: #2da44e; --off: #d0d7de; --hot: #0969da; --bad: #cf222e; --warn: #9a6700;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117; --fg: #e6edf3; --muted: #8d96a0; --line: #30363d; --panel: #161b22;
+      --arc: #6e7681; --place: #0d1117; --token: #e6edf3;
+      --on: #3fb950; --on-fill: #2ea043; --off: #30363d; --hot: #4493f8; --bad: #f85149; --warn: #d29922;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: var(--fg); background: var(--bg); }
+  header { padding: 16px 20px 8px; max-width: 1100px; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  h2 { font-size: 15px; margin: 0 0 6px; }
+  p { margin: 0 0 8px; }
+  a { color: var(--hot); }
+  code { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  #controls { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 8px 20px; background: var(--panel); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  #controls fieldset { border: 0; margin: 0; padding: 0; display: flex; gap: 10px; align-items: center; }
+  #controls legend { float: left; margin-right: 6px; font-weight: 600; }
+  button { font: inherit; padding: 3px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #layout { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 0; }
+  #board-wrap { overflow: auto; border-right: 1px solid var(--line); }
+  svg#board { display: block; width: 100%; height: auto; min-width: 900px; }
+  aside { padding: 12px 14px; font-size: 13px; }
+  aside section { margin-bottom: 16px; }
+  #invariants li, #legend li { list-style: none; margin: 2px 0; }
+  #invariants, #legend ul { padding: 0; margin: 0; }
+  .ok { color: var(--on); } .broken { color: var(--bad); font-weight: 600; }
+  #trace { max-height: 260px; overflow: auto; margin: 0; padding-left: 0; list-style: none; font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; border: 1px solid var(--line); border-radius: 6px; }
+  #trace li { padding: 1px 6px; cursor: pointer; }
+  #trace li:hover { background: var(--panel); }
+  #trace li.current { background: var(--hot); color: #fff; }
+  #search-out { white-space: pre-wrap; }
+  #error { display: none; padding: 8px 20px; background: var(--bad); color: #fff; }
+  .place circle.body { fill: var(--place); stroke: var(--fg); stroke-width: 1.5; }
+  .place.request circle.body { stroke-dasharray: 3 2; }
+  .place.shared circle.body { stroke-width: 3; }
+  .place text, .trans text, .note { fill: var(--fg); font-size: 9px; text-anchor: middle; pointer-events: none; }
+  .note { fill: var(--muted); font-size: 12px; font-weight: 600; text-anchor: start; }
+  .note.run { font-size: 18px; fill: var(--fg); }
+  .token { fill: var(--token); }
+  .count { font-size: 12px; font-weight: 600; }
+  .trans rect { fill: var(--off); stroke: var(--muted); stroke-width: 1; cursor: default; }
+  .trans.enabled rect { fill: var(--on-fill); stroke: var(--on); cursor: pointer; }
+  .trans.variant rect { stroke-dasharray: 2 2; stroke-width: 1.5; }
+  .trans.blocked rect { stroke: var(--bad); stroke-width: 2; }
+  .arc { stroke: var(--arc); stroke-width: 1; fill: none; opacity: .35; }
+  .arc.inhibit { stroke-dasharray: 4 2; }
+  .arc.hot { stroke: var(--hot); opacity: 1; stroke-width: 2; }
+  .far { display: none; }
+  .far.hot { display: inline; }
+  .weight { fill: var(--muted); font-size: 9px; }
+  .weight.hot { fill: var(--hot); font-weight: 700; }
+  .mover { fill: var(--hot); }
+  #tip { position: fixed; z-index: 3; display: none; max-width: 340px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--fg); font-size: 12px; box-shadow: 0 4px 12px rgba(0,0,0,.15); pointer-events: none; }
+  #tip .stop { color: var(--bad); }
+  #legend svg { vertical-align: middle; }
+</style>
+</head>
+<body>
+<div id="error" role="alert"></div>
+<header>
+  <h1>The sidecar as a Petri net</h1>
+  <p>Two runs, <strong>A</strong> and <strong>B</strong>, built from one template, share one memory pool of four block-sized tokens. Each run goes from CreateRun to DeleteRun as in <a href="design.md#run-states">Run states</a>: it ingests two batches, spills when a reservation doesn't fit, seals, and runs Classify, whose two workers hand their batches to a single sender under the client's flow control. The <a href="design.md#lifecycle-of-a-run">sequence diagram</a> follows one run down one path; this net shows how the runs, the pool and the workers interact.</p>
+  <p>Click a green transition to fire it. Hover over any transition to see what it stands for and, if it can't fire, which place stops it. <strong>Explore</strong> visits every reachable marking, checks the invariants in each, and replays the shortest path to a stuck one, if there is one: a marking where a request is under way and nothing but DeleteRun can fire. <code>poc/internal/petri</code> runs the same search in CI.</p>
+</header>
+<div id="controls">
+  <fieldset id="variants"><legend>Reservations</legend></fieldset>
+  <span>
+    <button id="step" type="button" title="Fire a random enabled transition">Step</button>
+    <button id="play" type="button">Play</button>
+    <label>speed <input id="speed" type="range" min="1" max="20" value="4"> <span id="speed-out"></span></label>
+  </span>
+  <span>
+    <button id="undo" type="button">Undo</button>
+    <button id="reset" type="button">Reset</button>
+  </span>
+  <button id="explore" type="button">Explore</button>
+  <span id="status"></span>
+</div>
+<div id="layout">
+  <div id="board-wrap"><svg id="board" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The Petri net"></svg></div>
+  <aside>
+    <section>
+      <h2>Invariants</h2>
+      <ul id="invariants"></ul>
+    </section>
+    <section>
+      <h2>Search</h2>
+      <div id="search-out">Not run yet.</div>
+      <button id="replay" type="button" hidden>Replay the path</button>
+    </section>
+    <section>
+      <h2>Trace</h2>
+      <p>Click a step to rewind to it.</p>
+      <ol id="trace"></ol>
+    </section>
+    <section id="legend">
+      <h2>Legend</h2>
+      <ul>
+        <li><svg width="26" height="26"><circle cx="13" cy="13" r="10" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="13" cy="13" r="3" fill="currentColor"/></svg> a place, holding one token</li>
+        <li><svg width="26" height="26"><circle cx="13" cy="13" r="10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 2"/></svg> a place a request under way holds</li>
+        <li><svg width="26" height="26"><circle cx="13" cy="13" r="10" fill="none" stroke="currentColor" stroke-width="3"/></svg> the pool, shared by both runs</li>
+        <li><svg width="26" height="26"><rect x="9" y="2" width="8" height="22" fill="var(--on-fill)" stroke="var(--on)"/></svg> a transition that can fire; click it</li>
+        <li><svg width="26" height="26"><rect x="9" y="2" width="8" height="22" fill="var(--off)" stroke="var(--muted)"/></svg> a transition that can't</li>
+        <li><svg width="26" height="26"><rect x="9" y="2" width="8" height="22" fill="var(--off)" stroke="var(--muted)" stroke-dasharray="2 2" stroke-width="1.5"/></svg> a transition of this variant only</li>
+        <li><svg width="44" height="14"><line x1="2" y1="7" x2="36" y2="7" stroke="currentColor"/><path d="M36,3 L42,7 L36,11 z" fill="currentColor"/></svg> an arc: firing takes a token from the place it starts at and puts one on the place it ends at. A number is its weight.</li>
+        <li><svg width="44" height="14"><path d="M8,3 L2,7 L8,11 z" fill="currentColor"/><line x1="8" y1="7" x2="36" y2="7" stroke="currentColor"/><path d="M36,3 L42,7 L36,11 z" fill="currentColor"/></svg> a test arc: firing takes the tokens and puts them back, so the place must hold them</li>
+        <li><svg width="44" height="14"><line x1="2" y1="7" x2="34" y2="7" stroke="currentColor" stroke-dasharray="4 2"/><circle cx="38" cy="7" r="4" fill="none" stroke="currentColor"/></svg> an inhibitor arc: the transition fires only while the place holds fewer tokens than its weight, 1 unless a number says otherwise</li>
+        <li>An arc to the other run's place shows only while you hover over its transition.</li>
+      </ul>
+    </section>
+  </aside>
+</div>
+<div id="tip" role="tooltip"></div>
+<script type="application/json" id="net">
+{
+  "title": "The sidecar as a Petri net",
+  "variants": [
+    {"id": "fail", "label": "Reservations fail", "about": "As the sidecar's do: a reservation that doesn't fit, even after spilling, fails with MEMORY_EXHAUSTED."},
+    {"id": "wait", "label": "Reservations wait", "about": "A reservation that doesn't fit, even after spilling, waits for memory instead."}
+  ],
+  "runs": [
+    {"name": "A", "x": 0, "mirror": false},
+    {"name": "B", "x": 1560, "mirror": true}
+  ],
+  "places": [
+    {"id": "pool", "label": "memory pool", "tokens": 4, "x": 780, "y": 460, "about": "The free part of the budget, VENN_MEMORY_LIMIT_BYTES, in block-sized tokens."}
+  ],
+  "transitions": [],
+  "template": {
+    "labels": [
+      {"text": "Ingest", "x": 200, "y": 20},
+      {"text": "Classify", "x": -40, "y": 370},
+      {"text": "Workers and the sender", "x": 200, "y": 800},
+      {"text": "Cancelled by DeleteRun", "x": 200, "y": 1110}
+    ],
+    "places": [
+      {"id": "new", "label": "not created", "tokens": 1, "x": 60, "y": 40, "about": "The run doesn't exist yet."},
+      {"id": "open", "label": "OPEN", "tokens": 0, "x": 60, "y": 160, "about": "The run is OPEN: it takes Ingest streams."},
+      {"id": "failed", "label": "FAILED", "tokens": 0, "x": 320, "y": 360, "about": "The run is FAILED: a stream that had batches accepted failed. It can only be deleted."},
+      {"id": "todo", "label": "batches to send", "tokens": 2, "x": 420, "y": 160, "about": "The batches the client has yet to send."},
+      {"id": "stream_new", "label": "stream, nothing accepted", "tokens": 0, "x": 320, "y": 110, "about": "An Ingest stream is open and no batch of it has been accepted."},
+      {"id": "stream_acc", "label": "stream, batches accepted", "tokens": 0, "x": 320, "y": 230, "about": "An Ingest stream is open and has had batches accepted: if it fails now, the run fails."},
+      {"id": "mem", "label": "blocks in memory", "tokens": 0, "x": 600, "y": 170, "about": "The run's blocks in memory: a token is a block reserved from the pool."},
+      {"id": "files", "label": "run files", "tokens": 0, "x": 600, "y": 330, "about": "The run's files on disk. A token is a file."},
+      {"id": "sealed", "label": "SEALED", "tokens": 0, "x": 60, "y": 280, "about": "The run is SEALED: read-only, and Classify can run."},
+      {"id": "cl_arena", "label": "reserving arenas", "tokens": 0, "x": 60, "y": 400, "about": "The Classify is reserving its workers' arenas, before it pins the run."},
+      {"id": "clmem", "label": "Classify's memory", "tokens": 0, "x": 600, "y": 700, "about": "What the Classify has reserved from the pool: arenas, read buffers, loser trees."},
+      {"id": "cl_pin", "label": "pinning", "tokens": 0, "x": 60, "y": 520, "about": "The Classify pins the run, so that its blocks can't be spilled from under it."},
+      {"id": "pinned", "label": "blocks pinned", "tokens": 0, "x": 460, "y": 580, "about": "The blocks of a pinned run: still reserved, but the pool can't spill them."},
+      {"id": "cl_read", "label": "reserving read buffers", "tokens": 0, "x": 60, "y": 640, "about": "The Classify is reserving a read buffer per file per worker."},
+      {"id": "cl_merge", "label": "reserving loser trees", "tokens": 0, "x": 60, "y": 760, "about": "The Classify is reserving its workers' loser trees and cursors."},
+      {"id": "cl_run", "label": "running", "tokens": 0, "x": 60, "y": 880, "about": "The Classify's workers merge its tasks and send their batches."},
+      {"id": "cl_end", "label": "ending", "tokens": 0, "x": 60, "y": 1000, "about": "The Classify releases what it reserved and unpins the run."},
+      {"id": "tasks", "label": "tasks", "tokens": 0, "x": 200, "y": 900, "about": "The plan's tasks no worker has taken yet."},
+      {"id": "workers", "label": "worker slots", "tokens": 2, "x": 280, "y": 830, "about": "VENN_JOIN_PARALLELISM worker slots."},
+      {"id": "merging", "label": "merging", "tokens": 0, "x": 360, "y": 900, "about": "A worker merging its task with its loser tree."},
+      {"id": "handoff", "label": "waiting for its send", "tokens": 0, "x": 520, "y": 900, "about": "A worker waiting for the sender to send its batch."},
+      {"id": "sender_free", "label": "sender free", "tokens": 1, "x": 520, "y": 990, "about": "The Classify's single sender, free: gRPC allows one send at a time per stream."},
+      {"id": "window", "label": "flow-control window", "tokens": 1, "x": 680, "y": 990, "about": "The client's flow-control window: how many batches gRPC lets the sender put on the wire before the client reads."},
+      {"id": "sending", "label": "sending", "tokens": 0, "x": 600, "y": 830, "about": "The sender is sending one worker's batch."},
+      {"id": "done", "label": "tasks done", "tokens": 0, "x": 200, "y": 990, "about": "Tasks whose batch has been sent."},
+      {"id": "unread", "label": "sent, unread", "tokens": 0, "x": 680, "y": 1070, "about": "Batches the client hasn't read yet."},
+      {"id": "deleting", "label": "deleting", "tokens": 0, "x": 150, "y": 1230, "about": "DeleteRun is under way: the run's streams are cancelled, its blocks freed and its directory removed."},
+      {"id": "deleted", "label": "deleted", "tokens": 0, "x": 60, "y": 1350, "about": "The run is gone."},
+      {"id": "doomed", "label": "deleted under a Classify", "tokens": 0, "x": 260, "y": 1060, "about": "DeleteRun came during a Classify: once the Classify has ended, the run is deleted."},
+      {"id": "cl_abort", "label": "cancelled", "tokens": 0, "x": 150, "y": 1100, "about": "DeleteRun cancelled the Classify: its workers stop."}
+    ],
+    "transitions": [
+      {"id": "create", "label": "CreateRun", "x": 60, "y": 100, "op": "CreateRun", "in": {"new": 1}, "out": {"open": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "CreateRun: the run manager creates the run, OPEN."},
+      {"id": "open_stream", "label": "open a stream", "x": 220, "y": 110, "op": "Ingest", "in": {"open": 1, "todo": 1}, "out": {"open": 1, "todo": 1, "stream_new": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1}, "package": "internal/run", "doc": "lifecycle-of-a-run", "about": "The client opens an Ingest stream. One at a time per run, here."},
+      {"id": "batch_first", "label": "first batch", "x": 500, "y": 110, "op": "Ingest", "in": {"open": 1, "stream_new": 1, "todo": 1, "pool": 1}, "out": {"open": 1, "stream_acc": 1, "mem": 1}, "inhibit": {}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "The stream's first batch reserves a block from the pool and is copied into it."},
+      {"id": "batch", "label": "next batch", "x": 500, "y": 230, "op": "Ingest", "in": {"open": 1, "stream_acc": 1, "todo": 1, "pool": 1}, "out": {"open": 1, "stream_acc": 1, "mem": 1}, "inhibit": {}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "A later batch of the stream reserves a block from the pool and is copied into it."},
+      {"id": "commit", "label": "close stream", "x": 220, "y": 230, "op": "Ingest", "in": {"open": 1, "stream_acc": 1}, "out": {"open": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The client closes the stream, which commits its batches. The run stays OPEN."},
+      {"id": "exhaust_first", "label": "MEMORY_EXHAUSTED", "x": 420, "y": 50, "op": "Ingest", "in": {"open": 1, "stream_new": 1, "todo": 1}, "out": {"open": 1, "todo": 1}, "inhibit": {"pool": 1, "*.mem": 1}, "package": "internal/mem", "doc": "memory-and-spilling", "about": "The first batch's block doesn't fit, even after spilling: the stream fails with MEMORY_EXHAUSTED. Nothing was accepted, so the run stays OPEN.", "variant": "fail"},
+      {"id": "exhaust_batch", "label": "MEMORY_EXHAUSTED", "x": 320, "y": 300, "op": "Ingest", "in": {"stream_acc": 1, "open": 1, "todo": 1}, "out": {"failed": 1, "todo": 1}, "inhibit": {"pool": 1, "*.mem": 1}, "package": "internal/run", "doc": "run-states", "about": "A later batch's block doesn't fit, even after spilling: the stream fails with MEMORY_EXHAUSTED after batches were accepted, so the run is FAILED.", "variant": "fail"},
+      {"id": "spill_1", "label": "spill", "x": 680, "y": 220, "op": "pool", "in": {"mem": 1}, "out": {"files": 1, "pool": 1}, "inhibit": {"pool": 1, "mem": 2}, "package": "internal/mem", "doc": "memory-and-spilling", "about": "A reservation didn't fit, so the goroutine asking spills this run: its one block is written to a file and its token goes back to the pool. Which run spills is a free choice here."},
+      {"id": "spill_2", "label": "spill", "x": 680, "y": 290, "op": "pool", "in": {"mem": 2}, "out": {"files": 1, "pool": 2}, "inhibit": {"pool": 1, "mem": 3}, "package": "internal/mem", "doc": "memory-and-spilling", "about": "A reservation didn't fit, so the goroutine asking spills this run: its two blocks are written to one file and their tokens go back to the pool. Which run spills is a free choice here."},
+      {"id": "seal_mem", "label": "SealRun", "x": 0, "y": 220, "op": "SealRun", "in": {"open": 1}, "out": {"sealed": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1, "todo": 1, "files": 1}, "package": "internal/run", "doc": "run-states", "about": "SealRun of a run that never spilled: its blocks stay in memory. Only while no stream is open."},
+      {"id": "seal_files", "label": "SealRun", "x": 60, "y": 220, "op": "SealRun", "in": {"open": 1, "files": 1}, "out": {"sealed": 1, "files": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1, "todo": 1, "mem": 1}, "package": "internal/run", "doc": "run-states", "about": "SealRun of a run that spilled and holds nothing in memory. Only while no stream is open."},
+      {"id": "seal_write", "label": "SealRun", "x": 120, "y": 220, "op": "SealRun", "in": {"open": 1, "files": 1, "mem": 1}, "out": {"sealed": 1, "files": 2, "pool": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1, "todo": 1, "mem": 2}, "package": "internal/run", "doc": "how-the-join-works", "about": "SealRun of a run that spilled: it writes what it still holds as its last file, and its block goes back to the pool. Only while no stream is open."},
+      {"id": "classify", "label": "Classify", "x": 60, "y": 340, "op": "Classify", "in": {"sealed": 1}, "out": {"cl_arena": 1}, "inhibit": {}, "package": "internal/run", "doc": "lifecycle-of-a-run", "about": "The client calls Classify. One at a time per run."},
+      {"id": "reserve_arena", "label": "reserve arenas", "x": 60, "y": 460, "op": "Classify", "in": {"cl_arena": 1, "pool": 1}, "out": {"cl_pin": 1, "clmem": 1}, "inhibit": {}, "package": "internal/join", "doc": "memory-and-spilling", "about": "The workers' arenas are reserved before the run is pinned, so if they don't fit next to the run's blocks, the reservation can spill the run itself."},
+      {"id": "exhaust_arena", "label": "MEMORY_EXHAUSTED", "x": 260, "y": 420, "op": "Classify", "in": {"cl_arena": 1}, "out": {"cl_end": 1}, "inhibit": {"pool": 1, "*.mem": 1}, "package": "internal/mem", "doc": "run-states", "about": "The arenas don't fit, even after spilling: the Classify fails with MEMORY_EXHAUSTED, releases what it held, and the run stays SEALED.", "variant": "fail"},
+      {"id": "pin_mem", "label": "pin", "x": 150, "y": 580, "op": "Classify", "in": {"cl_pin": 1, "mem": 2}, "out": {"cl_merge": 1, "pinned": 2}, "inhibit": {}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "The run is still in memory: pinning it keeps its blocks there. It has no files, so no read buffers."},
+      {"id": "pin_files", "label": "pin", "x": 60, "y": 580, "op": "Classify", "in": {"cl_pin": 1}, "out": {"cl_read": 1}, "inhibit": {"mem": 1}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "The run is in files: pinning it holds nothing in memory, and its workers need read buffers."},
+      {"id": "reserve_read", "label": "reserve read buffers", "x": 60, "y": 700, "op": "Classify", "in": {"cl_read": 1, "pool": 1}, "out": {"cl_merge": 1, "clmem": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-join-works", "about": "The workers' read buffers, one per file each."},
+      {"id": "exhaust_read", "label": "MEMORY_EXHAUSTED", "x": 260, "y": 640, "op": "Classify", "in": {"cl_read": 1}, "out": {"cl_end": 1}, "inhibit": {"pool": 1, "*.mem": 1}, "package": "internal/mem", "doc": "run-states", "about": "The read buffers don't fit, even after spilling: the Classify fails with MEMORY_EXHAUSTED, releases what it held, and the run stays SEALED.", "variant": "fail"},
+      {"id": "reserve_merge", "label": "reserve loser trees", "x": 60, "y": 820, "op": "Classify", "in": {"cl_merge": 1, "pool": 1}, "out": {"cl_run": 1, "clmem": 1, "tasks": 2}, "inhibit": {}, "package": "internal/join", "doc": "how-a-classify-runs-step-by-step", "about": "The loser trees and cursors, the last reservation. Then the plan's tasks are handed out."},
+      {"id": "exhaust_merge", "label": "MEMORY_EXHAUSTED", "x": 260, "y": 760, "op": "Classify", "in": {"cl_merge": 1}, "out": {"cl_end": 1}, "inhibit": {"pool": 1, "*.mem": 1}, "package": "internal/mem", "doc": "run-states", "about": "The loser trees don't fit, even after spilling: the Classify fails with MEMORY_EXHAUSTED, releases what it held, and the run stays SEALED.", "variant": "fail"},
+      {"id": "finish", "label": "stream ends OK", "x": 60, "y": 940, "op": "Classify", "in": {"cl_run": 1, "done": 2}, "out": {"cl_end": 1}, "inhibit": {"unread": 1}, "package": "internal/join", "doc": "lifecycle-of-a-run", "about": "Every task is done and the client has read every batch: the stream ends OK."},
+      {"id": "release", "label": "release", "x": 500, "y": 640, "op": "Classify", "in": {"cl_end": 1, "clmem": 1}, "out": {"cl_end": 1, "pool": 1}, "inhibit": {}, "package": "internal/join", "doc": "memory-and-spilling", "about": "The Classify gives a reservation back to the pool."},
+      {"id": "unpin", "label": "unpin", "x": 380, "y": 520, "op": "Classify", "in": {"cl_end": 1, "pinned": 2}, "out": {"cl_end": 1, "mem": 2}, "inhibit": {}, "package": "internal/buffer", "doc": "memory-and-spilling", "about": "The run is unpinned: its blocks can be spilled again."},
+      {"id": "ended", "label": "Classify ended", "x": -30, "y": 640, "op": "Classify", "in": {"cl_end": 1}, "out": {"sealed": 1}, "inhibit": {"clmem": 1, "pinned": 1, "doomed": 1}, "package": "internal/run", "doc": "run-states", "about": "The Classify has ended, OK or not, and the run is SEALED: Classify can run again."},
+      {"id": "take", "label": "take a task", "x": 280, "y": 900, "op": "Classify", "in": {"cl_run": 1, "tasks": 1, "workers": 1}, "out": {"cl_run": 1, "merging": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "A free worker takes the next task in plan order."},
+      {"id": "merged", "label": "batch full", "x": 440, "y": 900, "op": "Classify", "in": {"merging": 1}, "out": {"handoff": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The worker's batch is ready: it hands it to the sender, and waits for its send before reusing its memory."},
+      {"id": "send", "label": "send", "x": 600, "y": 900, "op": "Classify", "in": {"handoff": 1, "sender_free": 1, "window": 1}, "out": {"sending": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The single sender takes a worker's batch. It needs the client's flow-control window to be open."},
+      {"id": "sent", "label": "sent", "x": 440, "y": 830, "op": "Classify", "in": {"sending": 1}, "out": {"sender_free": 1, "workers": 1, "done": 1, "unread": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The send returns: the worker reuses its batch's memory and is free for the next task."},
+      {"id": "read", "label": "client reads", "x": 600, "y": 1070, "op": "client", "in": {"unread": 1}, "out": {"window": 1}, "inhibit": {}, "doc": "how-the-join-works", "about": "The client reads a batch, which opens its flow-control window again."},
+      {"id": "delete_open", "label": "DeleteRun", "x": 150, "y": 160, "op": "DeleteRun", "in": {"open": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun: it cancels the run's streams, frees its blocks and removes its directory."},
+      {"id": "delete_sealed", "label": "DeleteRun", "x": 150, "y": 280, "op": "DeleteRun", "in": {"sealed": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun: it cancels the run's streams, frees its blocks and removes its directory."},
+      {"id": "delete_failed", "label": "DeleteRun", "x": 420, "y": 360, "op": "DeleteRun", "in": {"failed": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun: it cancels the run's streams, frees its blocks and removes its directory."},
+      {"id": "delete_cl_arena", "label": "DeleteRun", "x": 150, "y": 400, "op": "DeleteRun", "in": {"cl_arena": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a Classify that hasn't started its workers: the Classify is cancelled, and ends, releasing what it reserved. Then the run is deleted."},
+      {"id": "delete_cl_pin", "label": "DeleteRun", "x": 150, "y": 500, "op": "DeleteRun", "in": {"cl_pin": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a Classify that hasn't started its workers: the Classify is cancelled, and ends, releasing what it reserved. Then the run is deleted."},
+      {"id": "delete_cl_read", "label": "DeleteRun", "x": 150, "y": 650, "op": "DeleteRun", "in": {"cl_read": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a Classify that hasn't started its workers: the Classify is cancelled, and ends, releasing what it reserved. Then the run is deleted."},
+      {"id": "delete_cl_merge", "label": "DeleteRun", "x": 150, "y": 760, "op": "DeleteRun", "in": {"cl_merge": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a Classify that hasn't started its workers: the Classify is cancelled, and ends, releasing what it reserved. Then the run is deleted."},
+      {"id": "delete_cl_run", "label": "DeleteRun", "x": 150, "y": 880, "op": "DeleteRun", "in": {"cl_run": 1}, "out": {"cl_abort": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun during a running Classify: the Classify is cancelled, its workers stop, and it ends, releasing what it reserved. Then the run is deleted."},
+      {"id": "delete_cl_end", "label": "DeleteRun", "x": 150, "y": 1010, "op": "DeleteRun", "in": {"cl_end": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {"doomed": 1}, "package": "internal/run", "doc": "run-states", "about": "DeleteRun while the Classify is ending: once it has ended, the run is deleted."},
+      {"id": "stop_tasks", "label": "stop", "x": 240, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "tasks": 1}, "out": {"cl_abort": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "No further task starts."},
+      {"id": "stop_merging", "label": "stop", "x": 300, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "merging": 1}, "out": {"cl_abort": 1, "workers": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "A worker merging sees the cancellation and stops."},
+      {"id": "stop_handoff", "label": "stop", "x": 360, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "handoff": 1}, "out": {"cl_abort": 1, "workers": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "A worker waiting for its send stops."},
+      {"id": "stop_sending", "label": "stop", "x": 420, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "sending": 1}, "out": {"cl_abort": 1, "workers": 1, "sender_free": 1, "window": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The send in flight fails, and never reaches the client."},
+      {"id": "stop_done", "label": "stop", "x": 480, "y": 1150, "op": "DeleteRun", "in": {"cl_abort": 1, "done": 1}, "out": {"cl_abort": 1}, "inhibit": {}, "package": "internal/join", "doc": "how-the-workers-run-at-once", "about": "The finished tasks are dropped."},
+      {"id": "aborted", "label": "Classify cancelled", "x": 60, "y": 1100, "op": "DeleteRun", "in": {"cl_abort": 1}, "out": {"cl_end": 1, "doomed": 1}, "inhibit": {"tasks": 1, "merging": 1, "handoff": 1, "sending": 1, "done": 1}, "package": "internal/run", "doc": "run-states", "about": "Every worker has stopped: the Classify ends, releasing what it reserved."},
+      {"id": "ended_deleted", "label": "Classify ended", "x": 60, "y": 1170, "op": "DeleteRun", "in": {"cl_end": 1, "doomed": 1}, "out": {"deleting": 1}, "inhibit": {"clmem": 1, "pinned": 1}, "package": "internal/run", "doc": "run-states", "about": "The cancelled Classify has ended and released its memory: the run is deleted."},
+      {"id": "drop_stream_new", "label": "cancel", "x": 240, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1, "stream_new": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The stream is cancelled."},
+      {"id": "drop_stream_acc", "label": "cancel", "x": 300, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1, "stream_acc": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The stream is cancelled."},
+      {"id": "drop_mem", "label": "free", "x": 360, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1, "mem": 1}, "out": {"deleting": 1, "pool": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The run's blocks are freed."},
+      {"id": "drop_files", "label": "free", "x": 420, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1, "files": 1}, "out": {"deleting": 1}, "inhibit": {}, "package": "internal/run", "doc": "run-states", "about": "The run's files are removed with its directory."},
+      {"id": "gone", "label": "run gone", "x": 60, "y": 1290, "op": "DeleteRun", "in": {"deleting": 1}, "out": {"deleted": 1}, "inhibit": {"stream_new": 1, "stream_acc": 1, "mem": 1, "files": 1, "unread": 1}, "package": "internal/run", "doc": "run-states", "about": "Once its blocks are freed and its directory removed, the run is gone. The client reads what it was sent first."}
+    ]
+  },
+  "invariants": [
+    {"name": "budget", "about": "pool + every place holding memory = the budget", "sum": {"pool": 1, "*.mem": 1, "*.pinned": 1, "*.clmem": 1}, "equals": 4},
+    {"name": "one send at a time", "each": true, "about": "sender_free + sending = 1", "sum": {"sender_free": 1, "sending": 1}, "equals": 1},
+    {"name": "one state", "each": true, "about": "the run is in exactly one state", "sum": {"new": 1, "open": 1, "sealed": 1, "failed": 1, "cl_arena": 1, "cl_pin": 1, "cl_read": 1, "cl_merge": 1, "cl_run": 1, "cl_abort": 1, "cl_end": 1, "deleting": 1, "deleted": 1}, "equals": 1},
+    {"name": "worker slots", "each": true, "about": "every worker is free, merging, waiting or sending", "sum": {"workers": 1, "merging": 1, "handoff": 1, "sending": 1}, "equals": 2},
+    {"name": "flow control", "each": true, "about": "window + sending + unread = the window's size", "sum": {"window": 1, "sending": 1, "unread": 1}, "equals": 1}
+  ],
+  "stuck": {
+    "about": "A request is under way and nothing but DeleteRun can fire.",
+    "requests": ["stream_new", "stream_acc", "cl_arena", "cl_pin", "cl_read", "cl_merge", "cl_run", "cl_abort", "cl_end"],
+    "except": ["delete_open", "delete_sealed", "delete_failed", "delete_cl_arena", "delete_cl_pin", "delete_cl_read", "delete_cl_merge", "delete_cl_run", "delete_cl_end"]
+  },
+  "expect": {"fail": {"markings": 17830, "stuck": 0, "shortest": 0}, "wait": {"markings": 17301, "stuck": 7, "shortest": 19}}
+}
+</script>
+<script>
+"use strict";
+
+// ---- The net: expanded from the spec exactly as poc/internal/petri does.
+
+function expand(spec, variant) {
+  const places = [], index = new Map(), shared = new Set();
+  const add = (p, id, run, x, y) => {
+    if (index.has(id)) throw new Error("place " + id + " defined twice");
+    index.set(id, places.length);
+    places.push({ id, run, label: p.label, about: p.about, tokens: p.tokens, x, y });
+  };
+  const at = (run, x) => run.mirror ? run.x - x : run.x + x;
+  for (const p of spec.places) { shared.add(p.id); add(p, p.id, null, p.x, p.y); }
+  for (const r of spec.runs) for (const p of spec.template.places) add(p, r.name + "." + p.id, r.name, at(r, p.x), p.y);
+  const resolve = (run, ref) => {
+    let ids;
+    if (ref.startsWith("*.")) ids = spec.runs.map(r => r.name + "." + ref.slice(2));
+    else if (shared.has(ref) || !run) ids = [ref];
+    else ids = [run + "." + ref];
+    return ids.map(id => {
+      if (!index.has(id)) throw new Error("no place " + id);
+      return index.get(id);
+    });
+  };
+  const arcs = (run, m) => {
+    const out = [];
+    for (const ref of Object.keys(m || {}).sort()) for (const p of resolve(run, ref)) out.push([p, m[ref]]);
+    return out;
+  };
+  const transitions = [];
+  const addT = (t, run, x, y) => {
+    if (t.variant && t.variant !== variant) return;
+    transitions.push({
+      id: run ? run + "." + t.id : t.id, run, label: t.label, about: t.about, op: t.op,
+      package: t.package, doc: t.doc, variant: t.variant, x, y,
+      in: arcs(run, t.in), out: arcs(run, t.out), inhibit: arcs(run, t.inhibit),
+    });
+  };
+  for (const t of spec.transitions) addT(t, null, t.x, t.y);
+  for (const r of spec.runs) for (const t of spec.template.transitions) addT(t, r.name, at(r, t.x), t.y);
+  const invariants = [];
+  for (const inv of spec.invariants) {
+    for (const r of inv.each ? spec.runs.map(r => r.name) : [null]) {
+      invariants.push({ name: r ? r + ": " + inv.name : inv.name, about: inv.about, terms: arcs(r, inv.sum), equals: inv.equals });
+    }
+  }
+  const requests = [], except = new Set();
+  for (const r of spec.runs) {
+    for (const p of spec.stuck.requests) requests.push(...resolve(r.name, p));
+    for (const id of spec.stuck.except) {
+      const i = transitions.findIndex(t => t.id === r.name + "." + id);
+      if (i < 0) throw new Error("stuck names no transition " + r.name + "." + id);
+      except.add(i);
+    }
+  }
+  const labels = [];
+  for (const r of spec.runs) for (const l of spec.template.labels || []) labels.push({ text: l.text, x: at(r, l.x), y: l.y, mirror: r.mirror });
+  const initial = Uint8Array.from(places, p => p.tokens);
+  return { places, transitions, invariants, requests, except, initial, labels, requestSet: new Set(requests) };
+}
+
+function enabled(net, m, t) {
+  const tr = net.transitions[t];
+  for (const [p, w] of tr.in) if (m[p] < w) return false;
+  for (const [p, w] of tr.inhibit) if (m[p] >= w) return false;
+  return true;
+}
+
+function fire(net, m, t) {
+  const next = m.slice();
+  const tr = net.transitions[t];
+  for (const [p, w] of tr.in) next[p] -= w;
+  for (const [p, w] of tr.out) {
+    if (next[p] + w > 255) throw new Error("firing " + tr.id + " overflows " + net.places[p].id);
+    next[p] += w;
+  }
+  return next;
+}
+
+// What stops t firing in m, in words.
+function blockers(net, m, t) {
+  const tr = net.transitions[t], out = [];
+  for (const [p, w] of tr.in) if (m[p] < w) out.push(net.places[p].id + " holds " + m[p] + ", and it takes " + w);
+  for (const [p, w] of tr.inhibit) if (m[p] >= w) out.push(net.places[p].id + " holds " + m[p] + ", and it fires only below " + w);
+  return out;
+}
+
+function sums(net, m) {
+  return net.invariants.map(inv => {
+    let sum = 0;
+    for (const [p, w] of inv.terms) sum += w * m[p];
+    return { inv, sum, ok: sum === inv.equals };
+  });
+}
+
+function stuck(net, m) {
+  if (!net.requests.some(p => m[p] > 0)) return false;
+  for (let t = 0; t < net.transitions.length; t++) if (!net.except.has(t) && enabled(net, m, t)) return false;
+  return true;
+}
+
+// Every marking reachable from the initial one, breadth first, as
+// poc/internal/petri's Explore: it stops at the first that breaks an
+// invariant.
+function explore(net) {
+  const start = performance.now();
+  const key = m => String.fromCharCode.apply(null, m);
+  const seen = new Map([[key(net.initial), 0]]);
+  const queue = [net.initial], parent = [-1], via = [-1];
+  let nstuck = 0, first = -1, broken = -1;
+  const path = i => {
+    const p = [];
+    for (; parent[i] >= 0; i = parent[i]) p.push(via[i]);
+    return p.reverse();
+  };
+  for (let i = 0; i < queue.length; i++) {
+    const m = queue[i];
+    if (sums(net, m).some(s => !s.ok)) { broken = i; break; }
+    if (stuck(net, m)) { nstuck++; if (first < 0) first = i; }
+    for (let t = 0; t < net.transitions.length; t++) {
+      if (!enabled(net, m, t)) continue;
+      const next = fire(net, m, t), k = key(next);
+      if (seen.has(k)) continue;
+      seen.set(k, queue.length);
+      queue.push(next); parent.push(i); via.push(t);
+    }
+  }
+  return {
+    markings: queue.length, stuck: nstuck,
+    path: first < 0 ? null : path(first), stuckMarking: first < 0 ? null : queue[first],
+    broken: broken < 0 ? null : { marking: queue[broken], path: path(broken) },
+    ms: performance.now() - start,
+  };
+}
+
+// ---- The page.
+
+function main() {
+  const SPEC = JSON.parse(document.getElementById("net").textContent);
+  const SVG = "http://www.w3.org/2000/svg";
+  const $ = id => document.getElementById(id);
+  const svg = $("board"), tip = $("tip");
+  const PR = 15, TW = 8, TH = 26;
+
+  let variant = SPEC.variants[0].id;
+  let net, history, names, cursor, timer = null, replaying = null, anim = null, hovered = -1;
+  let placeEls, transEls, arcEls;
+
+  const el = (name, attrs, parent) => {
+    const e = document.createElementNS(SVG, name);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(e);
+    return e;
+  };
+
+  function draw() {
+    svg.textContent = "";
+    const defs = el("defs", {}, svg);
+    const marker = (id, d, cls) => {
+      const mk = el("marker", { id, viewBox: "0 0 10 10", refX: 10, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" }, defs);
+      el("path", { d, class: cls }, mk);
+    };
+    marker("head", "M0,0 L10,5 L0,10 z", "head");
+    marker("head-hot", "M0,0 L10,5 L0,10 z", "head-hot");
+    const style = el("style", {}, defs);
+    style.textContent = ".head{fill:var(--arc)} .head-hot{fill:var(--hot)}";
+    const xs = net.places.map(p => p.x).concat(net.transitions.map(t => t.x));
+    const ys = net.places.map(p => p.y).concat(net.transitions.map(t => t.y));
+    const minX = Math.min(...xs) - 60, maxX = Math.max(...xs) + 60, minY = Math.min(...ys) - 60, maxY = Math.max(...ys) + 50;
+    svg.setAttribute("viewBox", [minX, minY, maxX - minX, maxY - minY].join(" "));
+    for (const r of SPEC.runs) {
+      const n = el("text", { x: r.mirror ? r.x - 20 : r.x + 20, y: minY + 30, class: "note run" }, svg);
+      n.textContent = "Run " + r.name;
+      if (r.mirror) n.style.textAnchor = "end";
+    }
+    for (const l of net.labels) {
+      const n = el("text", { x: l.x, y: l.y, class: "note" }, svg);
+      n.textContent = l.text;
+      if (l.mirror) n.style.textAnchor = "end";
+    }
+    const arcLayer = el("g", {}, svg), moverLayer = el("g", {}, svg), nodeLayer = el("g", {}, svg);
+    arcEls = net.transitions.map(() => []);
+    // An arc from (x1,y1) to (x2,y2), cut at the edges of the shapes.
+    const edge = (from, to, fromPlace) => {
+      const dx = to.x - from.x, dy = to.y - from.y, len = Math.hypot(dx, dy) || 1;
+      const cut = shape => shape === "place" ? PR : Math.min(Math.abs(TW / 2 / (dx / len || 1e-9)), Math.abs(TH / 2 / (dy / len || 1e-9)));
+      const a = cut(fromPlace ? "place" : "trans"), b = cut(fromPlace ? "trans" : "place");
+      return { x1: from.x + dx / len * a, y1: from.y + dy / len * a, x2: to.x - dx / len * b, y2: to.y - dy / len * b };
+    };
+    net.transitions.forEach((tr, t) => {
+      const ins = new Map(tr.in), outs = new Map(tr.out);
+      const line = (p, kind, w) => {
+        const pl = net.places[p];
+        const toTrans = kind !== "out";
+        const g = edge(toTrans ? pl : tr, toTrans ? tr : pl, toTrans);
+        // An arc to the other run's place is drawn only while its
+        // transition is hovered: it would cross the whole net.
+        const far = tr.run && pl.run && tr.run !== pl.run ? " far" : "";
+        const attrs = { x1: g.x1, y1: g.y1, x2: g.x2, y2: g.y2, class: "arc" + (kind === "inhibit" ? " inhibit" : "") + far };
+        const ln = el("line", attrs, arcLayer);
+        const parts = [ln];
+        if (kind === "inhibit") {
+          const len = Math.hypot(g.x2 - g.x1, g.y2 - g.y1) || 1;
+          const c = el("circle", { cx: g.x2 - (g.x2 - g.x1) / len * 4, cy: g.y2 - (g.y2 - g.y1) / len * 4, r: 4, class: "arc inhibit" + far }, arcLayer);
+          ln.setAttribute("x2", g.x2 - (g.x2 - g.x1) / len * 8); ln.setAttribute("y2", g.y2 - (g.y2 - g.y1) / len * 8);
+          parts.push(c);
+        } else {
+          ln.setAttribute("marker-end", "url(#head)");
+          if (kind === "test") ln.setAttribute("marker-start", "url(#head)");
+        }
+        if (w > 1) {
+          const tx = el("text", { x: (g.x1 + g.x2) / 2 + 4, y: (g.y1 + g.y2) / 2 - 3, class: "weight" + far }, arcLayer);
+          tx.textContent = w;
+          parts.push(tx);
+        }
+        arcEls[t].push(parts);
+      };
+      for (const [p, w] of tr.in) {
+        if (outs.get(p) === w) line(p, "test", w);
+        else line(p, "in", w);
+      }
+      for (const [p, w] of tr.out) if (ins.get(p) !== w) line(p, "out", w);
+      for (const [p, w] of tr.inhibit) line(p, "inhibit", w);
+    });
+    placeEls = net.places.map((p, i) => {
+      const g = el("g", { class: "place" + (net.requestSet.has(i) ? " request" : "") + (p.run ? "" : " shared"), transform: `translate(${p.x},${p.y})` }, nodeLayer);
+      el("circle", { r: PR, class: "body" }, g);
+      const tokens = el("g", {}, g);
+      const label = el("text", { y: PR + 11 }, g);
+      label.textContent = p.label;
+      g.addEventListener("mouseenter", ev => showTip(ev, placeTip(i)));
+      g.addEventListener("mousemove", moveTip);
+      g.addEventListener("mouseleave", hideTip);
+      return { g, tokens };
+    });
+    transEls = net.transitions.map((tr, t) => {
+      const g = el("g", { class: "trans" + (tr.variant ? " variant" : ""), transform: `translate(${tr.x},${tr.y})` }, nodeLayer);
+      el("rect", { x: -TW / 2, y: -TH / 2, width: TW, height: TH, rx: 1 }, g);
+      const label = el("text", { y: -TH / 2 - 3 }, g);
+      label.textContent = tr.label;
+      g.addEventListener("click", () => { if (!replaying) { stop(); act(t); } });
+      g.addEventListener("mouseenter", ev => { hovered = t; hot(t, true); showTip(ev, transTip(t)); });
+      g.addEventListener("mousemove", moveTip);
+      g.addEventListener("mouseleave", () => { hovered = -1; hot(t, false); hideTip(); });
+      return g;
+    });
+    net.moverLayer = moverLayer;
+  }
+
+  function hot(t, on) {
+    for (const parts of arcEls[t]) for (const e of parts) e.classList.toggle("hot", on);
+    for (const parts of arcEls[t]) {
+      const ln = parts[0];
+      if (ln.getAttribute("marker-end")) ln.setAttribute("marker-end", on ? "url(#head-hot)" : "url(#head)");
+      if (ln.getAttribute("marker-start")) ln.setAttribute("marker-start", on ? "url(#head-hot)" : "url(#head)");
+    }
+  }
+
+  const marking = () => history[cursor];
+
+  function renderTokens(m) {
+    net.places.forEach((p, i) => {
+      const box = placeEls[i].tokens;
+      box.textContent = "";
+      const n = m[i];
+      if (n === 0) return;
+      if (n <= 5) {
+        const spots = [[[0, 0]], [[-5, 0], [5, 0]], [[-5, 4], [5, 4], [0, -5]], [[-5, -5], [5, -5], [-5, 5], [5, 5]], [[-6, -6], [6, -6], [0, 0], [-6, 6], [6, 6]]][n - 1];
+        for (const [x, y] of spots) el("circle", { cx: x, cy: y, r: 3.2, class: "token" }, box);
+      } else {
+        const tx = el("text", { y: 4, class: "count" }, box);
+        tx.textContent = n;
+      }
+    });
+  }
+
+  function render() {
+    const m = marking();
+    renderTokens(m);
+    net.transitions.forEach((tr, t) => {
+      const on = enabled(net, m, t);
+      transEls[t].classList.toggle("enabled", on);
+    });
+    const list = $("invariants");
+    list.textContent = "";
+    for (const s of sums(net, m)) {
+      const li = document.createElement("li");
+      li.className = s.ok ? "ok" : "broken";
+      li.textContent = (s.ok ? "holds: " : "BROKEN: ") + s.inv.name + " (" + s.inv.about + "): " + s.sum + (s.ok ? "" : ", want " + s.inv.equals);
+      list.appendChild(li);
+    }
+    const trace = $("trace");
+    trace.textContent = "";
+    const item = (k, text) => {
+      const li = document.createElement("li");
+      li.textContent = text;
+      if (k === cursor) li.className = "current";
+      li.addEventListener("click", () => { if (!replaying) { stop(); cancelAnim(); cursor = k; history.length = k + 1; names.length = k; render(); } });
+      trace.appendChild(li);
+    };
+    item(0, "0  start");
+    names.forEach((name, k) => item(k + 1, (k + 1) + "  " + name));
+    const cur = trace.querySelector(".current");
+    if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "nearest" });
+    const any = net.transitions.some((_, t) => enabled(net, m, t));
+    let status = stuck(net, m) ? "Stuck: a request is under way and nothing but DeleteRun can fire." : any ? "" : "Nothing can fire.";
+    $("status").textContent = status;
+    $("undo").disabled = cursor === 0 || !!replaying;
+    $("step").disabled = !any || !!replaying;
+    if (hovered >= 0) tip.innerHTML = transTip(hovered);
+  }
+
+  // act fires t and animates its tokens along its arcs.
+  function act(t) {
+    const before = marking();
+    const after = fire(net, before, t);
+    history.length = cursor + 1;
+    names.length = cursor;
+    history.push(after);
+    names.push(net.transitions[t].id);
+    cursor++;
+    render();
+    animate(t, before, after);
+  }
+
+  function cancelAnim() {
+    if (anim) { cancelAnimationFrame(anim.frame); anim = null; }
+    if (net && net.moverLayer) net.moverLayer.textContent = "";
+  }
+
+  function animate(t, before, after) {
+    cancelAnim();
+    const tr = net.transitions[t];
+    const dur = Math.min(500, 800 / speed());
+    if (dur < 60) return;
+    const outs = new Map(tr.out), ins = new Map(tr.in);
+    // Tokens taken (not just tested) travel to the transition, then new
+    // ones travel to its output places.
+    const legs = [];
+    for (const [p, w] of tr.in) if (outs.get(p) !== w) legs.push({ from: net.places[p], to: tr, phase: 0 });
+    for (const [p, w] of tr.out) if (ins.get(p) !== w) legs.push({ from: tr, to: net.places[p], phase: 1 });
+    if (!legs.length) return;
+    const mid = before.slice();
+    for (const [p, w] of tr.in) if (outs.get(p) !== w) mid[p] -= w;
+    renderTokens(mid);
+    const dots = legs.map(l => el("circle", { r: 4, class: "mover", cx: l.from.x, cy: l.from.y }, net.moverLayer));
+    const start = performance.now();
+    const step = now => {
+      const k = (now - start) / dur;
+      if (k >= 1) { cancelAnim(); renderTokens(marking()); return; }
+      legs.forEach((l, i) => {
+        const local = Math.max(0, Math.min(1, k * 2 - l.phase));
+        const on = l.phase === 0 ? k < 0.5 : k >= 0.5;
+        dots[i].setAttribute("visibility", on ? "visible" : "hidden");
+        dots[i].setAttribute("cx", l.from.x + (l.to.x - l.from.x) * local);
+        dots[i].setAttribute("cy", l.from.y + (l.to.y - l.from.y) * local);
+      });
+      anim.frame = requestAnimationFrame(step);
+    };
+    anim = { frame: requestAnimationFrame(step) };
+  }
+
+  const speed = () => Number($("speed").value);
+
+  function stepRandom() {
+    const m = marking();
+    const on = [];
+    for (let t = 0; t < net.transitions.length; t++) if (enabled(net, m, t)) on.push(t);
+    if (!on.length) { stop(); return; }
+    act(on[Math.floor(Math.random() * on.length)]);
+  }
+
+  function play() {
+    stop();
+    $("play").textContent = "Pause";
+    timer = setInterval(() => {
+      if (replaying) {
+        if (replaying.i >= replaying.path.length) { replaying = null; stop(); render(); return; }
+        act(replaying.path[replaying.i++]);
+        if (replaying.i >= replaying.path.length) { replaying = null; stop(); render(); }
+      } else stepRandom();
+    }, 1000 / speed());
+  }
+
+  function stop() {
+    if (timer) clearInterval(timer);
+    timer = null;
+    $("play").textContent = "Play";
+  }
+
+  function reset() {
+    stop(); cancelAnim();
+    replaying = null;
+    history = [net.initial]; names = []; cursor = 0;
+    render();
+  }
+
+  function setVariant(v) {
+    variant = v;
+    net = expand(SPEC, variant);
+    hovered = -1;
+    hideTip();
+    draw();
+    $("search-out").textContent = "Not run yet.";
+    $("replay").hidden = true;
+    reset();
+  }
+
+  let found = null;
+  function search() {
+    stop(); cancelAnim(); replaying = null;
+    const r = explore(net);
+    const want = (SPEC.expect || {})[variant];
+    const lines = [];
+    lines.push(r.markings + " reachable markings, explored in " + Math.round(r.ms) + " ms.");
+    if (want) lines.push(want.markings === r.markings ? "The Go check counts the same." : "The Go check counts " + want.markings + ": the net and the page disagree.");
+    if (r.broken) {
+      lines.push("An invariant breaks after " + r.broken.path.length + " firings: " + sums(net, r.broken.marking).filter(s => !s.ok).map(s => s.inv.name).join(", ") + ".");
+    } else {
+      lines.push("Every invariant holds in every one.");
+    }
+    if (r.path) {
+      lines.push(r.stuck + " of them are stuck. The shortest path to one takes " + r.path.length + " firings; replaying it.");
+      lines.push("At its end: " + describe(r.stuckMarking));
+    } else if (!r.broken) {
+      lines.push("None is stuck: a request under way can always go on, or fail.");
+    }
+    $("search-out").textContent = lines.join("\n");
+    found = r.path || (r.broken && r.broken.path);
+    $("replay").hidden = !found;
+    if (found) replay();
+  }
+
+  // describe says, of a stuck marking, what each request is waiting for.
+  function describe(m) {
+    const out = [];
+    for (const p of net.requests) {
+      if (!m[p]) continue;
+      const place = net.places[p];
+      // The transitions that would take the request on, and what stops them.
+      const why = [];
+      net.transitions.forEach((tr, t) => {
+        if (net.except.has(t) || !tr.in.some(([q]) => q === p)) return;
+        why.push(tr.id + " (" + blockers(net, m, t).join("; ") + ")");
+      });
+      out.push(place.id + " (" + place.label + ") waits: " + why.join(", or ") + ".");
+    }
+    return out.join(" ");
+  }
+
+  function replay() {
+    if (!found) return;
+    reset();
+    replaying = { path: found, i: 0 };
+    play();
+  }
+
+  // ---- Tooltips.
+
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  function transTip(t) {
+    const tr = net.transitions[t], m = marking();
+    let h = "<strong>" + esc(tr.id) + "</strong>: " + esc(tr.label) + "<br>" + esc(tr.about);
+    const refs = [];
+    if (tr.package) refs.push("<code>poc/" + esc(tr.package) + "</code>");
+    if (tr.doc) refs.push("design.md, <em>#" + esc(tr.doc) + "</em>");
+    if (refs.length) h += "<br>Stands for " + refs.join(" and ") + ".";
+    if (tr.variant) h += "<br>Only when reservations " + esc(tr.variant) + ".";
+    const why = blockers(net, m, t);
+    h += why.length ? "<br><span class=\"stop\">Can't fire: " + why.map(esc).join("; ") + ".</span>" : "<br>Can fire: click it.";
+    return h;
+  }
+  function placeTip(i) {
+    const p = net.places[i];
+    return "<strong>" + esc(p.id) + "</strong>: " + esc(p.about) + "<br>Holds " + marking()[i] + ".";
+  }
+  function showTip(ev, html) { tip.innerHTML = html; tip.style.display = "block"; moveTip(ev); }
+  function moveTip(ev) {
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    tip.style.left = Math.min(ev.clientX + 14, window.innerWidth - w - 8) + "px";
+    tip.style.top = Math.min(ev.clientY + 14, window.innerHeight - h - 8) + "px";
+  }
+  function hideTip() { tip.style.display = "none"; }
+
+  // ---- Controls.
+
+  for (const v of SPEC.variants) {
+    const label = document.createElement("label");
+    label.title = v.about;
+    const input = document.createElement("input");
+    input.type = "radio"; input.name = "variant"; input.value = v.id; input.checked = v.id === variant;
+    input.addEventListener("change", () => setVariant(v.id));
+    label.append(input, " " + v.label);
+    $("variants").appendChild(label);
+  }
+  $("step").addEventListener("click", () => { stop(); stepRandom(); });
+  $("play").addEventListener("click", () => { if (timer) stop(); else play(); });
+  $("undo").addEventListener("click", () => {
+    if (cursor === 0 || replaying) return;
+    stop(); cancelAnim();
+    cursor--; history.length = cursor + 1; names.length = cursor;
+    render();
+  });
+  $("reset").addEventListener("click", reset);
+  $("explore").addEventListener("click", search);
+  $("replay").addEventListener("click", replay);
+  const showSpeed = () => { $("speed-out").textContent = speed() + " a second"; };
+  $("speed").addEventListener("input", () => { showSpeed(); if (timer) play(); });
+  showSpeed();
+  setVariant(variant);
+
+  // For tests: the page's state, and its search.
+  window.petri = {
+    expand, enabled, fire, explore, stuck, sums, SPEC,
+    get net() { return net; }, get marking() { return marking(); }, get trace() { return names.slice(); },
+    setVariant, act, undo: () => $("undo").click(), rewind: k => $("trace").children[k].click(), reset,
+  };
+}
+
+window.addEventListener("error", ev => {
+  const e = document.getElementById("error");
+  e.style.display = "block";
+  e.textContent = "Error: " + ev.message;
+});
+main();
+</script>
+</body>
+</html>
