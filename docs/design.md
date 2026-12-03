@@ -452,7 +452,7 @@ That is about 110 MiB for 10 GiB with 4 workers. Below it, read buffers shrink f
 
 A Classify of a `sort_merge` run that spilled reads every one of its files at once. When there are too many for that, SealRun first merges neighbouring files into larger ones, so that there are fewer: the intermediate pass of an external sort ([v1 §8.3](PROPOSAL.md#83-run-files)). The code is `join.Compact`, in `internal/join/compact.go`.
 
-It runs only in `sort_merge`, only at SealRun, and only for a run that spilled (`sortmerge.Store.seal`): after the last spill, before any Classify. A run that never spilled has no files, and a Classify never compacts. A `hash` run that falls back at Seal becomes a `sort_merge` run, and is compacted like any other, with `sort_merge`'s default settings.
+It runs only in `sort_merge`, only at SealRun, and only for a run that spilled (`sortmerge.Store.seal`): after the last spill, before any Classify. A run that never spilled has no files, and a Classify never compacts. A `hash` run that falls back, at a spill during Ingest or at Seal, becomes a `sort_merge` run, and is compacted like any other, with `sort_merge`'s default settings. Only a run sealed as `hash` keeps its files as they are.
 
 ```mermaid
 flowchart LR
@@ -464,7 +464,7 @@ flowchart LR
     Algo -- yes --> Compact["Compact:<br/>merge neighbouring files<br/>until few enough are left"]
   end
   Spilled -- "no: it stays in memory,<br/>with no files to merge" --> Classify
-  Algo -- "no: a hash run<br/>keeps its files" --> Classify
+  Algo -- "no: a run sealed as hash<br/>keeps its files" --> Classify
   Compact --> Classify["Classify, as often as you like:<br/>reads every file at once,<br/>and merges nothing"]
 ```
 
@@ -537,7 +537,7 @@ flowchart TB
 
 Here is a run of ten files, under a budget of 256 KiB, with `VENN_OUTPUT_BATCH_BYTES` of 16 KiB and `VENN_MAX_MATCH_BYTES` of 64 KiB, which a budget that small needs. The default batch of 1 MiB wouldn't fit it. It shared the pool with other runs, so its spills vary in size, and the last, small, file is the one Seal wrote. The files are uncompressed, the default.
 
-The read budget of one worker is 64 KiB, its floor of a quarter of the budget: a worker's allowance, twice 64 KiB for its largest `Match` and twice 16 KiB for its batch, and an eighth of the budget leave less than that. So `most` is 64 KiB ÷ 16 KiB = 4. Sizes are in KiB, and the line under a row is the window merged into the file below it.
+The read budget of one worker is 64 KiB, its floor of a quarter of the budget. A worker's allowance is 168 KiB at these settings: twice 64 KiB for its largest `Match`, and 40 KiB for its batch, twice 16 KiB and an 8 KiB arena chunk. With that and an eighth of the budget, 32 KiB, taken, at most 56 KiB of the 256 KiB is left, less than the floor. So `most` is 64 KiB ÷ 16 KiB = 4. Sizes are in KiB, and the line under a row is the window merged into the file below it.
 
 **`max_join_files` of 0, the default:** the target is `most`, 4.
 

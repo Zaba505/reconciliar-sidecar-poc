@@ -23,6 +23,9 @@ const (
 	// budget, its floor, since the allowance for a worker's largest Match
 	// and batch leaves less.
 	exampleReadBudget = 64 << 10
+	// exampleAllowance is a worker's allowance at the example's settings:
+	// twice its largest Match, and its batch's emitter.
+	exampleAllowance = 168 << 10
 	// exampleMost is the most files one merge reads, and the most Compact
 	// leaves: the read budget over 16 KiB buffers.
 	exampleMost = 4
@@ -168,6 +171,9 @@ func TestCompact_the_worked_example_in_design_md(t *testing.T) {
 		e := exampleRun(t)
 		opts := exampleOptions(e, 0)
 		budget := readBudget(e.pool, 1, MaxMatch(e.pool.Limit(), opts), opts.OutputBatchBytes)
+		if a := workerBytes(MaxMatch(e.pool.Limit(), opts), opts.OutputBatchBytes); a != exampleAllowance {
+			t.Errorf("a worker's allowance %d bytes, want the example's %d", a, exampleAllowance)
+		}
 		if budget != exampleReadBudget {
 			t.Errorf("read budget of one worker %d bytes, want the example's %d", budget, exampleReadBudget)
 		}
