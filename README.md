@@ -6,7 +6,7 @@ The sidecar accepts two sides of records over the `venn.v1` gRPC API (defined in
 
 It has two join algorithms, and the client names one, with its settings, in every `CreateRun` ([proposal v2](docs/proposal/v2/README.md)). Both hold to one fixed memory budget, and both return the same results:
 
-- **`sort_merge`**, sorted runs and a streaming merge. When the data is larger than the budget it spills sorted runs to disk, and the join merges them as they stream by. Its setting, `max_join_files`, is how far Seal merges a run's files.
+- **`sort_merge`**, sorted runs and a streaming merge. When the data is larger than the budget it spills sorted runs to disk, and the join merges them as they stream by. Its setting, `max_join_files`, is how far Seal merges a run's files ([Compacting run files at Seal](docs/design.md#compacting-run-files-at-seal)).
 - **`hash`**, a table of the smaller side that the larger side streams past, so that neither side is sorted. It spills each side unsorted, and at Seal measures what a Classify will hold. When that won't fit its share of the budget, its setting `memory_percent`, the run falls back to `sort_merge` before any result is sent, and SealRun says so.
 
 Every run's SealRun and Classify return a report of its data shape, the memory each algorithm would need for it, and where its time, IO and memory went, in the same terms whatever its algorithm, and the sidecar exports the same figures as OpenTelemetry metrics, so that a client can compare algorithms and settings on its own data.

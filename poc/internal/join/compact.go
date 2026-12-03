@@ -57,6 +57,10 @@ type MergeStats struct {
 // read by four workers at once. Compact is for data that outgrows the
 // budget hundreds of times, which would otherwise join slowly or fail for
 // want of read buffers.
+//
+// docs/design.md, "Compacting run files at Seal", explains it with
+// diagrams and a worked example, which
+// TestCompact_the_worked_example_in_design_md checks.
 func Compact(ctx context.Context, pool mem.Reserver, fsys humus.FS, buf *buffer.Buffer, files Files, opts Options) (MergeStats, error) {
 	var st MergeStats
 	maxMatch := MaxMatch(pool.Limit(), opts)
